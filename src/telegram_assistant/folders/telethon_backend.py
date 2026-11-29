@@ -17,7 +17,11 @@ from telegram_assistant.folders.service import (
     FolderNotFoundError,
     FolderSnapshot,
 )
+from telegram_assistant.folders.unread import ChatUnread, FolderPeers
 from telegram_assistant.telegram_client.errors import translate_flood_wait
+
+#: Telegram's folder id for the Archive (``Dialog.folder_id``).
+ARCHIVE_FOLDER_ID = 1
 
 
 def _normalise_title(value: Any) -> str:
@@ -40,6 +44,21 @@ def _peer_chat_id(peer: Any) -> int | None:
         value = getattr(peer, attr, None)
         if value is not None:
             return int(value)
+    return None
+
+
+def _peer_key(peer: Any) -> tuple[str, int] | None:
+    """Return ``(kind, bare_id)`` for an ``InputPeer*`` or a ``Peer*``.
+
+    ``InputPeerUser``/``PeerUser`` share ``user_id`` (and likewise ``chat_id``
+    / ``channel_id``), so a dialog's ``peer`` keys the same as the input peer
+    it answers. The kind keeps a basic group and a user with the same bare id
+    apart.
+    """
+    for attr in ("channel_id", "chat_id", "user_id"):
+        value = getattr(peer, attr, None)
+        if value is not None:
+            return attr, int(value)
     return None
 
 
@@ -69,6 +88,7 @@ class TelethonFolderBackend:
 
     def __init__(self, client: Any) -> None:
         self._client = client
+        self._self_id: int | None = None
 
     async def _fetch_filters(self) -> list[Any]:
         from telethon.tl.functions.messages import GetDialogFiltersRequest
@@ -169,6 +189,107 @@ class TelethonFolderBackend:
                 )
             )
         return memberships
+
+    async def list_folder_peers(self) -> list[FolderPeers]:
+        """Return every folder's raw ``pinned_peers + include_peers``.
+
+        The same peer set :meth:`list_folders` resolves for ``folders inspect``,
+        but without any ``get_entity`` call — ``folders unread`` reads titles
+        off the ``getPeerDialogs`` answer instead.
+        """
+        folders: list[FolderPeers] = []
+        for f in await self._fetch_filters():
+            folder_id = getattr(f, "id", None)
+            raw_title = getattr(f, "title", None)
+            if folder_id is None or raw_title is None:
+                continue
+            include = list(getattr(f, "include_peers", []) or [])
+            pinned = list(getattr(f, "pinned_peers", []) or [])
+            folders.append(
+                FolderPeers(
+                    folder_id=int(folder_id),
+                    folder_name=_normalise_title(raw_title),
+                    peers=pinned + include,
+                )
+            )
+        return folders
+
+    async def peer_dialogs(self, peers: list[Any]) -> list[ChatUnread]:
+        """Answer one ``messages.getPeerDialogs`` for ``peers`` (read-only).
+
+        ``getPeerDialogs`` returns only the dialogs that exist, in no promised
+        order, so the answer is matched back to the input by peer kind + id.
+        ``InputPeerSelf`` (Saved Messages) is answered as the account's own
+        ``PeerUser``, so its id comes from ``get_me`` (once per backend).
+        """
+        if not peers:
+            return []
+        from telethon.tl.functions.messages import GetPeerDialogsRequest
+        from telethon.tl.types import InputDialogPeer
+
+        try:
+            result = await self._client(
+                GetPeerDialogsRequest(
+                    peers=[InputDialogPeer(peer=p) for p in peers]
+                )
+            )
+        except Exception as exc:
+            raise translate_flood_wait(exc) from exc
+
+        dialogs: dict[tuple[str, int], Any] = {}
+        for dialog in getattr(result, "dialogs", None) or []:
+            key = _peer_key(getattr(dialog, "peer", None))
+            if key is not None:
+                dialogs[key] = dialog
+        entities: dict[tuple[str, int], Any] = {}
+        for user in getattr(result, "users", None) or []:
+            if getattr(user, "id", None) is not None:
+                entities[("user_id", int(user.id))] = user
+        for chat in getattr(result, "chats", None) or []:
+            chat_id = getattr(chat, "id", None)
+            if chat_id is None:
+                continue
+            # A Channel answers PeerChannel, a basic Chat answers PeerChat.
+            kind = (
+                "channel_id"
+                if type(chat).__name__ in {"Channel", "ChannelForbidden"}
+                else "chat_id"
+            )
+            entities[(kind, int(chat_id))] = chat
+
+        out: list[ChatUnread] = []
+        for peer in peers:
+            key = _peer_key(peer)
+            if key is None and _is_self_peer(peer):
+                if self._self_id is None:
+                    self._self_id = await self._own_user_id()
+                if self._self_id is not None:
+                    key = ("user_id", self._self_id)
+            dialog = dialogs.get(key) if key is not None else None
+            entity = entities.get(key) if key is not None else None
+            title = _entity_title(entity) if entity is not None else ""
+            chat_id = key[1] if key is not None else None
+            if dialog is None:
+                out.append(
+                    ChatUnread(
+                        chat_id=chat_id,
+                        title=title,
+                        unread_count=None,
+                        unread_mark=False,
+                        archived=None,
+                    )
+                )
+                continue
+            out.append(
+                ChatUnread(
+                    chat_id=chat_id,
+                    title=title,
+                    unread_count=int(getattr(dialog, "unread_count", 0) or 0),
+                    unread_mark=bool(getattr(dialog, "unread_mark", False)),
+                    archived=getattr(dialog, "folder_id", None) == ARCHIVE_FOLDER_ID,
+                )
+            )
+        return out
 
     async def resolve_chat(self, chat_ref: str | int) -> FolderChat:
         try:

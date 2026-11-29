@@ -68,7 +68,7 @@ telegram-assistant health
 
 Commands fall into three buckets:
 
-1. **Read-only** — `health`, `folders inspect`, `operations status`,
+1. **Read-only** — `health`, `folders inspect`, `folders unread`, `operations status`,
    `groups get-layout`, `members list`, `chats inspect`. Run them
    immediately, no confirmation, no `--dry-run`.
 2. **State-changing, single object** — `groups create`, `groups set-layout`,
@@ -236,6 +236,7 @@ agent stops and asks for clarification — it does not invent a new path.
 | `notifications` | `mute` | Mute a chat/contact's notifications, forever or for `--duration` hours. | `telegram-assistant notifications mute ...` |
 | `notifications` | `unmute` | Restore normal notifications for a chat/contact. | `telegram-assistant notifications unmute ...` |
 | `folders` | `inspect` | Read-only: list chats inside a Telegram folder. | `telegram-assistant folders inspect ...` |
+| `folders` | `unread` | Read-only, **CLI-only** (no HTTP/MCP): count the folder's unread chats (`unread_count > 0` or manual unread mark, archived chats included; `--folder-name`, `--folder-id`). Marks nothing read. | `telegram-assistant folders unread ...` |
 | `folders` | `add-chat` | Move an existing chat into a folder. | `telegram-assistant folders add-chat ...` |
 | `folders` | `remove-chat` | Remove a chat from a folder (idempotent no-op if absent). | `telegram-assistant folders remove-chat ...` |
 | `operations` | `status` | Read-only: show queue status for a previously created operation. | `telegram-assistant operations status ...` |
@@ -1754,6 +1755,27 @@ Request: «Покажи чаты в папке Planfix clients.»
    ```
 
 3. Return the list of chats verbatim.
+
+### `folders unread`
+
+Request: «Сколько непрочитанных чатов в папке EM P?»
+
+1. Resource/action: `folders` / `unread`. Read-only: no dry-run, no
+   confirmation. CLI-only — there is no HTTP endpoint or MCP tool.
+2. Run:
+
+   ```bash
+   telegram-assistant folders unread --folder-name "EM P"
+   ```
+
+3. Answer with `unread_chats`. A chat counts when its dialog has
+   `unread_count > 0` **or** the manual "mark as unread" flag
+   (`unread_mark`); archived chats of the folder count too
+   (`archived: true`). `chats[]` lists every folder chat for a cross-check;
+   `unread_count: null` means Telegram has no dialog for that chat (never
+   counted). The chat set is the folder's explicit chats, exactly as in
+   `folders inspect` — rule flags like "all contacts" are not expanded.
+   Nothing is marked read. Unknown folder / id mismatch → exit 2.
 
 ### `folders add-chat`
 

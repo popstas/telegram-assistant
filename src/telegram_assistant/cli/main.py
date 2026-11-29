@@ -6790,6 +6790,72 @@ def folders_inspect(
     typer.echo(json.dumps(payload, sort_keys=True))
 
 
+@folders_app.command("unread")
+def folders_unread(
+    folder_name: str | None = typer.Option(
+        None,
+        "--folder-name",
+        help="Folder name to read (defaults to telegram.default_chat_folder.folder_name).",
+    ),
+    folder_id: int | None = typer.Option(
+        None,
+        "--folder-id",
+        help="Optional folder id cross-check.",
+    ),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--config",
+        "-c",
+        help="Path to config.yml (defaults: ./data/config.yml, then ~/.config/telegram-assistant/config.yml).",
+        exists=False,
+    ),
+) -> None:
+    """Count the unread chats of a folder (read-only; marks nothing read).
+
+    A chat is unread when its dialog has `unread_count > 0` or the manual
+    "mark as unread" flag; archived chats of the folder are counted too.
+    CLI-only — there is no HTTP/MCP analog.
+    """
+    from telegram_assistant.folders import FolderError, folder_unread
+    from telegram_assistant.worker.queue import FloodWaitError
+
+    resolved_name, default_fid, cfg_path = _resolve_folder_name(
+        folder_name, config_path
+    )
+    effective_fid = folder_id if folder_id is not None else default_fid
+    _config, manager, open_backend = _build_folder_backend(cfg_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            backend = await open_backend()
+            snapshot = await folder_unread(
+                backend, folder_name=resolved_name, folder_id=effective_fid
+            )
+            return snapshot.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = asyncio.run(_run())
+    except FolderError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except FloodWaitError as exc:
+        typer.echo(
+            f"folders unread hit FLOOD_WAIT; retry after {exc.seconds:.0f}s",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"folders unread failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True))
+
+
 @folders_app.command("add-chat")
 def folders_add_chat(
     folder_name: str | None = typer.Option(

@@ -101,6 +101,14 @@ class FolderSnapshot:
         }
 
 
+class _NamedFolder(Protocol):
+    @property
+    def folder_id(self) -> int: ...
+
+    @property
+    def folder_name(self) -> str: ...
+
+
 class FolderBackend(Protocol):
     """Abstraction over the Telethon-specific calls these helpers depend on.
 
@@ -133,7 +141,23 @@ async def resolve_folder(
     line up with the configured id, otherwise we refuse to act on a stale
     folder reference.
     """
-    snapshots = await backend.list_folders()
+    return pick_folder(
+        await backend.list_folders(), folder_name=folder_name, folder_id=folder_id
+    )
+
+
+def pick_folder[F: _NamedFolder](
+    snapshots: list[F],
+    *,
+    folder_name: str,
+    folder_id: int | None = None,
+) -> F:
+    """Pick the one folder named ``folder_name`` out of ``snapshots``.
+
+    The matching rules behind :func:`resolve_folder`, factored out so any
+    read-model carrying ``folder_name``/``folder_id`` (e.g. the raw-peer view
+    ``folders unread`` uses) resolves a folder exactly like ``folders inspect``.
+    """
     matches = [s for s in snapshots if s.folder_name == folder_name]
     if not matches:
         raise FolderNotFoundError(

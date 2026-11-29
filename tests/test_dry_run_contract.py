@@ -49,6 +49,7 @@ READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("health",),
     ("version",),
     ("folders", "inspect"),
+    ("folders", "unread"),
     ("operations", "status"),
 )
 

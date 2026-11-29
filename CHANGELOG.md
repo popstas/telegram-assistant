@@ -1,7 +1,7 @@
 # Changelog
 
 
-## Unreleased
+## v0.12.1 - 2026-11-25
 
 ### Features
 
