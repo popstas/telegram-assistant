@@ -1,6 +1,12 @@
 # Changelog
 
 
+## Unreleased
+
+### Features
+
+- folders: Add read-only `folders unread` CLI command
+
 ## v0.12.1 - 2026-11-25
 
 ### Features

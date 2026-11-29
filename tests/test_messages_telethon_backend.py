@@ -2222,3 +2222,152 @@ async def test_each_rich_media_upload_is_logged(
     uploaded = [r for r in lines if r.get("event") == "rich media uploaded"]
     assert any("shot.png" in r.get("path", "") for r in uploaded), lines
     assert any("clip.mp4" in r.get("path", "") for r in uploaded), lines
+
+
+# ---------------------------------------------------------------------------
+# Plain ``--file`` audio sends carry DocumentAttributeAudio
+# ---------------------------------------------------------------------------
+
+
+class _PlainAudioClient(_RecordingClient):
+    """``_RecordingClient`` plus ``upload_file``, for the audio pre-upload."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.uploads: list[Any] = []
+
+    async def upload_file(self, file: Any, **kwargs: Any) -> Any:
+        from telethon.tl.types import InputFile
+
+        self.uploads.append(file)
+        return InputFile(id=len(self.uploads), parts=1, name="f", md5_checksum="")
+
+
+def _audio_attr(media: Any) -> Any:
+    from telethon.tl.types import DocumentAttributeAudio
+
+    found = [a for a in media.attributes if isinstance(a, DocumentAttributeAudio)]
+    assert len(found) == 1
+    return found[0]
+
+
+@pytest.mark.asyncio
+async def test_plain_mp3_send_carries_probed_audio_duration(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Without hachoir Telethon attaches only a filename to an mp3, so the
+    clients showed a bare file with no player and no duration."""
+    from telethon.tl.types import DocumentAttributeFilename, InputMediaUploadedDocument
+
+    from telegram_assistant.messages.media_probe import MediaProbe
+
+    track = tmp_path / "True Story 2026-11-29.mp3"
+    track.write_bytes(b"ID3")
+    _fake_probe(
+        monkeypatch,
+        MediaProbe(duration=833.6, width=None, height=None, has_video=False, has_audio=True),
+    )
+    client = _PlainAudioClient()
+
+    result = await TelethonMessageBackend(client).send_message(
+        chat_id=42, text="cap", files=(str(track),)
+    )
+
+    assert result == 600
+    (media,) = client.file_calls[0]["files"]
+    assert isinstance(media, InputMediaUploadedDocument)
+    assert media.mime_type == "audio/mpeg"
+    audio = _audio_attr(media)
+    assert audio.duration == 834
+    assert audio.title == "True Story 2026-11-29"
+    assert any(
+        isinstance(a, DocumentAttributeFilename) and a.file_name == track.name
+        for a in media.attributes
+    )
+    assert client.file_calls[0]["kwargs"]["caption"] == "cap"
+    assert client.uploads == [str(track)]
+
+
+@pytest.mark.asyncio
+async def test_plain_audio_send_falls_back_to_zero_duration_when_probe_fails(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    track = tmp_path / "voice.m4a"
+    track.write_bytes(b"x")
+    _fake_probe(monkeypatch, None)
+    client = _PlainAudioClient()
+
+    await TelethonMessageBackend(client).send_message(
+        chat_id=42, text="", files=(str(track),)
+    )
+
+    (media,) = client.file_calls[0]["files"]
+    assert _audio_attr(media).duration == 0
+
+
+@pytest.mark.asyncio
+async def test_plain_album_prepares_every_audio_file_and_leaves_others(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """``send_file(attributes=…)`` is ignored for albums, so each audio file is
+    pre-built; a photo or video still goes to Telethon as a plain path."""
+    from telethon.tl.types import InputMediaUploadedDocument
+
+    from telegram_assistant.messages.media_probe import MediaProbe
+
+    a = tmp_path / "a.mp3"
+    b = tmp_path / "b.ogg"
+    photo = tmp_path / "c.png"
+    video = tmp_path / "d.mp4"
+    for f in (a, b, photo, video):
+        f.write_bytes(b"x")
+    probed: list[str] = []
+
+    def _probe(path: Any) -> Any:
+        probed.append(str(path))
+        return MediaProbe(duration=10, width=None, height=None, has_video=False, has_audio=True)
+
+    from telegram_assistant.messages import media_probe
+
+    monkeypatch.setattr(media_probe, "probe_media", _probe)
+    client = _PlainAudioClient()
+
+    await TelethonMessageBackend(client).send_message(
+        chat_id=42, text="", files=(str(a), str(b), str(photo), str(video))
+    )
+
+    sent = client.file_calls[0]["files"]
+    assert isinstance(sent[0], InputMediaUploadedDocument)
+    assert isinstance(sent[1], InputMediaUploadedDocument)
+    assert _audio_attr(sent[0]).title == "a"
+    assert _audio_attr(sent[1]).duration == 10
+    assert sent[2:] == [str(photo), str(video)]
+    assert probed == [str(a), str(b)]
+
+
+@pytest.mark.asyncio
+async def test_plain_audio_with_cover_art_uploads_it_as_thumb(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from telegram_assistant.messages import media_probe
+    from telegram_assistant.messages.media_probe import MediaProbe
+
+    track = tmp_path / "song.mp3"
+    track.write_bytes(b"x")
+    _fake_probe(
+        monkeypatch,
+        MediaProbe(
+            duration=5, width=None, height=None, has_video=False, has_audio=True,
+            has_cover_art=True,
+        ),
+    )
+    monkeypatch.setattr(media_probe, "extract_cover_art", lambda path: b"jpeg")
+    client = _PlainAudioClient()
+
+    await TelethonMessageBackend(client).send_message(
+        chat_id=42, text="", files=(str(track),)
+    )
+
+    (media,) = client.file_calls[0]["files"]
+    assert media.thumb is not None
+    assert client.uploads == [str(track), b"jpeg"]

@@ -673,7 +673,9 @@ command rather than after `folder_cache_ttl` seconds.
 - Temp file: **only** for `--rich-markdown` — plain message text goes via
   `--text`, attachments via repeated `--file`/`--file-url`. `--file`
   points at a path that exists on the server running the CLI; the agent
-  does not upload bytes. If the human pastes a long multi-line message,
+  does not upload bytes. An audio `--file` (`.mp3`, `.m4a`, `.ogg`…)
+  is sent as a playable track (duration via `ffprobe`, title = file
+  name), not as a bare document. If the human pastes a long multi-line message,
   escape it for the shell; do not write it to a file the CLI cannot read.
   A rich article, in contrast, *must* be written to a UTF-8 `.md` file
   (e.g. `/tmp/article.md`) and passed as `--rich-markdown /tmp/article.md`.
