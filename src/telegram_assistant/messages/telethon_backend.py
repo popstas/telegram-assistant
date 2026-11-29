@@ -301,8 +301,13 @@ def _document_attributes(
     animated: bool = False,
     file_name: str | None = None,
     log_path: str | None = None,
+    title: str | None = None,
 ) -> tuple[list[Any], str]:
-    """Build the ``InputMediaUploadedDocument`` attributes for one rich file.
+    """Build the ``InputMediaUploadedDocument`` attributes for one uploaded file.
+
+    Shared by rich-article uploads and plain ``--file`` audio sends (see
+    :meth:`TelethonMessageBackend._prepare_plain_files`). *title* sets
+    ``DocumentAttributeAudio.title`` for ``kind == "audio"``.
 
     This is the single place a video/audio/animation attribute is built.
     Telethon's ``utils.get_attributes()`` is still asked, but only for the
@@ -373,7 +378,9 @@ def _document_attributes(
                 if not isinstance(attr, types.DocumentAttributeAudio)
             ]
             attributes.append(
-                types.DocumentAttributeAudio(duration=round(probe.duration))
+                types.DocumentAttributeAudio(
+                    duration=round(probe.duration), title=title
+                )
             )
         else:
             _log.warning(
@@ -384,7 +391,9 @@ def _document_attributes(
             if not any(
                 isinstance(attr, types.DocumentAttributeAudio) for attr in attributes
             ):
-                attributes.append(types.DocumentAttributeAudio(duration=0))
+                attributes.append(
+                    types.DocumentAttributeAudio(duration=0, title=title)
+                )
     if animated and not any(
         isinstance(attr, types.DocumentAttributeAnimated) for attr in attributes
     ):
@@ -550,7 +559,7 @@ class TelethonMessageBackend:
                     kwargs["schedule"] = schedule_at
                 sent = await self._client.send_file(
                     chat_id,
-                    list(files),
+                    await self._prepare_plain_files(files),
                     **kwargs,
                 )
             else:
@@ -563,6 +572,46 @@ class TelethonMessageBackend:
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         return _message_ids(sent)
+
+    async def _prepare_plain_files(self, files: tuple[str, ...]) -> list[Any]:
+        """Replace each local audio file with a pre-built uploaded document.
+
+        Without ``hachoir`` Telethon's ``utils.get_attributes()`` returns only a
+        ``DocumentAttributeFilename`` for an ``.mp3``, so the clients show a
+        bare file — no player, no duration. ``send_file(attributes=…)`` would
+        fix a single file but is ignored for albums (``_send_album`` never
+        forwards it), so every audio file is uploaded here and handed to
+        ``send_file`` as an ``InputMediaUploadedDocument`` carrying the
+        ``DocumentAttributeAudio`` built from ``ffprobe`` — one path for both a
+        single file and an album. A failed probe sends ``duration=0`` with a
+        warning, exactly like the rich path. Non-audio files (photos, videos,
+        documents) pass through untouched as paths.
+        """
+        from telethon import utils
+        from telethon.tl import types
+
+        prepared: list[Any] = []
+        for path in files:
+            if not (isinstance(path, str) and utils.is_audio(path) and Path(path).is_file()):
+                prepared.append(path)
+                continue
+            probe = await asyncio.to_thread(media_probe.probe_media, path)
+            attributes, mime_type = _document_attributes(
+                path, "audio", probe=probe, title=Path(path).stem
+            )
+            handle = await self._client.upload_file(path)
+            thumb = None
+            if probe is not None and probe.has_cover_art:
+                thumb = await self._upload_audio_cover_art(path=path)
+            prepared.append(
+                types.InputMediaUploadedDocument(
+                    file=handle,
+                    mime_type=mime_type,
+                    attributes=attributes,
+                    thumb=thumb,
+                )
+            )
+        return prepared
 
     async def _upload_rich_files(
         self,
