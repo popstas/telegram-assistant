@@ -13,6 +13,7 @@ Read-only commands — `--dry-run` is **not added** and must not appear:
 - `health` — read-only.
 - `version` — read-only.
 - `folders inspect` — read-only.
+- `folders unread` — read-only.
 - `operations status` — read-only.
 
 Mutating commands — `--dry-run` is required and must follow the contract

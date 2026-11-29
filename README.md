@@ -130,6 +130,7 @@ Member references in `members`/`admins` (group create) and in `members bulk-add`
 `folders` — inspect and manage chat folders:
 
 - `folders inspect` — inspect a chat folder and list its chats.
+- `folders unread` — read-only, **CLI-only** (no HTTP/MCP analog): count the folder's unread chats. `telegram-assistant folders unread --folder-name "EM P" [--folder-id 24]` prints `{folder_id, folder_name, chats_count, unread_chats, chats: [{chat_id, title, unread_count, unread_mark, archived}]}`. A chat is unread when `unread_count > 0` or it carries the manual "mark as unread" flag; archived chats count too. Reads `messages.getPeerDialogs` in batches of 100 over the same explicit chat set `folders inspect` lists (folder rule flags are not expanded) and marks nothing read.
 - `folders add-chat` — move an existing chat into a folder.
 - `folders remove-chat` — remove a chat from a folder (idempotent: a no-op if the chat is not in the folder).
 
