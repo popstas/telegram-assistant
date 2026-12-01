@@ -170,9 +170,7 @@ class TelethonSessionManager:
     def _should_acquire_file_lock(self, session_file: Path) -> bool:
         if self._lock_session is False:
             return False
-        if self._lock_session is True or self._factory is _REAL_DEFAULT_FACTORY:
-            return True
-        return session_file.exists()
+        return self._lock_session is True or self._factory is _REAL_DEFAULT_FACTORY
 
     def _acquire_session_file_lock(self, session_file: Path) -> None:
         if self._session_file_lock is not None and self._session_file_lock.is_locked:
@@ -205,6 +203,9 @@ class TelethonSessionManager:
                 file_lock.release()
             except Exception:
                 logger.warning("telethon session lock release failed", exc_info=True)
+
+    def __del__(self) -> None:
+        self._release_session_file_lock()
 
     async def get_client(self, *, quiet: bool = False) -> _TelethonLike:
         """Return a connected client, creating one on first use.
@@ -239,12 +240,8 @@ class TelethonSessionManager:
                 if tz_offset is not None:
                     factory_kwargs["tz_offset"] = tz_offset
                 Path(session_path).parent.mkdir(parents=True, exist_ok=True)
-            else:
-                try:
-                    Path(session_path).parent.mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    if self._lock_session is True:
-                        raise
+            elif self._lock_session is True:
+                Path(session_path).parent.mkdir(parents=True, exist_ok=True)
             self._acquire_session_file_lock(session_file)
             client = self._client
             if client is None:

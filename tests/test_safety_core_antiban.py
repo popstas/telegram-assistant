@@ -579,10 +579,10 @@ async def test_session_manager_file_lock_prevents_concurrent_open_and_releases_o
             self.connected = False
 
     m1 = TelethonSessionManager(
-        tg_cfg, client_factory=DummyClient, lock_timeout_seconds=0.05
+        tg_cfg, client_factory=DummyClient, lock_session=True, lock_timeout_seconds=0.05
     )
     m2 = TelethonSessionManager(
-        tg_cfg, client_factory=DummyClient, lock_timeout_seconds=0.05
+        tg_cfg, client_factory=DummyClient, lock_session=True, lock_timeout_seconds=0.05
     )
 
     await m1.get_client()
@@ -601,6 +601,7 @@ async def test_session_manager_file_lock_prevents_concurrent_open_and_releases_o
     m_fail = TelethonSessionManager(
         tg_cfg,
         client_factory=lambda *a, **kw: DummyClient(*a, fail_connect=True, **kw),
+        lock_session=True,
         lock_timeout_seconds=0.05,
     )
     with pytest.raises(OSError, match="network failed"):

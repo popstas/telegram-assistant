@@ -135,6 +135,11 @@ def test_dockerfile_parses_with_docker_buildx_check() -> None:
         timeout=120,
     )
     if result.returncode != 0:
+        if (
+            "unknown flag: --check" in result.stderr
+            or "is not a docker command" in result.stderr
+        ):
+            pytest.skip("docker CLI on this host does not support 'buildx build --check'")
         pytest.fail(
             "docker buildx build --check failed:\n"
             f"stdout:\n{result.stdout}\n"

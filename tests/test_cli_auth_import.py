@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 import yaml
@@ -6,6 +7,12 @@ from typer.testing import CliRunner
 
 from telegram_assistant.cli.main import app
 from tests.test_session_import import make_session
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def configured(tmp_path, minimal_config_yaml):
@@ -79,7 +86,7 @@ def test_cli_rejects_import_flags_for_code_login(tmp_path, minimal_config_yaml):
     make_session(source)
     result = CliRunner().invoke(app, ["auth", "--source", str(source), "--config", str(path)])
     assert result.exit_code == 2
-    assert "--method" in result.output
+    assert "--method" in _plain(result.output)
 
 
 def test_code_login_disconnects_after_failure(tmp_path, minimal_config_yaml, monkeypatch):
@@ -110,7 +117,7 @@ def test_code_login_dry_run_requires_import_method(tmp_path, minimal_config_yaml
     path, target = configured(tmp_path, minimal_config_yaml)
     result = CliRunner().invoke(app, ["auth", "--dry-run", "--config", str(path)])
     assert result.exit_code == 2
-    assert "require --method" in result.output
+    assert "require --method" in _plain(result.output)
     assert not target.exists()
 
 
