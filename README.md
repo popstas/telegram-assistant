@@ -91,29 +91,56 @@ Select the account with global `--account <id>` and pass `--config <path>` on th
 
 `groups` — manage Telegram supergroups:
 
-- `groups create` — create a Telegram supergroup for a Planfix client. Accepts `--topics-layout list|tabs` to pick the forum layout for this group (defaults to `telegram.defaults.topics_layout`). `--manager` is an alias for `--member` (same regular-member role, concatenated). Accepts repeatable `--contact "<phone>|<name>"` for members only reachable by phone: the phone is normalised (dirty formats like `89222222222`, `+7-922-222-22-22`, and `t.me/+phone` links all collapse to `+<digits>`), the user is imported into the technical account's Telegram contacts (making them resolvable), then added as a regular member; a phone with no Telegram account is recorded and skipped.
+- `groups create` — create a Telegram supergroup for a Planfix client. Accepts `--topics-layout list|tabs` to pick the forum layout for this group (defaults to `telegram.defaults.topics_layout`) and `--invite-only` / `telegram.invite_only: true` to reject non-reserve human invitees and disable `contacts.ImportContacts`. `--manager` is an alias for `--member` (same regular-member role, concatenated). Accepts repeatable `--contact "<phone>|<name>"` for members only reachable by phone: the phone is normalised (dirty formats like `89222222222`, `+7-922-222-22-22`, and `t.me/+phone` links all collapse to `+<digits>`), the user is imported into the technical account's Telegram contacts (making them resolvable), then added as a regular member; a phone with no Telegram account is recorded and skipped.
 - `groups set-layout` — set the topics layout (`list` vs `tabs`) for an existing forum chat.
 - `groups get-layout` — read the current topics layout (`list` or `tabs`) for a forum chat.
 - `groups rename` — rename an existing supergroup (change its title; WRITE-gated, idempotent by target title).
+- `groups backfill-admins` — reconcile missing configured `reserve_admins` (with `add_admins=True`) across existing groups from the operations store (WRITE-gated, supports `--dry-run`).
 
 `topics` — manage forum topics:
 
+- `topics list` — read-only paginated list of forum topics in a supergroup (optional `--query` and `--limit`).
 - `topics create` — create a single forum topic in an existing supergroup.
 - `topics bulk-create` — bulk-create topics from a CSV or JSON file.
 - `topics close` — close an existing forum topic (the topic and its history are kept).
 - `topics open` — reopen a closed forum topic (the topic and its history are kept).
 - `topics rename` — rename an existing forum topic (`--topic-id` or `--topic-name`; WRITE-gated, idempotent by target title).
+- `topics pin` — pin or unpin a forum topic (`--pinned` / `--unpin`; WRITE-gated, supports `--dry-run`).
+- `topics delete` — delete a forum topic and its history (WRITE-gated, supports `--dry-run`).
 
 `members` — manage group membership:
 
-- `members bulk-add` — bulk-add members to an existing supergroup, optionally promoting to admin.
+- `members bulk-add` — bulk-add members to an existing supergroup, optionally promoting to admin (honors `telegram.invite_only` and returns `invite_link` hints on privacy skips).
 - `members bulk-remove` — bulk-remove members from a supergroup (kick or permanently ban).
+- `members demote` — strip admin rights from a user in a supergroup without removing them (`--force` required for protected accounts; `--dry-run`).
+- `members restrict` — restrict permissions (`cant_send_messages`, `cant_send_media`, etc.) on a member (`--force` required for protected accounts; `--dry-run`).
+- `members unban` — unban a kicked/banned member in a supergroup (`--dry-run`).
 - `members list` — read-only: list a chat's participants (READ-gated, no writes, no `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`; `--limit` defaults to 200, `--query <substring>` matches username/first/last name (server-side for the default filter), `--filter all|admins|bots` picks the Telegram-side filter. `--user <ref>` switches to a single-request membership check and answers `is_member` plus the user's role (mutually exclusive with `--query`) — that is the cheap way to check one bot across many chats, unlike `members bulk-add --dry-run`, which plans an add without checking membership. Legacy basic groups are supported through a `messages.GetFullChat` fallback. The payload carries `participants_count` and `truncated` (the walk stopped at `--limit` or at Telegram's ~10k enumeration ceiling).
 
-`chats` — read chat metadata:
+`invites` — create and manage invite links and join requests:
 
-- `chats inspect` — read-only: report one chat's metadata (READ-gated, no writes, no `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`. Returns one flat JSON object with the same keys for every chat kind (`null` where a field does not apply): `ttl_period` (auto-delete window in seconds, `null` when off), `about`, `pinned_message_id`, `archived`, `muted`/`muted_until`/`silent` (`muted` is true only while the mute is still in force — an expired mute and the epoch timestamp Telegram writes for an unmute both report `false` with a `null` `muted_until`; `silent` is the separate sound-off flag), `restricted` + `restriction_reason`, `invite_link`, `my_admin_rights`, `default_banned_rights`, plus `is_forum`/`topics_layout`/`participants_count`/`admins_count`/`slowmode_seconds`/`linked_chat_id` for groups and channels and `phone`/`is_premium`/`blocked`/`common_chats_count`/`birthday` for private chats. Supergroups, channels, legacy basic groups, users and bots are all supported (one `GetFull*` request each). `--raw` adds the serialized entity and Full objects under `raw` for fields the curated set does not name; `access_hash` is never included. It reads only; `chats set-ttl` is the one write counterpart, and it covers `ttl_period` alone.
-- `chats set-ttl` — set a chat's auto-delete period (WRITE-gated, supports `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`; `--ttl` takes `off` (or `0`) or `<integer><unit>` with unit `s`/`m`/`h`/`d`/`w` (`1d`, `24h`, `93d`), a bare integer being seconds. Telegram accepts arbitrary periods, not just the day/week/month its clients offer, so there is no preset allow-list — the server rejects what it will not take. Returns `{chat_id, chat_name, requested_ttl_seconds, previous_ttl_seconds, ttl_period, changed, dry_run}`, where `ttl_period` is re-read from the server after the write rather than echoed from the request (Telegram's response to this call does not always parse, while the write still applies). Setting the period a chat already has issues **no write at all**: every successful change posts a service message visible to every member, so a re-run over a folder would otherwise spam it. Flood waits on this method escalate into the hundreds of seconds; the command sits through them, paced through the shared SQLite gate on its own row and bounded by `telegram.ttl_min_interval_seconds` (default 2.0), `telegram.ttl_max_flood_wait_seconds` (default 3600) and `telegram.ttl_max_flood_wait_retries` (default 5). CLI-only — there is no HTTP route or MCP tool.
+- `invites create` — export a new invite link (`--title`, `--expire-seconds`, `--usage-limit`, `--request-needed`, `--revoke-permanent`; WRITE-gated, `--dry-run`).
+- `invites list` — read-only list of exported invite links for a chat (`--revoked`, `--limit`; READ-gated).
+- `invites edit` — update metadata on an existing invite link (`--link`, `--title`, `--expire-seconds`, `--usage-limit`, `--request-needed`; WRITE-gated, `--dry-run`).
+- `invites revoke` — revoke (and optionally `--delete`) an invite link (WRITE-gated, `--dry-run`).
+- `invites check` — read-only preview of an invite link or hash (`--link`).
+- `invites join` — join a chat or send a join request using an invite link/hash (`--dry-run`).
+- `invites requests` — read-only list of pending join requests (`--link`, `--limit`; READ-gated).
+- `invites approve` / `invites decline` — approve or decline a pending join request for a user (WRITE-gated, `--dry-run`).
+
+`contacts` — inspect and manage technical account contacts safely:
+
+- `contacts list` — read-only list of saved contacts.
+- `contacts add` — add a mutual contact by `@username` or numeric Telegram user ID only (phone numbers are rejected to prevent `contacts.ImportContacts` spam heuristics; `--dry-run`).
+- `contacts delete` — delete one or more contacts by `@username` or numeric user ID (`--dry-run`).
+
+`chats` — inspect and manage chat metadata and settings:
+
+- `chats inspect` — read-only: report one chat's metadata (READ-gated, no writes, no `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`. Returns one flat JSON object with the same keys for every chat kind (`null` where a field does not apply): `ttl_period` (auto-delete window in seconds, `null` when off), `about`, `pinned_message_id`, `archived`, `muted`/`muted_until`/`silent` (`muted` is true only while the mute is still in force — an expired mute and the epoch timestamp Telegram writes for an unmute both report `false` with a `null` `muted_until`; `silent` is the separate sound-off flag), `restricted` + `restriction_reason`, `invite_link`, `my_admin_rights`, `default_banned_rights`, plus `is_forum`/`topics_layout`/`participants_count`/`admins_count`/`slowmode_seconds`/`linked_chat_id` for groups and channels and `phone`/`is_premium`/`blocked`/`common_chats_count`/`birthday` for private chats. Supergroups, channels, legacy basic groups, users and bots are all supported (one `GetFull*` request each). `--raw` adds the serialized entity and Full objects under `raw` for fields the curated set does not name; `access_hash` is never included.
+- `chats edit-about` — update the chat description (`--about`, max 255 chars; WRITE-gated, `--dry-run`).
+- `chats leave` — leave a chat or supergroup (`--dry-run`, WRITE-gated).
+- `chats settings` — update supergroup settings (`--slowmode`, `--noforwards`/`--allow-forwards`, `--hidden-prehistory`/`--visible-prehistory`; WRITE-gated, `--dry-run`).
+- `chats set-ttl` — set a chat's auto-delete period (WRITE-gated, supports `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`; `--ttl` takes `off` (or `0`) or `<integer><unit>` with unit `s`/`m`/`h`/`d`/`w` (`1d`, `24h`, `93d`), a bare integer being seconds. Telegram accepts arbitrary periods, not just the day/week/month its clients offer, so there is no preset allow-list — the server rejects what it will not take. Returns `{chat_id, chat_name, requested_ttl_seconds, previous_ttl_seconds, ttl_period, changed, dry_run}`, where `ttl_period` is re-read from the server after the write rather than echoed from the request (Telegram's response to this call does not always parse, while the write still applies). Setting the period a chat already has issues **no write at all**: every successful change posts a service message visible to every member, so a re-run over a folder would otherwise spam it. Flood waits on this method escalate into the hundreds of seconds; the command sits through them, paced through the shared SQLite gate on its own row and bounded by `telegram.ttl_min_interval_seconds` (default 2.0), `telegram.ttl_max_flood_wait_seconds` (default 3600) and `telegram.ttl_max_flood_wait_retries` (default 5). Also available over HTTP (`POST /telegram/chats/set-ttl`) and MCP (`telegram_chats_set_ttl`).
 
 `messages` — send messages and service commands:
 
@@ -140,9 +167,16 @@ Member references in `members`/`admins` (group create) and in `members bulk-add`
 `folders` — inspect and manage chat folders:
 
 - `folders inspect` — inspect a chat folder and list its chats.
-- `folders unread` — read-only, **CLI-only** (no HTTP/MCP analog): count the folder's unread chats. `telegram-assistant folders unread --folder-name "EM P" [--folder-id 24]` prints `{folder_id, folder_name, chats_count, unread_chats, chats: [{chat_id, title, unread_count, unread_mark, archived}]}`. A chat is unread when `unread_count > 0` or it carries the manual "mark as unread" flag; archived chats count too. Reads `messages.getPeerDialogs` in batches of 100 over the same explicit chat set `folders inspect` lists (folder rule flags are not expanded) and marks nothing read.
+- `folders unread` — read-only: count the folder's unread chats (`telegram-assistant folders unread --folder-name "EM P" [--folder-id 24]`, plus HTTP `GET /telegram/folders/unread` and MCP `telegram_folders_unread`). Prints `{folder_id, folder_name, chats_count, unread_chats, chats: [{chat_id, title, unread_count, unread_mark, archived}]}`. A chat is unread when `unread_count > 0` or it carries the manual "mark as unread" flag; archived chats count too. Reads `messages.getPeerDialogs` in batches of 100 over the same explicit chat set `folders inspect` lists (folder rule flags are not expanded) and marks nothing read.
 - `folders add-chat` — move an existing chat into a folder.
 - `folders remove-chat` — remove a chat from a folder (idempotent: a no-op if the chat is not in the folder).
+
+`watcher` — continuous zero-spam event journal and webhook outbox (also exposed over `/watcher/*` HTTP routes and MCP):
+
+- `watcher run` — run the foreground event collector (single-account `failover` or `multi_active` with cross-account deduplication).
+- `watcher status` — inspect active watcher runtime/lease/queue status.
+- `watcher events` — strictly offline SQLite journal query (`--after`, `--limit`, `--chat-id`, `--kind`, `--query` FTS5 search).
+- `watcher ack` — advance a named consumer cursor (`--consumer-id`, `--last-event-id`).
 
 ### Rich messages (articles)
 
@@ -310,21 +344,47 @@ MCP tool catalog:
 | `telegram_messages_react` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `message_id`, `emoji` or `clear` |
 | `telegram_groups_create` | `title`, `about`, `admins`, `members`, `managers` (alias of `members`), `contacts` (`[{phone, name}]` — imported to contacts then added), `folder_name`/`folder_id`, `external_ref`, `topics_layout`, reserve/skip flags |
 | `telegram_groups_rename` | `new_title`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, idempotent by target title |
+| `telegram_groups_backfill_admins` | `dry_run`; reconcile missing configured `reserve_admins` (`add_admins=True`) across stored groups |
 | `telegram_topics_layout` | `chat_id`, optional `layout` (`list`/`tabs`) |
+| `telegram_topics_list` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `query`, `limit`; READ-gated |
 | `telegram_topics_create` | `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `external_ref`, `message` |
 | `telegram_topics_bulk_create` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `items`, `mode`, `continue_on_error`, `operation_id` |
 | `telegram_topics_close` | `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, optional `delete_messages`, `operation_id` |
 | `telegram_topics_open` | `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, executes every call (already-open is a Telegram-level no-op) |
 | `telegram_topics_rename` | `new_title`, `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, idempotent by target title |
+| `telegram_topics_pin` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`/`topic_name`, `pinned`, `dry_run`; WRITE-gated |
+| `telegram_topics_delete` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`/`topic_name`, `dry_run`; WRITE-gated |
 | `telegram_members_list` | exactly one of `chat_id`/`entity`, optional `limit` (default 200), `query`, `filter` (`all`\|`admins`\|`bots`), `user`; READ-gated read op — with `user` it answers `is_member` for one user in a single request, otherwise it returns the participants page plus `participants_count`/`truncated` |
 | `telegram_chats_inspect` | exactly one of `chat_id`/`entity`/`chat_name` (+ `folder_name`, optional `folder_id`); READ-gated read op returning one flat metadata payload per chat kind — `ttl_period`, `about`, `pinned_message_id`, `archived`, `muted`/`muted_until`/`silent`, `restricted`, `invite_link`, `my_admin_rights`, `default_banned_rights`, plus the groups/channels and users/bots blocks. `raw` is CLI-only and is **rejected** (tool error) rather than ignored; a `FLOOD_WAIT` comes back as `needs_review` with `retry_after_seconds` |
+| `telegram_chats_edit_about` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `about`, `dry_run`; WRITE-gated |
+| `telegram_chats_leave` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `dry_run`; WRITE-gated |
+| `telegram_chats_settings` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `slowmode_seconds`, `noforwards`, `hidden_prehistory`, `dry_run`; WRITE-gated |
+| `telegram_chats_set_ttl` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `ttl_seconds`, `dry_run`; WRITE-gated |
 | `telegram_members_add` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `items`, `mode`, `continue_on_error`, `operation_id` |
 | `telegram_members_remove` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `items`, `mode`, `continue_on_error`, `operation_id` |
+| `telegram_members_demote` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `force`, `dry_run`; WRITE-gated |
+| `telegram_members_restrict` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, restriction flags, `force`, `dry_run`; WRITE-gated |
+| `telegram_members_unban` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `dry_run`; WRITE-gated |
+| `telegram_invites_create` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `revoke_permanent`, `dry_run` |
+| `telegram_invites_list` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `revoked`, `limit`; READ-gated |
+| `telegram_invites_edit` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `dry_run` |
+| `telegram_invites_revoke` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `delete`, `dry_run` |
+| `telegram_invites_check` | `link`; read-only invite link preview |
+| `telegram_invites_join` | `link`, `dry_run` |
+| `telegram_invites_requests` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `limit`; READ-gated |
+| `telegram_invites_handle_request` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `approved`, `dry_run` |
+| `telegram_contacts_list` | none; read-only contact list |
+| `telegram_contacts_add` | `user` (`@username` or user ID; phones rejected), `first_name`, `last_name`, `dry_run` |
+| `telegram_contacts_delete` | `users`, `dry_run` |
 | `telegram_folders_inspect` | `folder_name`, optional `folder_id`; READ-gated on the folder (403 otherwise, since the payload lists every chat in it) |
+| `telegram_folders_unread` | `folder_name`, optional `folder_id`; READ-gated unread count across folder chats |
 | `telegram_folders_add_chat` | `folder_name`, `chat_id`/`chat_name`/`entity`, optional `folder_id` |
 | `telegram_folders_remove_chat` | `folder_name`, `chat_id`/`chat_name`/`entity`, optional `folder_id` |
 | `telegram_notifications_mute` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `duration_hours` |
 | `telegram_notifications_unmute` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name` |
+| `telegram_watcher_status` | none; watcher worker/lease/queue status |
+| `telegram_watcher_events` | `after_id`, `limit`, `chat_id`, `kind`, `query`; READ-gated event journal query |
+| `telegram_watcher_ack` | `consumer_id`, `last_event_id`; advance named watcher cursor |
 | `telegram_operations_status` | `operation_id`; requires `telegram:admin` |
 | `telegram_operations_retry` | `operation_id`, `dry_run`; requires `telegram:admin` |
 
@@ -387,7 +447,7 @@ Manual smoke testing is documented in `docs/mcp-inspector-e2e.md`.
 
 ## Configuration
 
-A single service supports concurrent independent accounts. Configure `accounts` and `default_account`, select CLI operations with `--account`, and HTTP requests with `X-Telegram-Account`. [Account configuration and authorization](docs/accounts.md) covers code login, TData and Telethon session + JSON import.
+A single service supports concurrent independent accounts. Configure `accounts` and `default_account`, select CLI operations with `--account`, and HTTP requests with `X-Telegram-Account`. [Account configuration and authorization](docs/accounts.md) covers code login, TData and Telethon session + JSON import, anti-ban safety knobs (`invite_only`, pacing jitter, hourly/daily limits), and the zero-spam watcher. Schema-validated production templates live at [`docs/config.safe-2account.example.yml`](docs/config.safe-2account.example.yml) (recommended 2-account setup) and [`docs/config.safe-multiaccount.example.yml`](docs/config.safe-multiaccount.example.yml) (3-account setup with a dedicated read-only watcher).
 
 Config is read from `data/config.yml` by default. The `data/` directory is excluded from version control and holds the Telethon session, SQLite database, and secrets.
 
