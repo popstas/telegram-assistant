@@ -100,6 +100,19 @@ def _redact_processor(
 _CONFIGURED = False
 
 
+class _CurrentStderr:
+    """Resolve the process stderr on each write instead of retaining a capture."""
+
+    def write(self, text: str) -> int:
+        return sys.stderr.write(text)
+
+    def flush(self) -> None:
+        sys.stderr.flush()
+
+
+_DEFAULT_STREAM = _CurrentStderr()
+
+
 # Third-party loggers whose chatter propagates to the root logger. Telethon
 # logs every MTProto packet at DEBUG and "User is already connected!" at INFO,
 # so it floods output whenever the app level is INFO or lower. We cap it
@@ -130,7 +143,7 @@ def configure_logging(
     if _CONFIGURED and not force:
         return
 
-    target = stream if stream is not None else sys.stderr
+    target = stream if stream is not None else _DEFAULT_STREAM
     handler = logging.StreamHandler(target)
     handler.setFormatter(logging.Formatter("%(message)s"))
 

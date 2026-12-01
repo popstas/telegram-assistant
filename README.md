@@ -71,13 +71,23 @@ size: `ffmpeg` and its dependencies are about 625 MB of the ~1 GB image.
 
 ## Commands
 
-Every CLI subcommand maps 1:1 to an HTTP endpoint (except the admin-only commands `auth`, `operations status`, and `operations retry`). Run any command with `--help` for full flag documentation.
+The CLI includes local account administration and dialog summaries alongside operations exposed through HTTP and MCP. Run any command with `--help` for full flag documentation.
 
 Top-level:
 
-- `auth` — interactive Telethon login for the technical account.
+- `auth` — local account authorization by phone/code/2FA or import with `--method session|tdata`, `--source`, optional `--json`, `--tdata-account`, `--tdata-passcode`, and import `--dry-run`.
+- `accounts list` — list configured account IDs and labels offline. Select an account with global `--account` or `auth --account`.
 - `health` — report service health (Telegram session, database, default folder).
 - `version` — print the installed version.
+
+`profile` manages the selected account's own profile through the CLI.
+
+- `profile get` returns the authenticated user ID, username and profile fields.
+- `profile set-username --username team_operator --dry-run` checks availability and previews a username change. Re-run the same command without `--dry-run` to apply it. An already matching username is an idempotent no-op.
+
+`dialogs recent --limit 10 --messages 3` reads dialogs and message previews through the CLI in Telegram list order, with pinned chats first. `--messages 0` returns dialog metadata only. The command respects the selected account's READ access rules and preserves unread state. Telegram service notifications are listed with unread counts while message content stays hidden.
+
+Select the account with global `--account <id>` and pass `--config <path>` on the command. These commands use existing saved authorization. Account onboarding, lifecycle, role dispatch, continuous watcher configuration and HTTP/MCP equivalents are documented in [Account operations](docs/accounts.md).
 
 `groups` — manage Telegram supergroups:
 
@@ -277,11 +287,17 @@ the tools may read or write. Operation-store tools also require the optional
 OAuth scope `telegram:admin`, which is granted only to identities matching
 `admin_emails` / `admin_domains`.
 
+All Telegram tools accept optional `account_id`. With several configured accounts, mutating calls require explicit selection. See [Concurrent Telegram accounts](docs/accounts.md) for configuration, simultaneous requests and authorization imports.
+
 MCP tool catalog:
 
 | Tool | Key arguments |
 | --- | --- |
-| `telegram_health` | none |
+| `telegram_profile_get` | optional account or role selection |
+| `telegram_profile_set_username` | `username`, `dry_run`; requires `telegram:admin` |
+| `telegram_dialogs_recent` | `limit`, `messages`; READ-gated |
+| `telegram_accounts_list` | none; offline account catalog |
+| `telegram_health` | optional `account_id` |
 | `telegram_messages_recent` | `chat_id`, `limit`, optional `minutes` (only messages newer than `now - minutes`) |
 | `telegram_messages_send` | `telegram_chat_id`/`entity`, `text`, `rich_markdown` (markdown article, 1..32 768 chars; exclusive with `text`/`file_urls`/`base64_files`), `spaced_paragraphs` and `line_breaks` (rich sends only — an error without `rich_markdown`; unset = `telegram.defaults.rich_markdown_spaced_paragraphs` / `…_line_breaks`), `telegram_topic_id`/`topic_name`, `file_urls`, base64 `base64_files`, `schedule_at`, `delay_seconds`, `reply_to_message_id`, `operation_id`; `chat_name`/`folder_name`/`folder_id` and server-local `files` are not part of the MCP surface (target via `entity`); article media must be an HTTPS URL — local-file media and per-group `--media-group` overrides are CLI-only |
 | `telegram_messages_forward` | `from_chat_id`/`from_entity`, `to_chat_id`/`to_entity`, `message_ids`, `operation_id` |
@@ -370,6 +386,8 @@ tokens.
 Manual smoke testing is documented in `docs/mcp-inspector-e2e.md`.
 
 ## Configuration
+
+A single service supports concurrent independent accounts. Configure `accounts` and `default_account`, select CLI operations with `--account`, and HTTP requests with `X-Telegram-Account`. [Account configuration and authorization](docs/accounts.md) covers code login, TData and Telethon session + JSON import.
 
 Config is read from `data/config.yml` by default. The `data/` directory is excluded from version control and holds the Telethon session, SQLite database, and secrets.
 

@@ -12,15 +12,71 @@ import inspect
 from collections.abc import Sequence
 from typing import Any
 
-from telegram_assistant.members.service import coerce_user_ref
-from telegram_assistant.telegram_client.errors import translate_flood_wait
+from telegram_assistant.members.service import MemberPrivacyError, coerce_user_ref
+from telegram_assistant.messages.pacing import SleepFn, sleep_step
+from telegram_assistant.telegram_client.errors import (
+    classify_account_safety_error,
+    translate_flood_wait,
+)
+
+
+def _check_missing_invitees(result: Any, *, user: str) -> None:
+    """Raise :class:`MemberPrivacyError` if Telegram silently skipped the invitee.
+
+    ``channels.InviteToChannelRequest`` returns ``messages.InvitedUsers`` which
+    carries ``missing_invitees`` when Telegram declines to add a user due to
+    privacy or Premium-only settings without raising an RPC error.
+    """
+    missing = getattr(result, "missing_invitees", None)
+    if (
+        isinstance(missing, Sequence)
+        and not isinstance(missing, (str, bytes))
+        and len(missing) > 0
+    ):
+        entry = missing[0]
+        uid = getattr(entry, "user_id", None)
+        premium_hint = (
+            " (premium_would_allow_invite=True)"
+            if getattr(entry, "premium_would_allow_invite", False)
+            else ""
+        )
+        raise MemberPrivacyError(
+            f"user {user} (id={uid}) was not invited by Telegram "
+            f"(missing_invitees){premium_hint}"
+        )
 
 
 class TelethonGroupBackend:
     """Adapter from the Telethon ``TelegramClient`` to :class:`GroupBackend`."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        invite_only: bool = False,
+        account_id: str | None = None,
+        peer_flood_quarantine_seconds: int = 86400,
+        step_delay_seconds: float = 0.0,
+        jitter_ratio: float = 0.0,
+        sleep: SleepFn | None = None,
+    ) -> None:
         self._client = client
+        self._invite_only = bool(invite_only)
+        self._account_id = account_id
+        self._peer_flood_quarantine_seconds = int(peer_flood_quarantine_seconds)
+        self._step_delay_seconds = max(float(step_delay_seconds), 0.0)
+        self._jitter_ratio = float(jitter_ratio)
+        self._sleep = sleep
+
+    def _translate_error(self, exc: BaseException) -> BaseException:
+        safety = classify_account_safety_error(
+            exc,
+            account_id=self._account_id,
+            quarantine_seconds=self._peer_flood_quarantine_seconds,
+        )
+        if safety is not None:
+            return safety
+        return translate_flood_wait(exc)
 
     async def create_supergroup(
         self,
@@ -43,7 +99,7 @@ class TelethonGroupBackend:
                 )
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         # CreateChannelRequest returns Updates; the new channel sits in `.chats`.
         chats = getattr(result, "chats", None) or []
         if not chats:
@@ -53,22 +109,28 @@ class TelethonGroupBackend:
         channel = chats[0]
         chat_id = int(getattr(channel, "id", 0))
         if enable_topics:
-            # Telethon 1.43 added the `tabs` argument to ToggleForumRequest.
-            # Older Telethon versions reject the kwarg; try the new signature
-            # first and fall back for callers stuck on the legacy build.
-            try:
-                await self._client(
-                    ToggleForumRequest(channel=channel, enabled=True, tabs=True)
+            if self._step_delay_seconds > 0.0:
+                await sleep_step(
+                    self._step_delay_seconds,
+                    self._jitter_ratio,
+                    sleep=self._sleep,
                 )
+            # Inspect ToggleForumRequest signature so layer-228 builds (which
+            # require `tabs` and `sidebar`) and older builds both work cleanly.
+            params = inspect.signature(ToggleForumRequest.__init__).parameters
+            toggle_kwargs: dict[str, Any] = {"channel": channel, "enabled": True}
+            if "tabs" in params:
+                toggle_kwargs["tabs"] = True
+            if "sidebar" in params:
+                toggle_kwargs["sidebar"] = False
+            try:
+                toggle_req = ToggleForumRequest(**toggle_kwargs)
             except TypeError:
-                try:
-                    await self._client(
-                        ToggleForumRequest(channel=channel, enabled=True)
-                    )
-                except Exception as exc:
-                    raise translate_flood_wait(exc) from exc
+                toggle_req = ToggleForumRequest(channel=channel, enabled=True)
+            try:
+                await self._client(toggle_req)
             except Exception as exc:
-                raise translate_flood_wait(exc) from exc
+                raise self._translate_error(exc) from exc
         return chat_id
 
     async def add_member(self, *, chat_id: int, user: str) -> None:
@@ -77,15 +139,24 @@ class TelethonGroupBackend:
         try:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
-            await self._client(
+            result = await self._client(
                 InviteToChannelRequest(channel=channel, users=[member])
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
+        _check_missing_invitees(result, user=user)
+
+    async def invite_user(self, *, chat_id: int, user: str) -> None:
+        """Alias for :meth:`add_member`."""
+        await self.add_member(chat_id=chat_id, user=user)
 
     async def import_contact(
         self, *, phone: str, first_name: str, last_name: str = ""
     ) -> int | None:
+        if self._invite_only:
+            raise ValueError(
+                "contacts.ImportContacts is disabled in invite_only mode"
+            )
         from telethon.tl.functions.contacts import ImportContactsRequest
         from telethon.tl.types import InputPhoneContact
 
@@ -103,7 +174,7 @@ class TelethonGroupBackend:
                 )
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         users = getattr(result, "users", None) or []
         if not users:
             # The phone is not registered on Telegram (or hides its number);
@@ -111,7 +182,25 @@ class TelethonGroupBackend:
             return None
         return int(users[0].id)
 
-    async def promote_admin(self, *, chat_id: int, user: str) -> None:
+    async def promote_admin(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        add_admins: bool = False,
+        rank: str = "admin",
+        change_info: bool = True,
+        post_messages: bool = False,
+        edit_messages: bool = False,
+        delete_messages: bool = True,
+        ban_users: bool = True,
+        invite_users: bool = True,
+        pin_messages: bool = True,
+        anonymous: bool = False,
+        manage_call: bool = True,
+        other: bool = True,
+        manage_topics: bool = True,
+    ) -> None:
         from telethon.tl.functions.channels import EditAdminRequest
         from telethon.tl.types import ChatAdminRights
 
@@ -119,20 +208,20 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         rights = ChatAdminRights(
-            change_info=True,
-            post_messages=False,
-            edit_messages=False,
-            delete_messages=True,
-            ban_users=True,
-            invite_users=True,
-            pin_messages=True,
-            add_admins=False,
-            anonymous=False,
-            manage_call=True,
-            other=True,
-            manage_topics=True,
+            change_info=change_info,
+            post_messages=post_messages,
+            edit_messages=edit_messages,
+            delete_messages=delete_messages,
+            ban_users=ban_users,
+            invite_users=invite_users,
+            pin_messages=pin_messages,
+            add_admins=add_admins,
+            anonymous=anonymous,
+            manage_call=manage_call,
+            other=other,
+            manage_topics=manage_topics,
         )
         try:
             await self._client(
@@ -140,11 +229,53 @@ class TelethonGroupBackend:
                     channel=channel,
                     user_id=member,
                     admin_rights=rights,
-                    rank="admin",
+                    rank=rank,
                 )
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
+
+    async def demote_admin(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        rank: str = "",
+    ) -> None:
+        """Revoke all admin rights for ``user`` in ``chat_id``."""
+        from telethon.tl.functions.channels import EditAdminRequest
+        from telethon.tl.types import ChatAdminRights
+
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+            member = await self._client.get_input_entity(coerce_user_ref(user))
+        except Exception as exc:
+            raise self._translate_error(exc) from exc
+        rights = ChatAdminRights(
+            change_info=False,
+            post_messages=False,
+            edit_messages=False,
+            delete_messages=False,
+            ban_users=False,
+            invite_users=False,
+            pin_messages=False,
+            add_admins=False,
+            anonymous=False,
+            manage_call=False,
+            other=False,
+            manage_topics=False,
+        )
+        try:
+            await self._client(
+                EditAdminRequest(
+                    channel=channel,
+                    user_id=member,
+                    admin_rights=rights,
+                    rank=rank,
+                )
+            )
+        except Exception as exc:
+            raise self._translate_error(exc) from exc
 
     async def create_invite_link(self, *, chat_id: int) -> str:
         from telethon.tl.functions.messages import ExportChatInviteRequest
@@ -153,7 +284,7 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             result = await self._client(ExportChatInviteRequest(peer=channel))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         link = getattr(result, "link", None)
         if not link:
             raise RuntimeError(
@@ -165,7 +296,7 @@ class TelethonGroupBackend:
         try:
             sent = await self._client.send_message(chat_id, text)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         message_id = getattr(sent, "id", 0)
         return int(message_id)
 
@@ -175,7 +306,7 @@ class TelethonGroupBackend:
         try:
             channel = await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         # The constructor drifts across layers: `tabs` is absent before forum
         # tabs existed, and telethon 1.46 (layer 228) made it a *required*
         # Bool next to a new required `sidebar`. Pick the arguments from the
@@ -206,7 +337,7 @@ class TelethonGroupBackend:
         try:
             await self._client(request)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
 
     async def set_title(self, *, chat_id: int, title: str) -> None:
         from telethon.tl.functions.channels import EditTitleRequest
@@ -215,7 +346,7 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             await self._client(EditTitleRequest(channel=channel, title=title))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
 
     async def set_default_permissions(
         self,
@@ -232,7 +363,7 @@ class TelethonGroupBackend:
         try:
             channel = await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         # An allowed action maps to a *cleared* banned-rights flag. We only
         # touch the two flags we manage and leave every other default right at
         # its standard (unbanned) value.
@@ -246,7 +377,7 @@ class TelethonGroupBackend:
                 EditChatDefaultBannedRightsRequest(peer=channel, banned_rights=rights)
             )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
 
     async def get_recent_messages(
         self, *, chat_id: int, limit: int
@@ -269,7 +400,7 @@ class TelethonGroupBackend:
                     }
                 )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         return out
 
     async def delete_messages(
@@ -282,15 +413,16 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             await self._client.delete_messages(channel, ids)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
 
     async def chat_exists(self, *, chat_id: int) -> bool:
         """Return whether ``chat_id`` still resolves to a live channel.
 
         Used to guard the group_create replay path: a chat deleted out-of-band
-        must be re-created, not replayed. A FLOOD_WAIT is re-raised (translated)
-        so the caller can promote it to ``needs_review``; a "not found"-style
-        error resolves to ``False``. Any other error propagates unchanged.
+        must be re-created, not replayed. A FLOOD_WAIT or account safety error
+        is re-raised (translated) so the caller can promote it to
+        ``needs_review`` or quarantine; a "not found"-style error resolves to
+        ``False``. Any other error propagates unchanged.
         """
         from telethon.errors import (
             ChannelInvalidError,
@@ -303,9 +435,9 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             await self._client(GetFullChannelRequest(channel=channel))
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = self._translate_error(exc)
             if translated is not exc:
-                # A FLOOD_WAIT was translated to our queue signal — re-raise it.
+                # A FLOOD_WAIT or account safety error was translated — re-raise it.
                 raise translated from exc
             # The chat is gone when Telegram reports the channel/peer is
             # invalid, private, or unknown, or when entity resolution can't
@@ -333,7 +465,7 @@ class TelethonGroupBackend:
             channel = await self._client.get_input_entity(chat_id)
             full = await self._client(GetFullChannelRequest(channel=channel))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise self._translate_error(exc) from exc
         # `forum_tabs` is a flag on the Channel constructor (flags2.19), not
         # on ChannelFull. Telegram returns the matching Channel in
         # `messages.ChatFull.chats`; resolve it by id from `full_chat.id` and

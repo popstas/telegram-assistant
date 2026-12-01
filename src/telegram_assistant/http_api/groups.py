@@ -38,13 +38,24 @@ from telegram_assistant.groups import (
     rename_group,
     set_topics_layout,
 )
+from telegram_assistant.groups.service import (
+    BackfillReserveAdminsRequest,
+    InviteOnlyViolationError,
+    backfill_reserve_admins,
+)
 from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.messages.pacing import Pacer
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+    PeerFloodAccountError,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 logger = logging.getLogger(__name__)
@@ -122,6 +133,7 @@ class GroupCreateBody(BaseModel):
     # mirroring the google-drive-access ``_apply_lang`` shape.
     lang: str | list[str] | None = None
     telegram_id: int | str | list[str] | None = None
+    invite_only: bool | None = None
 
     @property
     def effective_external_ref(self) -> int | str | None:
@@ -134,6 +146,90 @@ class GroupCreateBody(BaseModel):
     @property
     def effective_telegram_id(self) -> str | None:
         return _first_or_none(self.telegram_id)
+
+
+class BackfillAdminsBody(BaseModel):
+    chat_ids: list[int] | None = None
+    reserve_admins: list[str] | None = None
+    dry_run: bool = False
+    step_delay_seconds: float | None = Field(default=None, ge=0.0)
+    group_delay_seconds: float | None = Field(default=None, ge=0.0)
+    jitter_ratio: float | None = Field(default=None, ge=0.0, le=0.9)
+    rank: str = "admin"
+
+
+def _build_group_pacer(request: Request) -> Pacer | None:
+    config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    if tg is None:
+        return None
+    min_interval = float(getattr(tg, "group_create_min_interval_seconds", 0.0) or 0.0)
+    hourly_limit = int(getattr(tg, "group_create_hourly_limit", 0) or 0)
+    daily_limit = int(getattr(tg, "group_create_daily_limit", 0) or 0)
+    jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    if min_interval <= 0.0 and hourly_limit <= 0 and daily_limit <= 0:
+        return None
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    return Pacer(
+        rate_gate,
+        min_interval_seconds=min_interval,
+        jitter_ratio=jitter_ratio,
+        hourly_limit=hourly_limit,
+        daily_limit=daily_limit,
+    )
+
+
+def translate_safety_or_budget_error(exc: Exception) -> HTTPException | None:
+    """Translate safety/budget/invite-only domain errors into structured HTTP responses."""
+    if isinstance(exc, InviteOnlyViolationError):
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": "invite_only_violation",
+                "message": str(exc),
+            },
+        )
+    if isinstance(exc, BudgetExceededError):
+        retry_after = max(1, int(round(exc.retry_after_seconds)))
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "budget_exceeded",
+                "scope": exc.scope,
+                "window": exc.window,
+                "limit": exc.limit,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": str(exc),
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+    if isinstance(exc, PeerFloodAccountError):
+        headers = (
+            {"Retry-After": str(int(max(1, exc.quarantine_seconds)))}
+            if exc.quarantine_seconds is not None
+            else None
+        )
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": exc.code,
+                "account_id": exc.account_id,
+                "quarantine_seconds": exc.quarantine_seconds,
+                "message": str(exc),
+            },
+            headers=headers,
+        )
+    if isinstance(exc, AccountSafetyError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": exc.code,
+                "account_id": exc.account_id,
+                "quarantine_seconds": exc.quarantine_seconds,
+                "message": str(exc),
+            },
+        )
+    return None
 
 
 def _backends_or_503(
@@ -276,9 +372,13 @@ def build_router() -> APIRouter:
             skip_folder=body.skip_folder,
             lang=body.effective_lang,
             telegram_id=body.effective_telegram_id,
+            invite_only=body.invite_only,
         )
 
         authorizer = build_authorizer(request, folder_backend=folder_backend)
+        pacer = _build_group_pacer(request)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None)
         try:
             result, op = await create_group(
                 backend=backend,
@@ -288,9 +388,16 @@ def build_router() -> APIRouter:
                 request=domain_request,
                 plugins=request.app.state.plugin_registry,
                 authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (InviteOnlyViolationError, BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except GroupCreatePending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -326,18 +433,28 @@ def build_router() -> APIRouter:
     async def set_layout(
         body: LayoutSetBody, request: Request
     ) -> dict[str, Any]:
-        backend, _ = _backends_or_503(request)
+        backend, folder_backend = _backends_or_503(request)
         store = _store_or_503(request)
 
         domain_request = LayoutSetRequest(
             telegram_chat_id=body.chat_id,
             layout=body.layout,
         )
+        authorizer = build_authorizer(request, folder_backend=folder_backend)
 
         try:
             result, op = await set_topics_layout(
-                backend=backend, store=store, request=domain_request
+                backend=backend,
+                store=store,
+                request=domain_request,
+                authorizer=authorizer,
             )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except GroupLayoutSetPending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -374,17 +491,90 @@ def build_router() -> APIRouter:
         request: Request,
         chat_id: int = Query(...),
     ) -> dict[str, Any]:
-        backend, _ = _backends_or_503(request)
+        backend, folder_backend = _backends_or_503(request)
+        authorizer = build_authorizer(request, folder_backend=folder_backend)
         try:
             layout = await get_topics_layout(
-                backend=backend, telegram_chat_id=chat_id
+                backend=backend,
+                telegram_chat_id=chat_id,
+                authorizer=authorizer,
             )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except FloodWaitError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail={"error": "needs_review", "message": str(exc)},
             ) from exc
         return {"chat_id": chat_id, "layout": layout}
+
+    @router.post("/groups/backfill-admins")
+    async def backfill_admins(
+        body: BackfillAdminsBody, request: Request
+    ) -> dict[str, Any]:
+        config = request.app.state.config
+        backend, folder_backend = _backends_or_503(request)
+        store = getattr(request.app.state, "operation_store", None)
+        if body.chat_ids is None and store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Operation store is not configured",
+            )
+        member_list_factory = getattr(request.app.state, "member_list_backend_factory", None)
+        member_list_backend = (
+            member_list_factory(request) if member_list_factory is not None else None
+        )
+        authorizer = build_authorizer(request, folder_backend=folder_backend)
+        pacer = _build_group_pacer(request)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None)
+        domain_request = BackfillReserveAdminsRequest(
+            reserve_admins=body.reserve_admins,
+            chat_ids=body.chat_ids,
+            dry_run=body.dry_run,
+            step_delay_seconds=body.step_delay_seconds,
+            group_delay_seconds=body.group_delay_seconds,
+            jitter_ratio=body.jitter_ratio,
+            rank=body.rank,
+        )
+        try:
+            result = await backfill_reserve_admins(
+                backend=backend,
+                config=config.telegram,
+                store=store,
+                member_list_backend=member_list_backend,
+                request=domain_request,
+                authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": float(getattr(exc, "seconds", 0.0) or 0.0),
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(float(getattr(exc, "seconds", 0.0) or 0.0)))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        return result.to_dict()
 
     @router.post("/groups/rename")
     async def rename(body: GroupRenameBody, request: Request) -> dict[str, Any]:

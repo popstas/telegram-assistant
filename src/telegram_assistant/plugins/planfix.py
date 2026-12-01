@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from telegram_assistant.config.models import PlanfixPluginConfig
+from telegram_assistant.messages.pacing import SleepFn, sleep_step
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -36,8 +37,14 @@ class PlanfixPlugin:
 
     name = "planfix"
 
-    def __init__(self, config: PlanfixPluginConfig) -> None:
+    def __init__(
+        self,
+        config: PlanfixPluginConfig,
+        *,
+        sleep: SleepFn | None = None,
+    ) -> None:
         self._config = config
+        self._sleep = sleep
 
     def _bot_handle(self) -> str:
         return self._config.bot_username.lstrip("@").lower()
@@ -284,6 +291,18 @@ class PlanfixPlugin:
                 continue
             seen.add(mid)
             unique.append(mid)
+
+        cleanup_delay = float(getattr(self._config, "cleanup_delay_seconds", 0.0) or 0.0)
+        cleanup_jitter = float(getattr(self._config, "cleanup_jitter_ratio", 0.0) or 0.0)
+        if cleanup_delay > 0.0:
+            logger.debug(
+                "planfix cleanup delaying deletion",
+                chat_id=chat_id,
+                topic_id=topic_id,
+                delay_seconds=cleanup_delay,
+                jitter_ratio=cleanup_jitter,
+            )
+            await sleep_step(cleanup_delay, cleanup_jitter, sleep=self._sleep)
 
         logger.debug(
             "planfix cleanup deleting",

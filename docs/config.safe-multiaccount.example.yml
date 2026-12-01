@@ -1,0 +1,185 @@
+# Safe Production Multi-Account Configuration Template
+# Copy to `data/config.yml` and replace all placeholder credentials, handles,
+# proxies, bearer tokens, and webhook URLs before running in production.
+#
+# Validated against `AppConfig` (`extra="forbid"`). Keep all custom YAML anchors
+# inside `telegram` or top-level keys only when explicitly supported, or let
+# `yaml.safe_load` resolve `&base_telegram` inside `telegram`.
+
+telegram: &base_telegram
+  api_id: 123456                                 # REPLACE_ME: integer from https://my.telegram.org
+  api_hash: "replace-with-your-api-hash"         # REPLACE_ME: API hash from https://my.telegram.org
+  session_path: "data/sessions/default/session.session"  # Also anchors the shared SQLite operations DB
+  main_account_label: "Ops-Base"
+  reserve_admins:
+    - "@ops_backup_admin"                        # REPLACE_ME: reserve admin handles granted add_admins=True
+    - "@ops_worker_admin"
+  reserve_members: []
+  default_chat_folder:
+    folder_name: "Clients"                       # Must exist in each account's Telegram folders
+  defaults:
+    enable_topics: true                          # Create new client supergroups with forum topics enabled
+    create_invite_link: true                     # Automatically mint an invite link on group creation
+    topics_layout: list                          # "list" or "tabs"
+    default_member_permissions:
+      create_topics: true
+      pin_messages: true
+    rich_markdown_spaced_paragraphs: true
+    rich_markdown_line_breaks: true
+    rich_markdown_grouping: collage
+
+  # --- Anti-ban & onboarding safety knobs ---
+  invite_only: true                              # Reject non-reserve human adds & disable contacts.ImportContacts
+  pacing_jitter_ratio: 0.3                       # +/-30% jitter on pacing delays and scheduled waits
+  group_create_step_delay_seconds: 2.5           # Pause between create -> topics -> admin -> invite steps
+  group_create_min_interval_seconds: 300.0       # Minimum 5 minutes between group creations per account
+  group_create_hourly_limit: 2                   # Hard hourly cap per account
+  group_create_daily_limit: 6                    # Hard daily cap per account
+  invite_min_interval_seconds: 15.0              # Minimum pause between invite/member mutations
+  invite_daily_limit: 20                         # Hard daily invite/member-add cap per account
+  peer_flood_quarantine_seconds: 86400           # 24h automatic quarantine on PEER_FLOOD
+  pin_min_interval_seconds: 3.0                  # Shared SQLite gate between pins on one chat
+  ttl_min_interval_seconds: 5.0                  # Shared SQLite gate between SetHistoryTTL calls
+  ttl_max_flood_wait_seconds: 3600.0
+  ttl_max_flood_wait_retries: 5
+  auto_post_login: true                          # Sync dialogs/TL profile gently on interactive/long-lived connects
+  tz_offset: 10800                               # Seconds from UTC (e.g. +3h=10800); match your proxy's timezone
+
+  # --- Default least-privilege access policy (deny-by-default) ---
+  access:
+    delete_only_session_messages: true
+    edit_only_session_messages: true
+    folder_cache_ttl: 300
+    rules:
+      - folder: "Clients"
+        permissions: [read, write]
+
+# Role-separated accounts. Keep distinct session_path and distinct proxy_url
+# per enabled account to avoid correlated IP bans.
+accounts:
+  creator_primary:
+    <<: *base_telegram
+    enabled: true
+    session_path: "data/sessions/creator_primary/session.session"
+    main_account_label: "Creator-Primary"
+    proxy_url: "socks5://user:pass@proxy-creator.example.net:1080"  # REPLACE_ME
+    tz_offset: 10800
+    access:
+      delete_only_session_messages: true
+      edit_only_session_messages: true
+      folder_cache_ttl: 300
+      rules:
+        - folder: "Clients"
+          permissions: [read, write]
+
+  worker_primary:
+    <<: *base_telegram
+    enabled: true
+    session_path: "data/sessions/worker_primary/session.session"
+    main_account_label: "Worker-Primary"
+    proxy_url: "socks5://user:pass@proxy-worker.example.net:1080"   # REPLACE_ME
+    tz_offset: 10800
+    access:
+      delete_only_session_messages: true
+      edit_only_session_messages: true
+      folder_cache_ttl: 300
+      rules:
+        - folder: "Clients"
+          permissions: [read, write, delete]
+
+  watcher_primary:
+    <<: *base_telegram
+    enabled: true
+    session_path: "data/sessions/watcher_primary/session.session"
+    main_account_label: "Watcher-Primary"
+    proxy_url: "socks5://user:pass@proxy-watcher.example.net:1080"  # REPLACE_ME
+    tz_offset: 10800
+    auto_post_login: false                       # Observer stays silent on connect (no extra catch-up RPCs)
+    access:
+      delete_only_session_messages: true
+      edit_only_session_messages: true
+      folder_cache_ttl: 300
+      rules:
+        - all: true
+          permission: read                       # Strict read-only observer account
+
+default_account: worker_primary
+retired_account_ids: []
+
+roles:
+  creator:
+    - creator_primary
+  worker:
+    - worker_primary
+    - creator_primary
+  watcher:
+    - watcher_primary
+    - worker_primary
+
+# --- Continuous Zero-Spam Watcher & Event Outbox ---
+watcher:
+  enabled: true
+  role: watcher
+  mode: multi_active                             # Parallel passive monitors with 60s canonical_key dedup
+  accounts:
+    - watcher_primary
+    - worker_primary
+  poll_interval_seconds: 10.0
+  silence_probe_seconds: 600.0                   # Active GetState ping only after 10m of complete RX silence
+  retain_event_count: 50000
+  retain_days: 30
+  enable_fts: true                               # FTS5 search (service notices & @SpamBot stay redacted)
+  enrich_join_requests: false                    # Keep false unless extra GetChatInviteImporters RPCs are required
+  enrich_invite_links: false
+  webhooks:
+    - id: crm_events
+      url: "https://hooks.example.internal/telegram/watcher"  # REPLACE_ME
+      secret: "replace-with-hmac-secret"         # REPLACE_ME: signs X-Signature-256
+      kinds:
+        - message.new
+        - member.joined_by_link
+        - join_request.pending
+        - account.health
+      folders:
+        - "Clients"
+      chat_ids: []
+      max_retries: 5
+      timeout_seconds: 10.0
+      batch_size: 20
+
+plugins:
+  planfix:
+    enabled: false                               # Set true only when using @planfix_bot groups
+    bot_username: "@planfix_bot"
+    group_title_postfix: ""
+    cleanup_messages: true
+    task_reply_wait_seconds: 5
+    cleanup_delay_seconds: 45.0                  # Delayed cleanup reduces delete-burst footprint
+    cleanup_jitter_ratio: 0.35
+
+queue:
+  max_parallel_telegram_ops: 1
+  default_retry_delay_seconds: 30
+  flood_wait_safety_margin_seconds: 10
+
+alerts:
+  webhook_url: "https://alerts.example.internal/telegram"  # REPLACE_ME (or set null for log-only)
+  flood_wait_repeat_threshold: 2
+  stuck_bulk_after_seconds: 600
+  error_rate_window: 20
+  error_rate_threshold: 0.4
+
+http:
+  host: "127.0.0.1"                              # Bind loopback behind TLS reverse proxy if exposed
+  port: 8085
+  bearer_token: "replace-with-strong-bearer-token"  # REPLACE_ME
+
+logging:
+  level: INFO
+  telethon_level: null                           # Keeps Telethon noise capped at WARNING
+
+mcp:
+  enabled: false                                 # Before setting true, configure server_url, issuer_url, OAuth & signing_secret
+  disabled_tools:
+    - telegram_members_remove
+    - telegram_chats_leave

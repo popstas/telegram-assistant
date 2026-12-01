@@ -18,7 +18,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
+from pydantic import BaseModel
+
 from telegram_assistant.access.service import AccessLevel, Authorizer
+from telegram_assistant.entities.service import EntityResolver
 
 #: Peer kinds ``ChatInfo.kind`` may report.
 CHAT_KINDS: frozenset[str] = frozenset(
@@ -166,9 +169,289 @@ async def inspect_chat(
     return await backend.inspect_chat(chat_id=chat_id, raw=raw)
 
 
+# ---------------------------------------------------------------------------
+# Chat management WRITE operations (about, leave, settings)
+# ---------------------------------------------------------------------------
+
+MAX_CHAT_ABOUT_LENGTH = 255
+_STANDARD_SLOWMODE_SECONDS = frozenset({0, 10, 30, 60, 300, 900, 3600})
+
+
+def _chat_dry_run_envelope(
+    *,
+    command: str,
+    would: str,
+    resolved: dict[str, Any],
+    planned_actions: list[str],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": "dry_run",
+        "dry_run": True,
+        "command": command,
+        "would": would,
+        "resolved": resolved,
+        "planned_actions": planned_actions,
+        "warnings": list(warnings or []),
+    }
+
+
+async def _resolve_chat_ref(
+    chat_ref: int | str,
+    resolver: EntityResolver | None,
+) -> int:
+    if isinstance(chat_ref, bool):
+        raise ValueError("chat_ref must be an integer chat_id or non-empty string")
+    if isinstance(chat_ref, int):
+        return chat_ref
+    text = str(chat_ref).strip()
+    if not text:
+        raise ValueError("chat_ref must not be empty")
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if resolver is None:
+        raise ValueError(
+            f"cannot resolve non-numeric chat_ref {chat_ref!r} without an EntityResolver"
+        )
+    resolved = await resolver.resolve(text)
+    return resolved.chat_id
+
+
+class EditChatAboutResult(BaseModel):
+    """Outcome of :func:`edit_chat_about`."""
+
+    chat_id: int
+    previous_about: str | None = None
+    about: str
+    changed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class LeaveChatResult(BaseModel):
+    """Outcome of :func:`leave_chat`."""
+
+    chat_id: int
+    left: bool = True
+    status: str = "left"
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class ChatSettingsResult(BaseModel):
+    """Outcome of :func:`set_chat_settings`."""
+
+    chat_id: int
+    slowmode_seconds: int | None = None
+    noforwards: bool | None = None
+    hidden_prehistory: bool | None = None
+    applied: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class ChatManageBackend(Protocol):
+    """Telethon-facing surface for chat management WRITE operations."""
+
+    async def get_chat_about(self, *, chat_id: int) -> str | None: ...
+
+    async def edit_chat_about(self, *, chat_id: int, about: str) -> None: ...
+
+    async def leave_chat(self, *, chat_id: int) -> None: ...
+
+    async def set_slowmode(self, *, chat_id: int, seconds: int) -> None: ...
+
+    async def set_noforwards(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None: ...
+
+
+async def edit_chat_about(
+    chat_ref: int | str,
+    about: str,
+    *,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> EditChatAboutResult | dict[str, Any]:
+    """Update a chat's description/about text (WRITE-gated, no-op if unchanged)."""
+    if len(about) > MAX_CHAT_ABOUT_LENGTH:
+        raise ValueError(
+            f"about length {len(about)} exceeds Telegram maximum of {MAX_CHAT_ABOUT_LENGTH} characters"
+        )
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    current_about: str | None = None
+    getter = getattr(backend, "get_chat_about", None)
+    if callable(getter):
+        current_about = await getter(chat_id=chat_id)
+    unchanged = (current_about or "") == about
+
+    if dry_run:
+        warnings = (
+            ["chat description is already equal to requested value (no-op)"]
+            if unchanged
+            else []
+        )
+        planned = (
+            []
+            if unchanged
+            else [f"update chat {chat_id} description via EditChatAboutRequest"]
+        )
+        return _chat_dry_run_envelope(
+            command="chats.edit_about",
+            would=f"Update description for chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "previous_about": current_about,
+                "about": about,
+                "unchanged": unchanged,
+            },
+            planned_actions=planned,
+            warnings=warnings,
+        )
+
+    if unchanged:
+        return EditChatAboutResult(
+            chat_id=chat_id,
+            previous_about=current_about,
+            about=about,
+            changed=False,
+        )
+
+    await backend.edit_chat_about(chat_id=chat_id, about=about)
+    return EditChatAboutResult(
+        chat_id=chat_id,
+        previous_about=current_about,
+        about=about,
+        changed=True,
+    )
+
+
+async def leave_chat(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> LeaveChatResult | dict[str, Any]:
+    """Leave a supergroup, channel, or basic group (WRITE-gated)."""
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        return _chat_dry_run_envelope(
+            command="chats.leave",
+            would=f"Leave chat {chat_id}",
+            resolved={"chat_id": chat_id},
+            planned_actions=[f"leave chat {chat_id}"],
+            warnings=["leaving a private chat requires a new invite link to rejoin"],
+        )
+
+    await backend.leave_chat(chat_id=chat_id)
+    return LeaveChatResult(chat_id=chat_id, left=True, status="left")
+
+
+async def set_chat_settings(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    slowmode_seconds: int | None = None,
+    noforwards: bool | None = None,
+    hidden_prehistory: bool | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> ChatSettingsResult | dict[str, Any]:
+    """Toggle slowmode, content protection (noforwards), and/or pre-history visibility (WRITE-gated)."""
+    if (
+        slowmode_seconds is None
+        and noforwards is None
+        and hidden_prehistory is None
+    ):
+        raise ValueError(
+            "set_chat_settings requires at least one of slowmode_seconds, "
+            "noforwards, or hidden_prehistory"
+        )
+    if slowmode_seconds is not None:
+        if isinstance(slowmode_seconds, bool) or slowmode_seconds < 0:
+            raise ValueError("slowmode_seconds must be a non-negative integer")
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        planned: list[str] = []
+        warnings: list[str] = []
+        if slowmode_seconds is not None:
+            planned.append(f"set slowmode to {slowmode_seconds}s on chat {chat_id}")
+            if slowmode_seconds not in _STANDARD_SLOWMODE_SECONDS:
+                warnings.append(
+                    f"slowmode_seconds={slowmode_seconds} is outside Telegram standard presets "
+                    f"({sorted(_STANDARD_SLOWMODE_SECONDS)})"
+                )
+        if noforwards is not None:
+            planned.append(f"set noforwards={noforwards} on chat {chat_id}")
+        if hidden_prehistory is not None:
+            planned.append(
+                f"set hidden_prehistory={hidden_prehistory} on chat {chat_id}"
+            )
+        return _chat_dry_run_envelope(
+            command="chats.set_settings",
+            would=f"Update settings for chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "slowmode_seconds": slowmode_seconds,
+                "noforwards": noforwards,
+                "hidden_prehistory": hidden_prehistory,
+            },
+            planned_actions=planned,
+            warnings=warnings,
+        )
+
+    applied: list[str] = []
+    if slowmode_seconds is not None:
+        await backend.set_slowmode(chat_id=chat_id, seconds=slowmode_seconds)
+        applied.append("slowmode_seconds")
+    if noforwards is not None:
+        await backend.set_noforwards(chat_id=chat_id, enabled=noforwards)
+        applied.append("noforwards")
+    if hidden_prehistory is not None:
+        await backend.set_hidden_prehistory(
+            chat_id=chat_id, enabled=hidden_prehistory
+        )
+        applied.append("hidden_prehistory")
+
+    return ChatSettingsResult(
+        chat_id=chat_id,
+        slowmode_seconds=slowmode_seconds,
+        noforwards=noforwards,
+        hidden_prehistory=hidden_prehistory,
+        applied=applied,
+    )
+
+
 __all__ = [
     "CHAT_KINDS",
+    "MAX_CHAT_ABOUT_LENGTH",
     "ChatInfo",
     "ChatInspectBackend",
+    "ChatManageBackend",
+    "ChatSettingsResult",
+    "EditChatAboutResult",
+    "LeaveChatResult",
+    "edit_chat_about",
     "inspect_chat",
+    "leave_chat",
+    "set_chat_settings",
 ]

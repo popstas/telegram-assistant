@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from telegram_assistant.chats.service import ChatInfo
-from telegram_assistant.telegram_client.errors import translate_flood_wait
+from telegram_assistant.telegram_client.errors import translate_rpc_error
 
 #: Never leaves the process: a peer credential, not metadata.
 _REDACTED_RAW_KEYS = frozenset({"access_hash"})
@@ -236,7 +236,7 @@ class TelethonChatInspectBackend:
             # ``translate_flood_wait`` returns the *same object* then, so an
             # unconditional ``raise translated from exc`` would set
             # ``exc.__cause__ is exc``.
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -261,7 +261,7 @@ class TelethonChatInspectBackend:
                 functions.channels.GetFullChannelRequest(channel=peer)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # The peer resolved (get_input_entity succeeded) but Telegram
@@ -352,7 +352,7 @@ class TelethonChatInspectBackend:
                 functions.messages.GetFullChatRequest(chat_id=peer.chat_id)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Same shape as the channel branch above: the peer resolved but
@@ -407,7 +407,7 @@ class TelethonChatInspectBackend:
             # As above: re-raise the original untouched rather than
             # ``raise exc from exc``. There is no forbidden-peer branch here —
             # a user's Full fetch has no ChannelPrivateError analogue.
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -476,7 +476,7 @@ class TelethonChatTtlBackend:
         try:
             peer = await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -510,7 +510,7 @@ class TelethonChatTtlBackend:
         try:
             result = await self._client(request)
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Mirrors the inspect adapter's two forbidden-Full-fetch branches
@@ -534,7 +534,7 @@ class TelethonChatTtlBackend:
                 functions.messages.SetHistoryTTLRequest(peer=peer, period=period)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Proven live 2026-08-05 (Migragate): Telegram answered with a
@@ -548,4 +548,137 @@ class TelethonChatTtlBackend:
             raise
 
 
-__all__ = ["TelethonChatInspectBackend", "TelethonChatTtlBackend"]
+def _is_not_modified_error(exc: BaseException, *markers: str) -> bool:
+    name = type(exc).__name__
+    msg = str(getattr(exc, "message", "") or exc)
+    return name in markers or any(marker in msg for marker in markers)
+
+
+class TelethonChatManageBackend:
+    """Adapter from Telethon ``TelegramClient`` to :class:`ChatManageBackend`."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    async def _peer(self, chat_id: int) -> Any:
+        try:
+            return await self._client.get_input_entity(chat_id)
+        except Exception as exc:
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+    async def get_chat_about(self, *, chat_id: int) -> str | None:
+        info = await TelethonChatInspectBackend(self._client).inspect_chat(
+            chat_id=chat_id, raw=False
+        )
+        return info.about
+
+    async def edit_chat_about(self, *, chat_id: int, about: str) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        try:
+            await self._client(
+                functions.messages.EditChatAboutRequest(peer=peer, about=about)
+            )
+        except Exception as exc:
+            if _is_not_modified_error(
+                exc, "ChatAboutNotModifiedError", "CHAT_ABOUT_NOT_MODIFIED"
+            ):
+                return
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+    async def leave_chat(self, *, chat_id: int) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        try:
+            if kind == "InputPeerChat":
+                await self._client(
+                    functions.messages.DeleteChatUserRequest(
+                        chat_id=peer.chat_id,
+                        user_id=types.InputUserSelf(),
+                    )
+                )
+            else:
+                await self._client(
+                    functions.channels.LeaveChannelRequest(channel=peer)
+                )
+        except Exception as exc:
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+    async def set_slowmode(self, *, chat_id: int, seconds: int) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        try:
+            await self._client(
+                functions.channels.ToggleSlowModeRequest(
+                    channel=peer, seconds=seconds
+                )
+            )
+        except Exception as exc:
+            if _is_not_modified_error(
+                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
+            ):
+                return
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+    async def set_noforwards(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        try:
+            await self._client(
+                functions.messages.ToggleNoForwardsRequest(
+                    peer=peer, enabled=enabled
+                )
+            )
+        except Exception as exc:
+            if _is_not_modified_error(
+                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
+            ):
+                return
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+    async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        try:
+            await self._client(
+                functions.channels.TogglePreHistoryHiddenRequest(
+                    channel=peer, enabled=enabled
+                )
+            )
+        except Exception as exc:
+            if _is_not_modified_error(
+                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
+            ):
+                return
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+
+
+__all__ = [
+    "TelethonChatInspectBackend",
+    "TelethonChatManageBackend",
+    "TelethonChatTtlBackend",
+]

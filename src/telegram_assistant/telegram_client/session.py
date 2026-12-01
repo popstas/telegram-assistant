@@ -11,10 +11,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
+
 from telegram_assistant.config.models import AppConfig, TelegramConfig
 from telegram_assistant.telegram_client.proxy import parse_proxy_url
+from telegram_assistant.telegram_client.session_import import (
+    ensure_code_login_profile,
+    session_file_path,
+)
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS = 0.2
+
+
+class SessionLockError(RuntimeError):
+    """Raised when another process already holds the lock for a session file."""
 
 
 class _TelethonLike(Protocol):
@@ -52,12 +65,23 @@ def _default_factory(
     api_hash: str,
     *,
     proxy: dict | None = None,
+    catch_up: bool = False,
+    auto_post_login: bool = True,
+    tz_offset: int | None = None,
+    flood_sleep_threshold: int = 0,
 ) -> _TelethonLike:
     # Imported lazily so tests do not require Telethon to be installed or for
     # the import to succeed before they are able to swap in a mock factory.
-    from telethon import TelegramClient
+    from telegram_assistant.telegram_client.session_import import create_session_client
 
-    kwargs: dict = {}
+    kwargs: dict = {
+        "flood_sleep_threshold": flood_sleep_threshold,
+        "auto_post_login": auto_post_login,
+    }
+    if catch_up:
+        kwargs["catch_up"] = True
+    if tz_offset is not None:
+        kwargs["tz_offset"] = tz_offset
     if proxy is not None:
         try:
             import python_socks  # noqa: F401
@@ -67,7 +91,13 @@ def _default_factory(
                 "Install with: pip install 'python-socks[asyncio]'"
             ) from exc
         kwargs["proxy"] = proxy
-    return TelegramClient(session_path, api_id, api_hash, **kwargs)
+    return create_session_client(session_path, api_id, api_hash, **kwargs)
+
+
+# Captured before tests can monkeypatch `_default_factory` so production
+# side-effects (mkdir, interprocess FileLock, opentele2 kwargs, code-login
+# profile creation) only run for the real factory, not mock lambdas.
+_REAL_DEFAULT_FACTORY = _default_factory
 
 
 class TelethonSessionManager:
@@ -78,10 +108,26 @@ class TelethonSessionManager:
         telegram_config: TelegramConfig,
         *,
         client_factory: ClientFactory | None = None,
+        lock_session: bool | None = None,
+        lock_timeout_seconds: float = DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS,
     ) -> None:
         self._config = telegram_config
         self._factory: ClientFactory = client_factory or _default_factory
         self._client: _TelethonLike | None = None
+        self._lock = asyncio.Lock()
+        self._connected = False
+        self._before_connect = None
+        self._lock_session = lock_session
+        self._lock_timeout = max(float(lock_timeout_seconds), 0.0)
+        self._session_file_lock: FileLock | None = None
+        self._last_authorized: bool | None = None
+        self._last_auth_checked_at: float = 0.0
+        self._last_me: Any | None = None
+
+    def configure_watcher(self, before_connect) -> None:
+        if before_connect is not None and self._client is not None:
+            raise RuntimeError("Configure the watcher before connecting its account")
+        self._before_connect = before_connect
 
     @property
     def config(self) -> TelegramConfig:
@@ -95,6 +141,71 @@ class TelethonSessionManager:
     def account_label(self) -> str:
         return self._config.main_account_label
 
+    @property
+    def is_connected(self) -> bool:
+        """Return ``True`` when the underlying client is currently connected."""
+        if self._client is None or not self._connected:
+            return False
+        fn = getattr(self._client, "is_connected", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return True
+
+    def record_authorized(
+        self,
+        authorized: bool,
+        *,
+        me: Any | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Update cached authorization metadata used by passive health probes."""
+        self._last_authorized = bool(authorized)
+        self._last_auth_checked_at = float(now) if now is not None else time.monotonic()
+        if me is not None or not authorized:
+            self._last_me = me
+
+    def _should_acquire_file_lock(self, session_file: Path) -> bool:
+        if self._lock_session is False:
+            return False
+        if self._lock_session is True or self._factory is _REAL_DEFAULT_FACTORY:
+            return True
+        return session_file.exists()
+
+    def _acquire_session_file_lock(self, session_file: Path) -> None:
+        if self._session_file_lock is not None and self._session_file_lock.is_locked:
+            return
+        if not self._should_acquire_file_lock(session_file):
+            return
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = str(session_file) + ".lock"
+        file_lock = FileLock(
+            lock_path,
+            timeout=self._lock_timeout,
+            thread_local=False,
+            preserve_lock_file=True,
+            fallback_to_soft=False,
+        )
+        try:
+            file_lock.acquire()
+        except FileLockTimeout as exc:
+            raise SessionLockError(
+                f"Telegram session '{session_file}' is already locked by another process; "
+                "refusing concurrent open to prevent AUTH_KEY_DUPLICATED"
+            ) from exc
+        self._session_file_lock = file_lock
+
+    def _release_session_file_lock(self) -> None:
+        file_lock = self._session_file_lock
+        self._session_file_lock = None
+        if file_lock is not None and file_lock.is_locked:
+            try:
+                file_lock.release()
+            except Exception:
+                logger.warning("telethon session lock release failed", exc_info=True)
+
     async def get_client(self, *, quiet: bool = False) -> _TelethonLike:
         """Return a connected client, creating one on first use.
 
@@ -107,74 +218,97 @@ class TelethonSessionManager:
         DEBUG so the repeating ``/health`` probe does not spam INFO logs;
         warnings/errors are always logged. Defaults to INFO for normal callers.
         """
-        connect_log = logger.debug if quiet else logger.info
-        session_path = str(Path(self._config.session_path).expanduser())
-        client_created = False
-        if self._client is None:
+        async with self._lock:
+            is_connected = getattr(self._client, "is_connected", None)
+            if self._client is not None and self._connected:
+                if is_connected is None or is_connected():
+                    return self._client
+            session_file = session_file_path(self._config.session_path)
+            if session_file.with_name(session_file.name + ".import-lock").exists():
+                raise RuntimeError("Session import is in progress; retry after it completes")
+            session_path = str(session_file)
             proxy = parse_proxy_url(self._config.proxy_url)
             factory_kwargs: dict = {"proxy": proxy} if proxy is not None else {}
-            try:
+            if self._factory is _REAL_DEFAULT_FACTORY:
+                if self._before_connect is not None:
+                    factory_kwargs["catch_up"] = True
+                factory_kwargs["auto_post_login"] = getattr(
+                    self._config, "auto_post_login", True
+                )
+                tz_offset = getattr(self._config, "tz_offset", None)
+                if tz_offset is not None:
+                    factory_kwargs["tz_offset"] = tz_offset
                 Path(session_path).parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
-            self._client = self._factory(
-                session_path,
-                self._config.api_id,
-                self._config.api_hash,
-                **factory_kwargs,
-            )
-            client_created = True
-        started = time.perf_counter()
-        connect_log(
-            "telethon connect start account_label=%s session_path=%s client_created=%s",
-            self.account_label,
-            session_path,
-            client_created,
-        )
-        try:
-            await self._client.connect()
-        except asyncio.CancelledError:
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            logger.warning(
-                "telethon connect cancelled account_label=%s session_path=%s duration_ms=%s",
+            else:
+                try:
+                    Path(session_path).parent.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    if self._lock_session is True:
+                        raise
+            self._acquire_session_file_lock(session_file)
+            client = self._client
+            if client is None:
+                try:
+                    client = self._factory(
+                        session_path,
+                        self._config.api_id,
+                        self._config.api_hash,
+                        **factory_kwargs,
+                    )
+                except BaseException:
+                    self._release_session_file_lock()
+                    raise
+                self._client = client
+            started = time.perf_counter()
+            connect_log = logger.debug if quiet else logger.info
+            connect_log(
+                "telethon connect start account_label=%s session_path=%s",
                 self.account_label,
                 session_path,
-                duration_ms,
             )
-            self._client = None
-            raise
-        except Exception as exc:
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            logger.warning(
-                "telethon connect failed account_label=%s session_path=%s duration_ms=%s error_type=%s error=%s",
+            try:
+                if self._before_connect is not None:
+                    await self._before_connect(client)
+                await client.connect()
+            except BaseException:
+                self._client = None
+                self._connected = False
+                try:
+                    await client.disconnect()
+                except Exception:
+                    logger.warning("telethon failed connection cleanup", exc_info=True)
+                finally:
+                    self._release_session_file_lock()
+                raise
+            self._connected = True
+            connect_log(
+                "telethon connect success account_label=%s session_path=%s duration_ms=%s",
                 self.account_label,
                 session_path,
-                duration_ms,
-                type(exc).__name__,
-                exc,
+                int((time.perf_counter() - started) * 1000),
             )
-            self._client = None
-            raise
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        connect_log(
-            "telethon connect success account_label=%s session_path=%s duration_ms=%s",
-            self.account_label,
-            session_path,
-            duration_ms,
-        )
-        return self._client
+            return client
 
     async def disconnect(self) -> None:
-        if self._client is not None:
-            await self._client.disconnect()
+        async with self._lock:
+            client = self._client
+            self._client = None
+            self._connected = False
+            self._last_authorized = None
+            self._last_auth_checked_at = 0.0
+            self._last_me = None
+            try:
+                if client is not None:
+                    await client.disconnect()
+            finally:
+                self._release_session_file_lock()
 
     async def reset(self) -> None:
         """Drop the in-memory client (next call will reconnect)."""
         await self.disconnect()
-        self._client = None
 
     def session_path_exists(self) -> bool:
-        return Path(self._config.session_path).expanduser().exists()
+        return session_file_path(self._config.session_path).exists()
 
     async def state(self, *, quiet: bool = False) -> SessionState:
         """Probe the client and return a snapshot of its authorization state.
@@ -194,6 +328,7 @@ class TelethonSessionManager:
             bool(authorized),
         )
         me = await client.get_me() if authorized else None
+        self.record_authorized(bool(authorized), me=me)
         if me is not None:
             state_log(
                 "telethon get_me success account_label=%s user_id=%s username=%s",
@@ -206,6 +341,54 @@ class TelethonSessionManager:
             account_label=self.account_label,
             session_path=self.session_path,
             me=me,
+        )
+
+    async def cached_state(
+        self,
+        *,
+        ttl_seconds: float = 60.0,
+        active_probe: bool = False,
+        quiet: bool = True,
+        now: float | None = None,
+    ) -> SessionState:
+        """Return session state without waking disconnected accounts or spamming ``get_me``.
+
+        When ``active_probe=True``, delegates to :meth:`state`. Otherwise:
+        - If not currently connected, returns an unauthorized snapshot without
+          calling ``connect()`` or ``get_me()``.
+        - If connected and the cached authorization is within ``ttl_seconds``,
+          returns the cached snapshot with zero Telegram RPCs.
+        - If connected and the cache is stale, calls ``is_user_authorized()``
+          (never ``get_me()``) and refreshes the TTL cache.
+        """
+        if active_probe:
+            return await self.state(quiet=quiet)
+        if not self.is_connected or self._client is None:
+            return SessionState(
+                authorized=False,
+                account_label=self.account_label,
+                session_path=self.session_path,
+                me=None,
+            )
+        current = float(now) if now is not None else time.monotonic()
+        if (
+            self._last_authorized is not None
+            and ttl_seconds > 0
+            and (current - self._last_auth_checked_at) < ttl_seconds
+        ):
+            return SessionState(
+                authorized=self._last_authorized,
+                account_label=self.account_label,
+                session_path=self.session_path,
+                me=self._last_me,
+            )
+        authorized = bool(await self._client.is_user_authorized())
+        self.record_authorized(authorized, me=self._last_me if authorized else None, now=current)
+        return SessionState(
+            authorized=authorized,
+            account_label=self.account_label,
+            session_path=self.session_path,
+            me=self._last_me,
         )
 
     async def interactive_login(
@@ -221,13 +404,24 @@ class TelethonSessionManager:
         authorized the prompts are not invoked and the existing identity is
         returned unchanged.
         """
-        phone_prompt = phone_prompt or (lambda: input("Phone (international format, +...): ").strip())
+        phone_prompt = phone_prompt or (
+            lambda: input("Phone (international format, +...): ").strip()
+        )
         code_prompt = code_prompt or (lambda: input("Login code: ").strip())
         password_prompt = password_prompt or (lambda: getpass.getpass("2FA password: "))
+
+        if self._factory is _REAL_DEFAULT_FACTORY:
+            ensure_code_login_profile(
+                self._config.session_path,
+                self._config.api_id,
+                self._config.api_hash,
+                tz_offset=getattr(self._config, "tz_offset", None),
+            )
 
         client = await self.get_client()
         if await client.is_user_authorized():
             me = await client.get_me()
+            self.record_authorized(True, me=me)
             return SessionState(
                 authorized=True,
                 account_label=self.account_label,
@@ -257,6 +451,7 @@ class TelethonSessionManager:
             await client.sign_in(password=password)
 
         me = await client.get_me()
+        self.record_authorized(True, me=me)
         return SessionState(
             authorized=True,
             account_label=self.account_label,

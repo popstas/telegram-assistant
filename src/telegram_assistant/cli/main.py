@@ -3,31 +3,53 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import tempfile
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
 from telegram_assistant import __version__
-from telegram_assistant.config import ConfigError, load_config
+from telegram_assistant.cli.accounts import accounts_app
+from telegram_assistant.cli.profile_dialogs import dialogs_app, profile_app
+from telegram_assistant.cli.watcher import watcher_app
+from telegram_assistant.config import AppConfig, ConfigError, load_config
 from telegram_assistant.health import collect_health, default_database_path
 from telegram_assistant.members import DEFAULT_MEMBER_LIST_LIMIT
 from telegram_assistant.observability.logging import configure_logging
 from telegram_assistant.persistence import (
+    IdempotencyConflictError,
     OperationNotFoundError,
     OperationStatus,
     OperationStore,
 )
+from telegram_assistant.telegram_client.accounts import (
+    AccountRegistry,
+    AccountSelectionError,
+    RoleAssignmentNotFound,
+    RoleSelectionError,
+    resolve_account,
+)
+from telegram_assistant.telegram_client.roles import request_fingerprint
 from telegram_assistant.telegram_client.session import (
     TelethonSessionManager,
 )
+from telegram_assistant.worker.queue import FloodWaitError
+
+try:
+    from typer._click.globals import get_current_context
+except ImportError:  # Older Typer releases use Click directly.
+    from click import get_current_context
 
 
 def _apply_logging_from_config(config_path: Path | None) -> None:
     """Honor `logging.level` from config when present; ignore failures."""
     try:
-        config = load_config(config_path)
+        config = _effective_config(config_path)
     except Exception:
         return
     try:
@@ -39,12 +61,220 @@ def _apply_logging_from_config(config_path: Path | None) -> None:
     except Exception:
         return
 
+
 app = typer.Typer(
     name="telegram-assistant",
     help="Telegram automation service (MTProto/Telethon).",
     no_args_is_help=True,
     add_completion=False,
 )
+
+
+_account_selection: ContextVar[str | None] = ContextVar("account_selection", default=None)
+_role_selection: ContextVar[tuple[str | None, str | None]] = ContextVar(
+    "role_selection", default=(None, None)
+)
+_ROLE_READ_COMMANDS = {
+    ("access", "check"),
+    ("access", "list"),
+    ("chats", "inspect"),
+    ("contacts", "list"),
+    ("dialogs", "recent"),
+    ("folders", "inspect"),
+    ("folders", "unread"),
+    ("groups", "get-layout"),
+    ("health",),
+    ("invites", "check"),
+    ("invites", "list"),
+    ("invites", "requests"),
+    ("members", "list"),
+    ("messages", "recent"),
+    ("messages", "search"),
+    ("profile", "get"),
+    ("topics", "list"),
+}
+
+
+@app.callback()
+def select_account(
+    ctx: typer.Context,
+    account: str | None = typer.Option(None, "--account", help="Immutable configured account ID."),
+    role: str | None = typer.Option(None, "--role", help="Select an authorized account from a role."),
+    request_id: str | None = typer.Option(
+        None, "--request-id", help="Stable request ID that binds a role mutation to its account."
+    ),
+) -> None:
+    if account is not None and (role is not None or request_id is not None):
+        raise typer.BadParameter("--account is mutually exclusive with --role and --request-id")
+    if request_id is not None and role is None and ctx.invoked_subcommand != "operations":
+        raise typer.BadParameter("--request-id requires --role outside the operations commands")
+    if role is not None and ctx.invoked_subcommand in {"auth", "accounts", "version", "watcher"}:
+        raise typer.BadParameter("--role is not supported by this command")
+    token = _account_selection.set(account)
+    role_token = _role_selection.set((role, request_id))
+    ctx.call_on_close(lambda: _account_selection.reset(token))
+    ctx.call_on_close(lambda: _role_selection.reset(role_token))
+
+
+def _selected_account() -> str | None:
+    return _account_selection.get()
+
+
+def _snapshot_role_input(ctx: typer.Context, param, value: Path | None):
+    if value is None or _role_selection.get()[0] is None:
+        return value
+    original = value.expanduser().resolve()
+    temporary = tempfile.TemporaryDirectory(prefix="telegram-role-input-")
+    snapshot = Path(temporary.name) / original.name
+    digest = hashlib.sha256()
+    try:
+        with original.open("rb") as source, snapshot.open("xb") as target:
+            while block := source.read(1024 * 1024):
+                digest.update(block)
+                target.write(block)
+    except OSError as exc:
+        temporary.cleanup()
+        raise typer.BadParameter("Cannot snapshot the role request input file") from exc
+    ctx.call_on_close(temporary.cleanup)
+    ctx.meta.setdefault("telegram_role_inputs", {})[param.name] = {"path":str(original),"sha256":digest.hexdigest()}
+    return snapshot
+
+
+def _disable_auto_post_login(telegram_config):
+    """Return a copy of TelegramConfig with ``auto_post_login=False`` for short CLI calls."""
+    if hasattr(telegram_config, "model_copy"):
+        return telegram_config.model_copy(update={"auto_post_login": False})
+    return telegram_config
+
+
+def _config_without_auto_post_login(config: AppConfig) -> AppConfig:
+    """Return a config copy with ``auto_post_login=False`` across all accounts."""
+    if not hasattr(config, "model_copy"):
+        return config
+    updates: dict[str, object] = {}
+    if getattr(config, "telegram", None) is not None and hasattr(
+        config.telegram, "model_copy"
+    ):
+        updates["telegram"] = _disable_auto_post_login(config.telegram)
+    if getattr(config, "accounts", None):
+        updates["accounts"] = {
+            aid: _disable_auto_post_login(acc) for aid, acc in config.accounts.items()
+        }
+    return config.model_copy(update=updates) if updates else config
+
+
+def _run_cli_async(coro):
+    """Run ``coro`` on the active CLI ``asyncio.Runner`` (if one is open) or ``asyncio.run``."""
+    ctx = get_current_context(silent=True)
+    runner = ctx.meta.get("telegram_cli_runner") if ctx is not None else None
+    if runner is not None:
+        return runner.run(coro)
+    return asyncio.run(coro)
+
+
+def _effective_config(config_path: Path | None) -> AppConfig:
+    role, request_id = _role_selection.get()
+    if role is None and request_id is None:
+        return resolve_account(load_config(config_path), _selected_account())[1]
+
+    ctx = get_current_context(silent=True)
+    if ctx is None or ctx.parent is None:
+        raise RoleSelectionError("Role selection requires a Telegram command")
+    cached = ctx.meta.get("telegram_role_config")
+    if cached is not None and cached[0] == config_path:
+        return cached[1]
+
+    commands = []
+    current = ctx
+    while current.parent is not None:
+        commands.append(current.command.name)
+        current = current.parent
+    command = tuple(reversed(commands))
+    if command == ("access", "add"):
+        raise RoleSelectionError("The access add command requires account selection without a role")
+
+    config = _config_without_auto_post_login(load_config(config_path))
+    registry = AccountRegistry(config)
+    database_path = default_database_path(config)
+
+    runner = ctx.meta.get("telegram_cli_runner")
+    if runner is None:
+        runner = asyncio.Runner()
+        ctx.meta["telegram_cli_runner"] = runner
+
+        def _cleanup_cli_runner() -> None:
+            role_entry = ctx.meta.pop("telegram_role_manager", None)
+            if role_entry is not None:
+                _aid, mgr = role_entry
+                if mgr is not None and getattr(mgr, "is_connected", False):
+                    try:
+                        runner.run(mgr.disconnect())
+                    except Exception:
+                        pass
+            try:
+                runner.close()
+            except Exception:
+                pass
+            ctx.meta.pop("telegram_cli_runner", None)
+
+        ctx.call_on_close(_cleanup_cli_runner)
+
+    async def resolve() -> tuple[str, TelethonSessionManager | None]:
+        if command[0] == "operations":
+            if request_id is None:
+                raise RoleSelectionError("Operation commands require --account or a bound --request-id")
+            assignment = await registry.role_assignment(request_id, database_path=database_path)
+            if assignment is None:
+                raise RoleAssignmentNotFound("No role assignment exists for the request ID")
+            registry.check_assignment(assignment, role)
+            return assignment.account_id, None
+        write = command not in _ROLE_READ_COMMANDS
+        fingerprint = None
+        if write and request_id is not None:
+            fingerprint = request_fingerprint(
+                "cli", " ".join(command), {k: ctx.meta.get("telegram_role_inputs", {}).get(k, v) for k, v in ctx.params.items() if k != "config_path"}
+            )
+        try:
+            account_id = await registry.resolve_role(
+                role,
+                request_id,
+                write=write,
+                fingerprint=fingerprint,
+                database_path=database_path,
+            )
+        except BaseException:
+            try:
+                await registry.disconnect()
+            except Exception:
+                pass
+            raise
+        # Keep the winning account's already-open TelethonSessionManager alive
+        # for the command to reuse (avoiding a double connect/disconnect cycle),
+        # while cleanly disconnecting any rejected probe candidates.
+        selected_manager = registry.get_existing_manager(account_id)
+        for aid, mgr in list(getattr(registry, "_managers", {}).items()):
+            if aid != account_id:
+                try:
+                    await mgr.disconnect()
+                except Exception:
+                    pass
+        return account_id, selected_manager
+
+    try:
+        account_id, selected_manager = runner.run(resolve())
+    except FloodWaitError as exc:
+        raise RoleSelectionError(f"Telegram rate limit: retry after {exc.seconds} seconds") from exc
+    effective = registry.resolve(account_id)[1]
+    ctx.meta["telegram_role_config"] = (config_path, effective)
+    if selected_manager is not None:
+        ctx.meta["telegram_role_manager"] = (account_id, selected_manager)
+    return effective
+
+
+app.add_typer(accounts_app, name="accounts")
+app.add_typer(profile_app, name="profile")
+app.add_typer(dialogs_app, name="dialogs")
+app.add_typer(watcher_app, name="watcher")
 
 
 # --- auth -------------------------------------------------------------------
@@ -59,10 +289,16 @@ def _format_me(me: object) -> str:
     return ", ".join(parts) if parts else repr(me)
 
 
-def _build_session_manager(config_path: Path | None) -> TelethonSessionManager:
+def _build_session_manager(
+    config_path: Path | None,
+    *,
+    config: AppConfig | None = None,
+    auto_post_login: bool = False,
+) -> TelethonSessionManager:
     try:
-        config = load_config(config_path)
-    except ConfigError as exc:
+        if config is None:
+            config = _effective_config(config_path)
+    except (ConfigError, AccountSelectionError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     try:
@@ -73,50 +309,137 @@ def _build_session_manager(config_path: Path | None) -> TelethonSessionManager:
         )
     except Exception:
         pass
-    return TelethonSessionManager(config.telegram)
+    ctx = get_current_context(silent=True)
+    if ctx is not None:
+        role_entry = ctx.meta.get("telegram_role_manager")
+        if role_entry is not None:
+            role_account_id, open_manager = role_entry
+            if (
+                open_manager is not None
+                and role_account_id == getattr(config, "account_id", None)
+            ):
+                return open_manager
+    telegram_cfg = (
+        config.telegram
+        if auto_post_login
+        else _disable_auto_post_login(config.telegram)
+    )
+    return TelethonSessionManager(telegram_cfg)
 
 
 @app.command("auth")
 def auth_cmd(
-    config_path: Path | None = typer.Option(  # noqa: B008
-        None,
-        "--config",
-        "-c",
-        help="Path to config.yml (defaults: ./data/config.yml, then ~/.config/telegram-assistant/config.yml).",
-        exists=False,
+    account: str | None = typer.Option(None, "--account", help="Account ID to authorize."),
+    method: str = typer.Option(
+        "code", "--method", help="Authorization method: code, auto, session, telethon, pyrogram, tdata, or auth-key."
     ),
+    source: Annotated[
+        Path | None, typer.Option("--source", help="Source .session file or TData directory.")
+    ] = None,
+    metadata_path: Annotated[
+        Path | None, typer.Option("--json", help="JSON profile for a session import.")
+    ] = None,
+    tdata_account: int | None = typer.Option(
+        None, "--tdata-account", help="Zero-based account index within TData."
+    ),
+    tdata_passcode: bool = typer.Option(
+        False, "--tdata-passcode", help="Prompt privately for the local TData passcode."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate an import without saving files or connecting."
+    ),
+    config_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to config.yml (defaults: ./data/config.yml, then ~/.config/telegram-assistant/config.yml).",
+        ),
+    ] = None,
 ) -> None:
-    """Interactive Telethon login for the technical account."""
+    """Log in by code or import a selected account's existing session locally."""
+    if account is not None:
+        _account_selection.set(account)
+    if method not in {"code", "auto", "session", "telethon", "pyrogram", "tdata", "auth-key"}:
+        raise typer.BadParameter("Choose code, auto, session, telethon, pyrogram, tdata, or auth-key", param_hint="--method")
+    if method == "code":
+        if (
+            source is not None
+            or metadata_path is not None
+            or tdata_account is not None
+            or tdata_passcode
+            or dry_run
+        ):
+            raise typer.BadParameter("Import options require --method session or --method tdata")
+    elif source is None:
+        raise typer.BadParameter("--source is required for session imports")
+    if method not in {"tdata", "auto"} and (tdata_account is not None or tdata_passcode):
+        raise typer.BadParameter("TData options require --method tdata")
+    if method == "code" and metadata_path is not None:
+        raise typer.BadParameter("--json requires --method session")
+
+    if method != "code":
+        from telegram_assistant.telegram_client.session_import import import_session
+
+        config = _load_config_or_exit(config_path)
+        destination = Path(config.telegram.session_path).expanduser()
+        try:
+            passcode = typer.prompt("Local TData passcode", hide_input=True) if tdata_passcode else None
+            result = asyncio.run(import_session(source, destination, format=method,
+                metadata_path=metadata_path, account_index=tdata_account,
+                passcode=passcode, dry_run=dry_run))
+        except (ValueError, OSError) as exc:
+            typer.echo(f"Import failed: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        payload = {
+            "status": "dry_run" if dry_run else "imported",
+            "account_id": config.account_id,
+            **result,
+        }
+        if dry_run:
+            payload.update(
+                {
+                    "command": "auth.import",
+                    "would": f"import a {method} session for account {config.account_id}",
+                    "resolved": {"account_id": config.account_id, "method": method, **result},
+                    "planned_actions": [
+                        "publish the validated session and client profile at the configured destination"
+                    ],
+                    "warnings": [],
+                }
+            )
+        typer.echo(json.dumps(payload))
+        return
+
     manager = _build_session_manager(config_path)
 
     async def _run() -> None:
-        state = await manager.state()
-        if state.authorized:
+        try:
+            state = await manager.state()
+            if state.authorized:
+                typer.echo(
+                    "Telethon session already authorized: "
+                    f"{_format_me(state.me)} "
+                    f"(label={state.account_label}, session={state.session_path})"
+                )
+                return
             typer.echo(
-                "Telethon session already authorized: "
-                f"{_format_me(state.me)} "
-                f"(label={state.account_label}, session={state.session_path})"
+                f"Starting interactive login for label '{state.account_label}'. "
+                f"Session will be stored at: {state.session_path}"
             )
+            new_state = await manager.interactive_login()
+            typer.echo(
+                f"Login successful: {_format_me(new_state.me)} (session={new_state.session_path})"
+            )
+        finally:
             await manager.disconnect()
-            return
-
-        typer.echo(
-            f"Starting interactive login for label '{state.account_label}'. "
-            f"Session will be stored at: {state.session_path}"
-        )
-        new_state = await manager.interactive_login()
-        typer.echo(
-            "Login successful: "
-            f"{_format_me(new_state.me)} (session={new_state.session_path})"
-        )
-        await manager.disconnect()
 
     try:
-        asyncio.run(_run())
-    except KeyboardInterrupt:  # pragma: no cover - interactive only
+        _run_cli_async(_run())
+    except KeyboardInterrupt:
         typer.echo("Aborted.", err=True)
         raise typer.Exit(code=130) from None
-    except Exception as exc:  # pragma: no cover - depends on Telegram
+    except Exception as exc:
         typer.echo(f"Auth failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -126,8 +449,8 @@ def auth_cmd(
 
 def _load_config_or_exit(config_path: Path | None):
     try:
-        return load_config(config_path)
-    except ConfigError as exc:
+        return _effective_config(config_path)
+    except (ConfigError, AccountSelectionError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
 
@@ -146,6 +469,10 @@ def _raise_for_access_or_entity_error(exc: BaseException) -> None:
 
     Anything else is left for the caller's generic handler.
     """
+    if isinstance(exc, IdempotencyConflictError):
+        typer.echo(f"operation conflict: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
     from telegram_assistant.access import AccessDenied
     from telegram_assistant.entities import (
         AmbiguousEntityError,
@@ -158,6 +485,22 @@ def _raise_for_access_or_entity_error(exc: BaseException) -> None:
     if isinstance(exc, (AmbiguousEntityError, EntityNotFoundError)):
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
+
+    from telegram_assistant.groups.service import InviteOnlyViolationError
+    from telegram_assistant.telegram_client.errors import (
+        AccountSafetyError,
+        BudgetExceededError,
+    )
+
+    if isinstance(exc, InviteOnlyViolationError):
+        typer.echo(f"invite_only violation: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if isinstance(exc, BudgetExceededError):
+        typer.echo(f"operation budget exceeded: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if isinstance(exc, AccountSafetyError):
+        typer.echo(f"account safety error ({exc.code}): {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _cli_folder_membership_cache(config):
@@ -176,7 +519,9 @@ def _cli_folder_membership_cache(config):
     from telegram_assistant.persistence.folder_cache import FolderMembershipCache
 
     try:
-        return FolderMembershipCache(default_database_path(config))
+        return FolderMembershipCache(
+            default_database_path(config), account_id=getattr(config, "account_id", "default")
+        )
     except Exception:
         return None
 
@@ -197,7 +542,7 @@ def _cli_pin_pacer(config):
         from telegram_assistant.persistence.rate_gate import RateGateStore
 
         try:
-            gate = RateGateStore(default_database_path(config))
+            gate = RateGateStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
         except Exception:
             gate = None
     return Pacer(gate, min_interval_seconds=interval)
@@ -301,7 +646,7 @@ def health_cmd(
 ) -> None:
     """Report service health (telegram session, database, default folder)."""
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _run() -> dict[str, str]:
         try:
@@ -314,7 +659,7 @@ def health_cmd(
         return report.to_dict()
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except Exception as exc:  # pragma: no cover - defensive guard
         typer.echo(f"Health check failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -346,8 +691,8 @@ def _build_group_backends(config_path: Path | None):
     commands stay cheap.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
-    store = OperationStore(default_database_path(config))
+    manager = _build_session_manager(config_path, config=config)
+    store = OperationStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -454,6 +799,11 @@ def groups_create(
         "--skip-folder",
         help="Do not place the new group into any folder.",
     ),
+    invite_only: bool | None = typer.Option(
+        None,
+        "--invite-only/--no-invite-only",
+        help="Enforce invite-only mode (reject programmatic human invitees and disable ImportContacts).",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -542,9 +892,21 @@ def groups_create(
         folder_name=folder_name,
         folder_id=folder_id,
         skip_folder=skip_folder,
+        invite_only=invite_only,
     )
 
     if dry_run:
+        from telegram_assistant.groups.service import _validate_invite_only
+
+        try:
+            _validate_invite_only(
+                request=request, config=config.telegram, plugins=plugins
+            )
+        except Exception as exc:
+            _raise_for_access_or_entity_error(exc)
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+
         if not request.title.strip() and request.external_ref is None:
             typer.echo(
                 "group create requires external_ref or non-empty title",
@@ -620,7 +982,7 @@ def groups_create(
                         pass
 
             try:
-                folder_payload = asyncio.run(_check_folder())
+                folder_payload = _run_cli_async(_check_folder())
             except FolderError as exc:
                 typer.echo(str(exc), err=True)
                 raise typer.Exit(code=2) from exc
@@ -721,6 +1083,32 @@ def groups_create(
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
             )
+            pacer = None
+            rate_gate = None
+            min_interval = float(
+                getattr(config.telegram, "group_create_min_interval_seconds", 0.0) or 0.0
+            )
+            hourly_limit = int(getattr(config.telegram, "group_create_hourly_limit", 0) or 0)
+            daily_limit = int(getattr(config.telegram, "group_create_daily_limit", 0) or 0)
+            jitter_ratio = float(getattr(config.telegram, "pacing_jitter_ratio", 0.0) or 0.0)
+            if min_interval > 0.0 or hourly_limit > 0 or daily_limit > 0:
+                from telegram_assistant.messages import Pacer
+                from telegram_assistant.persistence.rate_gate import RateGateStore
+
+                try:
+                    rate_gate = RateGateStore(
+                        default_database_path(config),
+                        account_id=getattr(config, "account_id", "default"),
+                    )
+                except Exception:
+                    rate_gate = None
+                pacer = Pacer(
+                    rate_gate,
+                    min_interval_seconds=min_interval,
+                    jitter_ratio=jitter_ratio,
+                    hourly_limit=hourly_limit,
+                    daily_limit=daily_limit,
+                )
             result, op = await create_group(
                 backend=group_backend,
                 folder_backend=folder_backend,
@@ -729,6 +1117,9 @@ def groups_create(
                 request=request,
                 plugins=plugins,
                 authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -741,7 +1132,7 @@ def groups_create(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (GroupCreatePending, GroupCreateNeedsReview, GroupCreateFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -825,13 +1216,24 @@ def groups_set_layout(
 
     async def _run() -> dict[str, object]:
         try:
-            group_backend, _folder_backend = await open_backends()
+            group_backend, folder_backend = await open_backends()
+            resolver = None
+            if config.telegram.access is not None:
+                from telegram_assistant.entities import TelethonEntityResolver
+
+                resolver = TelethonEntityResolver(await manager.get_client())
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
             request = LayoutSetRequest(
                 telegram_chat_id=chat_id,
                 layout=effective_layout,  # type: ignore[arg-type]
             )
             result, op = await set_topics_layout(
-                backend=group_backend, store=store, request=request
+                backend=group_backend,
+                store=store,
+                request=request,
+                authorizer=authorizer,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -844,7 +1246,7 @@ def groups_set_layout(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (
         GroupLayoutSetPending,
         GroupLayoutSetNeedsReview,
@@ -853,6 +1255,7 @@ def groups_set_layout(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
         typer.echo(f"groups set-layout failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -877,13 +1280,23 @@ def groups_get_layout(
     """Read the current topics layout ('list' or 'tabs') for a forum chat."""
     from telegram_assistant.groups import get_topics_layout
 
-    _config, manager, _store, open_backends = _build_group_backends(config_path)
+    config, manager, _store, open_backends = _build_group_backends(config_path)
 
     async def _run() -> str:
         try:
-            group_backend, _folder_backend = await open_backends()
+            group_backend, folder_backend = await open_backends()
+            resolver = None
+            if config.telegram.access is not None:
+                from telegram_assistant.entities import TelethonEntityResolver
+
+                resolver = TelethonEntityResolver(await manager.get_client())
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
             return await get_topics_layout(
-                backend=group_backend, telegram_chat_id=chat_id
+                backend=group_backend,
+                telegram_chat_id=chat_id,
+                authorizer=authorizer,
             )
         finally:
             try:
@@ -892,12 +1305,128 @@ def groups_get_layout(
                 pass
 
     try:
-        layout = asyncio.run(_run())
+        layout = _run_cli_async(_run())
     except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
         typer.echo(f"groups get-layout failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(layout)
+
+
+@groups_app.command("backfill-admins")
+def groups_backfill_admins(
+    chat_id: list[int] | None = typer.Option(  # noqa: B008
+        None,
+        "--chat-id",
+        help="Target chat ID (repeatable). When omitted, reads completed group_create ops from OperationStore.",
+    ),
+    reserve_admin: list[str] | None = typer.Option(  # noqa: B008
+        None,
+        "--reserve-admin",
+        help="Override reserve admins to backfill (repeatable; defaults to telegram.reserve_admins).",
+    ),
+    rank: str = typer.Option(
+        "admin",
+        "--rank",
+        help="Custom admin title for promoted reserve admins.",
+    ),
+    step_delay: float | None = typer.Option(
+        None,
+        "--step-delay",
+        help="Delay in seconds between steps.",
+    ),
+    group_delay: float | None = typer.Option(
+        None,
+        "--group-delay",
+        help="Delay in seconds between groups.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview planned admin backfills without mutating Telegram.",
+    ),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--config",
+        "-c",
+        help="Path to config.yml (defaults: ./data/config.yml, then ~/.config/telegram-assistant/config.yml).",
+        exists=False,
+    ),
+) -> None:
+    """Backfill pool reserve admins with add_admins=True across created groups."""
+    from telegram_assistant.groups.service import (
+        BackfillReserveAdminsRequest,
+        backfill_reserve_admins,
+    )
+
+    config, manager, store, open_backends = _build_group_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            group_backend, folder_backend = await open_backends()
+            member_list_backend = None
+            resolver = None
+            client = getattr(manager, "_client", None)
+            if client is not None:
+                from telegram_assistant.members.telethon_backend import (
+                    TelethonMemberListBackend,
+                )
+
+                member_list_backend = TelethonMemberListBackend(client)
+                if config.telegram.access is not None:
+                    from telegram_assistant.entities import TelethonEntityResolver
+
+                    resolver = TelethonEntityResolver(client)
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            rate_gate = None
+            try:
+                from telegram_assistant.persistence.rate_gate import RateGateStore
+
+                rate_gate = RateGateStore(
+                    default_database_path(config),
+                    account_id=getattr(config, "account_id", "default"),
+                )
+            except Exception:
+                rate_gate = None
+            req = BackfillReserveAdminsRequest(
+                reserve_admins=list(reserve_admin) if reserve_admin else None,
+                chat_ids=list(chat_id) if chat_id else None,
+                dry_run=dry_run,
+                step_delay_seconds=step_delay,
+                group_delay_seconds=group_delay,
+                rank=rank,
+            )
+            result = await backfill_reserve_admins(
+                backend=group_backend,
+                config=config.telegram,
+                store=store,
+                member_list_backend=member_list_backend,
+                request=req,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"groups backfill-admins failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
 
 
 @groups_app.command("rename")
@@ -1003,7 +1532,7 @@ def groups_rename(
                     pass
 
         try:
-            resolved_chat_id = asyncio.run(_resolve_rename())
+            resolved_chat_id = _run_cli_async(_resolve_rename())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -1069,7 +1598,7 @@ def groups_rename(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (GroupRenamePending, GroupRenameNeedsReview, GroupRenameFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -1097,8 +1626,8 @@ def _build_topic_backends(config_path: Path | None):
     ``topics create --help`` cheap.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
-    store = OperationStore(default_database_path(config))
+    manager = _build_session_manager(config_path, config=config)
+    store = OperationStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -1244,7 +1773,7 @@ def topics_create(
                     pass
 
         try:
-            resolved_chat_id, summaries, list_error = asyncio.run(_resolve())
+            resolved_chat_id, summaries, list_error = _run_cli_async(_resolve())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -1347,7 +1876,7 @@ def topics_create(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (TopicCreatePending, TopicCreateNeedsReview, TopicCreateFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -1461,6 +1990,7 @@ def topics_bulk_create(
     file: Path | None = typer.Option(  # noqa: B008
         None,
         "--file",
+        callback=_snapshot_role_input,
         help="CSV (external_ref,topic_name,message) or JSON list of items.",
         exists=False,
     ),
@@ -1563,7 +2093,7 @@ def topics_bulk_create(
                     pass
 
         try:
-            resolved_chat_id, summaries, list_error = asyncio.run(_resolve_bulk())
+            resolved_chat_id, summaries, list_error = _run_cli_async(_resolve_bulk())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -1701,7 +2231,7 @@ def topics_bulk_create(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (
         BulkTopicCreatePending,
         BulkTopicCreateNeedsReview,
@@ -1864,7 +2394,7 @@ def topics_close(
                 effective_topic_id,
                 already_closed,
                 resolved_topic_title,
-            ) = asyncio.run(_resolve_close())
+            ) = _run_cli_async(_resolve_close())
         except (AmbiguousTopicNameError, TopicNotFoundError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -1953,7 +2483,7 @@ def topics_close(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (TopicClosePending, TopicCloseNeedsReview, TopicCloseFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -2116,7 +2646,7 @@ def topics_open(
                 effective_topic_id,
                 already_open,
                 resolved_topic_title,
-            ) = asyncio.run(_resolve_open())
+            ) = _run_cli_async(_resolve_open())
         except (AmbiguousTopicNameError, TopicNotFoundError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -2205,7 +2735,7 @@ def topics_open(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (TopicOpenPending, TopicOpenNeedsReview, TopicOpenFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -2367,7 +2897,7 @@ def topics_rename(
                 resolved_chat_id,
                 effective_topic_id,
                 resolved_topic_title,
-            ) = asyncio.run(_resolve_rename())
+            ) = _run_cli_async(_resolve_rename())
         except (AmbiguousTopicNameError, TopicNotFoundError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -2451,7 +2981,7 @@ def topics_rename(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (TopicRenamePending, TopicRenameNeedsReview, TopicRenameFailed) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -2464,6 +2994,228 @@ def topics_rename(
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"topics rename failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@topics_app.command("list")
+def topics_list(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    query: str | None = typer.Option(None, "--query", "-q", help="Optional title substring filter."),
+    limit: int = typer.Option(100, "--limit", help="Maximum number of topics to return."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """List forum topics in a supergroup (READ-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.topics import list_topics
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_topic_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            topic_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            topics = await list_topics(
+                resolved_chat_id,
+                backend=topic_backend,
+                query=query,
+                limit=limit,
+                authorizer=authorizer,
+            )
+            return {
+                "telegram_chat_id": resolved_chat_id,
+                "count": len(topics),
+                "topics": [t.to_dict() for t in topics],
+            }
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"topics list failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@topics_app.command("pin")
+def topics_pin(
+    topic_id: int = typer.Option(..., "--topic-id", help="Forum topic ID to pin or unpin."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    pinned: bool = typer.Option(True, "--pinned/--unpin", help="Pin (default) or unpin the topic."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Pin or unpin a forum topic (WRITE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.topics import pin_topic
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_topic_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            topic_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await pin_topic(
+                resolved_chat_id,
+                topic_id,
+                backend=topic_backend,
+                pinned=pinned,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"topics pin failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@topics_app.command("delete")
+def topics_delete(
+    topic_id: int = typer.Option(..., "--topic-id", help="Forum topic ID to permanently delete."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Permanently delete a forum topic and its history (DELETE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.topics import delete_topic
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_topic_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            topic_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await delete_topic(
+                resolved_chat_id,
+                topic_id,
+                backend=topic_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"topics delete failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
@@ -2482,8 +3234,8 @@ def _build_member_backends(config_path: Path | None):
     ``members bulk-add --help`` cheap.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
-    store = OperationStore(default_database_path(config))
+    manager = _build_session_manager(config_path, config=config)
+    store = OperationStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -2580,6 +3332,7 @@ def members_bulk_add(
     file: Path | None = typer.Option(  # noqa: B008
         None,
         "--file",
+        callback=_snapshot_role_input,
         help="CSV (user,role) or JSON list of items.",
         exists=False,
     ),
@@ -2592,6 +3345,26 @@ def members_bulk_add(
         None,
         "--admin",
         help="User to add as admin (repeat for multiple).",
+    ),
+    add_admins: bool = typer.Option(
+        False,
+        "--add-admins",
+        help="Grant promoted admins the right to appoint other admins.",
+    ),
+    rank: str = typer.Option(
+        "admin",
+        "--rank",
+        help="Custom admin title for promoted admins.",
+    ),
+    invite_only: bool | None = typer.Option(
+        None,
+        "--invite-only/--no-invite-only",
+        help="Override invite_only policy for this bulk-add run.",
+    ),
+    invite_link: str | None = typer.Option(
+        None,
+        "--invite-link",
+        help="Optional fallback invite link to attach for privacy-restricted users.",
     ),
     operation_id: str | None = typer.Option(
         None,
@@ -2715,7 +3488,7 @@ def members_bulk_add(
                     pass
 
         try:
-            resolved_chat_id = asyncio.run(_resolve_add())
+            resolved_chat_id = _run_cli_async(_resolve_add())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -2807,7 +3580,14 @@ def members_bulk_add(
 
             try:
                 items = tuple(
-                    BulkMemberItem(user=str(it["user"]), role=str(it["role"]))
+                    BulkMemberItem(
+                        user=str(it["user"]),
+                        role=str(it["role"]),
+                        add_admins=bool(it.get("add_admins", add_admins))
+                        if str(it["role"]) == "admin"
+                        else False,
+                        rank=str(it.get("rank") or rank),
+                    )
                     for it in raw_items
                 )
             except ValueError as exc:
@@ -2818,6 +3598,7 @@ def members_bulk_add(
                 items=items,
                 continue_on_error=continue_on_error,
                 operation_id=operation_id,
+                invite_link=invite_link,
             )
             result, op = await bulk_add_members(
                 backend=member_backend,
@@ -2825,6 +3606,11 @@ def members_bulk_add(
                 queue=queue,
                 request=req,
                 authorizer=authorizer,
+                config=config.telegram,
+                plugins=build_registry(config),
+                invite_only=invite_only,
+                account_id=getattr(config, "account_id", None),
+                invite_link=invite_link,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -2836,7 +3622,7 @@ def members_bulk_add(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (
         BulkMemberAddPending,
         BulkMemberAddNeedsReview,
@@ -2935,6 +3721,7 @@ def members_bulk_remove(
     file: Path | None = typer.Option(  # noqa: B008
         None,
         "--file",
+        callback=_snapshot_role_input,
         help="CSV (user) or JSON list of users.",
         exists=False,
     ),
@@ -3095,7 +3882,7 @@ def members_bulk_remove(
                         pass
 
             try:
-                resolved_chat_id = asyncio.run(_resolve_chat())
+                resolved_chat_id = _run_cli_async(_resolve_chat())
             except FolderError as exc:
                 typer.echo(str(exc), err=True)
                 raise typer.Exit(code=2) from exc
@@ -3203,7 +3990,7 @@ def members_bulk_remove(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (
         BulkMemberRemovePending,
         BulkMemberRemoveNeedsReview,
@@ -3233,7 +4020,7 @@ def _build_member_list_backends(config_path: Path | None):
     to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.entities import TelethonEntityResolver
@@ -3384,7 +4171,7 @@ def members_list(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -3397,6 +4184,277 @@ def members_list(
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"members list failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@members_app.command("demote")
+def members_demote(
+    user: str = typer.Option(..., "--user", help="User reference (@username or user_id) to demote."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    rank: str = typer.Option("", "--rank", help="Optional cleared custom title."),
+    force: bool = typer.Option(False, "--force", help="Allow demoting protected/reserve accounts."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Revoke admin rights for a member without removing them (WRITE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.members import protected_user_set
+    from telegram_assistant.members.service import demote_member
+    from telegram_assistant.plugins import build_registry
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_member_backends(config_path)
+    protected = protected_user_set(
+        config=config.telegram, plugins=build_registry(config)
+    )
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            member_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await demote_member(
+                backend=member_backend,
+                chat_id=resolved_chat_id,
+                user=user,
+                rank=rank,
+                dry_run=dry_run,
+                protected_users=protected,
+                force=force,
+                authorizer=authorizer,
+                account_id=getattr(config, "account_id", None),
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"members demote failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@members_app.command("restrict")
+def members_restrict(
+    user: str = typer.Option(..., "--user", help="User reference (@username or user_id) to restrict."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    until_date: str | None = typer.Option(
+        None,
+        "--until",
+        help="Restriction expiry as Unix timestamp or ISO-8601 datetime (omit for permanent).",
+    ),
+    send_messages: bool = typer.Option(True, "--restrict-messages/--allow-messages", help="Restrict sending messages."),
+    send_media: bool = typer.Option(True, "--restrict-media/--allow-media", help="Restrict sending media."),
+    send_stickers: bool = typer.Option(True, "--restrict-stickers/--allow-stickers", help="Restrict sending stickers."),
+    send_gifs: bool = typer.Option(True, "--restrict-gifs/--allow-gifs", help="Restrict sending GIFs."),
+    send_games: bool = typer.Option(True, "--restrict-games/--allow-games", help="Restrict sending games."),
+    send_inline: bool = typer.Option(True, "--restrict-inline/--allow-inline", help="Restrict inline bots."),
+    embed_links: bool = typer.Option(True, "--restrict-links/--allow-links", help="Restrict link previews."),
+    send_polls: bool = typer.Option(True, "--restrict-polls/--allow-polls", help="Restrict sending polls."),
+    force: bool = typer.Option(False, "--force", help="Allow restricting protected/reserve accounts."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Restrict/mute a member (read-only) without kicking them (WRITE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.members import protected_user_set
+    from telegram_assistant.members.service import restrict_member
+    from telegram_assistant.plugins import build_registry
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    parsed_until: datetime | int | None = None
+    if until_date is not None and until_date.strip():
+        raw_until = until_date.strip()
+        if raw_until.isdigit():
+            parsed_until = int(raw_until)
+        else:
+            try:
+                parsed_until = datetime.fromisoformat(raw_until.replace("Z", "+00:00"))
+            except ValueError as exc:
+                typer.echo(f"invalid --until {until_date!r}: {exc}", err=True)
+                raise typer.Exit(code=2) from exc
+
+    config, manager, _store, open_backends = _build_member_backends(config_path)
+    protected = protected_user_set(
+        config=config.telegram, plugins=build_registry(config)
+    )
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            member_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await restrict_member(
+                backend=member_backend,
+                chat_id=resolved_chat_id,
+                user=user,
+                until_date=parsed_until,
+                send_messages=send_messages,
+                send_media=send_media,
+                send_stickers=send_stickers,
+                send_gifs=send_gifs,
+                send_games=send_games,
+                send_inline=send_inline,
+                embed_links=embed_links,
+                send_polls=send_polls,
+                dry_run=dry_run,
+                protected_users=protected,
+                force=force,
+                authorizer=authorizer,
+                account_id=getattr(config, "account_id", None),
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"members restrict failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@members_app.command("unban")
+def members_unban(
+    user: str = typer.Option(..., "--user", help="User reference (@username or user_id) to unban."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Lift ban or restrictions for a user in a chat (WRITE-gated)."""
+    from telegram_assistant.folders import FolderError
+    from telegram_assistant.members.service import unban_member
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, _store, open_backends = _build_member_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            member_backend, folder_backend = await open_backends()
+            resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
+                manager=manager,
+                config=config,
+                folder_backend=folder_backend,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=resolved_folder_name,
+                folder_id=effective_folder_id,
+            )
+            result = await unban_member(
+                backend=member_backend,
+                chat_id=resolved_chat_id,
+                user=user,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                account_id=getattr(config, "account_id", None),
+            )
+            return result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"members unban failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
@@ -3418,7 +4476,7 @@ def _build_chat_inspect_backends(config_path: Path | None):
     resolver so ``--entity`` works. Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.chats.telethon_backend import (
@@ -3449,7 +4507,7 @@ def _build_chat_ttl_backends(config_path: Path | None):
     in place of the read one. Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.chats.telethon_backend import TelethonChatTtlBackend
@@ -3488,7 +4546,7 @@ def _cli_ttl_pacer(config):
         from telegram_assistant.persistence.rate_gate import RateGateStore
 
         try:
-            gate = RateGateStore(default_database_path(config))
+            gate = RateGateStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
         except Exception:
             gate = None
     return Pacer(
@@ -3597,7 +4655,7 @@ def chats_inspect(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -3738,7 +4796,7 @@ def chats_set_ttl(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -3782,6 +4840,266 @@ def chats_set_ttl(
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
 
 
+def _build_chat_manage_backends(config_path: Path | None):
+    """Open the Telethon-backed chat-manage + folder backends + resolver."""
+    config = _load_config_or_exit(config_path)
+    manager = _build_session_manager(config_path, config=config)
+
+    async def _open():
+        from telegram_assistant.chats.telethon_backend import (
+            TelethonChatManageBackend,
+        )
+        from telegram_assistant.entities import TelethonEntityResolver
+        from telegram_assistant.folders import TelethonFolderBackend
+
+        client = await manager.get_client()
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "Telethon session is not authorized; run "
+                "`telegram-assistant auth` first."
+            )
+        return (
+            TelethonChatManageBackend(client),
+            TelethonFolderBackend(client),
+            TelethonEntityResolver(client),
+        )
+
+    return config, manager, _open
+
+
+@chats_app.command("edit-about")
+def chats_edit_about(
+    about: str = typer.Option(..., "--about", help="New chat description/about text (max 255 chars)."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Update a chat's description/about text (WRITE-gated)."""
+    from telegram_assistant.chats import edit_chat_about
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await edit_chat_about(
+                resolved_chat_id,
+                about,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats edit-about failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("leave")
+def chats_leave(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without leaving the chat."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Leave a Telegram group or channel (WRITE-gated)."""
+    from telegram_assistant.chats import leave_chat
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await leave_chat(
+                resolved_chat_id,
+                backend=manage_backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats leave failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@chats_app.command("settings")
+def chats_settings(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    chat_name: str | None = typer.Option(None, "--chat-name", help="Chat title (resolved within --folder-name)."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    folder_name: str | None = typer.Option(None, "--folder-name", help="Folder used for --chat-name lookup."),
+    folder_id: int | None = typer.Option(None, "--folder-id", help="Optional folder id cross-check."),
+    slowmode_seconds: int | None = typer.Option(None, "--slowmode", help="Slowmode interval in seconds (0 disables)."),
+    noforwards: bool | None = typer.Option(None, "--noforwards/--allow-forwards", help="Enable/disable content protection."),
+    hidden_prehistory: bool | None = typer.Option(None, "--hidden-prehistory/--visible-prehistory", help="Hide/show chat history for new members."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Toggle slowmode, content protection, or pre-history visibility (WRITE-gated)."""
+    from telegram_assistant.chats import set_chat_settings
+    from telegram_assistant.folders import FolderError, resolve_chat_in_folder
+
+    if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
+        typer.echo(
+            "exactly one of --chat-id, --chat-name, or --entity must be supplied",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    config, manager, open_backends = _build_chat_manage_backends(config_path)
+    if chat_name is not None:
+        resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
+        effective_folder_id = folder_id if folder_id is not None else default_fid
+    else:
+        resolved_folder_name = folder_name
+        effective_folder_id = folder_id
+
+    async def _run() -> dict[str, object]:
+        try:
+            manage_backend, folder_backend, resolver = await open_backends()
+            if entity is not None:
+                resolved_chat_id = (await resolver.resolve(entity)).chat_id
+            elif chat_id is not None:
+                resolved_chat_id = chat_id
+            else:
+                resolved = await resolve_chat_in_folder(
+                    folder_backend,
+                    folder_name=resolved_folder_name or "",
+                    chat_name=chat_name or "",
+                    folder_id=effective_folder_id,
+                )
+                resolved_chat_id = resolved.chat_id
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await set_chat_settings(
+                resolved_chat_id,
+                backend=manage_backend,
+                slowmode_seconds=slowmode_seconds,
+                noforwards=noforwards,
+                hidden_prehistory=hidden_prehistory,
+                dry_run=dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except (FolderError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"chats settings failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
 # --- messages ---------------------------------------------------------------
 
 messages_app = typer.Typer(help="Send messages and service commands.", no_args_is_help=True)
@@ -3797,8 +5115,8 @@ def _build_message_backends(config_path: Path | None):
     the folder backend resolves chats and folders.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
-    store = OperationStore(default_database_path(config))
+    manager = _build_session_manager(config_path, config=config)
+    store = OperationStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -4258,7 +5576,7 @@ def messages_send(
                     pass
 
         try:
-            info = asyncio.run(_resolve_send())
+            info = _run_cli_async(_resolve_send())
         except (AmbiguousTopicNameError, TopicNotFoundError) as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -4459,7 +5777,7 @@ def messages_send(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except (
         MessageSendPending,
         MessageSendNeedsReview,
@@ -4502,7 +5820,7 @@ def _build_message_read_backends(config_path: Path | None):
     Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.entities import TelethonEntityResolver
@@ -4645,7 +5963,7 @@ def messages_recent(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -4665,7 +5983,7 @@ def _build_search_backends(config_path: Path | None):
     Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.entities import TelethonEntityResolver
@@ -4878,7 +6196,7 @@ def messages_search(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -4903,7 +6221,7 @@ def _build_reaction_backends(config_path: Path | None):
     monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -5052,7 +6370,7 @@ def messages_react(
                     pass
 
         try:
-            tid, name = asyncio.run(_resolve_only())
+            tid, name = _run_cli_async(_resolve_only())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -5105,7 +6423,7 @@ def messages_react(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -5127,7 +6445,7 @@ def _build_forward_backends(config_path: Path | None):
     feeds the authorizer's folder rules. Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -5329,7 +6647,7 @@ def messages_forward(
                     pass
 
         try:
-            src_id, src_name, tgt_id, tgt_name = asyncio.run(_resolve_only())
+            src_id, src_name, tgt_id, tgt_name = _run_cli_async(_resolve_only())
         except Exception as exc:
             _raise_for_access_or_entity_error(exc)
             typer.echo(f"messages forward failed: {exc}", err=True)
@@ -5381,7 +6699,7 @@ def messages_forward(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -5401,7 +6719,7 @@ def _build_delete_backends(config_path: Path | None):
     monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -5584,7 +6902,7 @@ def messages_delete(
     from telegram_assistant.folders import FolderError
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -5610,7 +6928,7 @@ def _build_edit_backends(config_path: Path | None):
     monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -5782,7 +7100,7 @@ def messages_edit(
     from telegram_assistant.folders import FolderError
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -5811,7 +7129,7 @@ def _build_pin_backends(config_path: Path | None):
     monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -5962,7 +7280,7 @@ def messages_pin(
     from telegram_assistant.folders import FolderError
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6108,7 +7426,7 @@ def messages_unpin(
     from telegram_assistant.folders import FolderError
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6132,7 +7450,7 @@ def _build_download_backends(config_path: Path | None):
     monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -6296,7 +7614,7 @@ def messages_download(
     from telegram_assistant.folders import FolderError
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6327,7 +7645,7 @@ def _build_notification_backends(config_path: Path | None):
     Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.folders import TelethonFolderBackend
@@ -6485,7 +7803,7 @@ def notifications_mute(
 
     if dry_run:
         try:
-            tid, name = asyncio.run(_resolve_only())
+            tid, name = _run_cli_async(_resolve_only())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -6542,7 +7860,7 @@ def notifications_mute(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6633,7 +7951,7 @@ def notifications_unmute(
 
     if dry_run:
         try:
-            tid, name = asyncio.run(_resolve_only())
+            tid, name = _run_cli_async(_resolve_only())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -6680,7 +7998,7 @@ def notifications_unmute(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6706,7 +8024,7 @@ def _build_folder_backend(config_path: Path | None):
     placeholder commands cheap.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
     from telegram_assistant.folders import TelethonFolderBackend
 
     async def _open():
@@ -6779,7 +8097,7 @@ def folders_inspect(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6839,7 +8157,7 @@ def folders_unread(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -6960,7 +8278,7 @@ def folders_add_chat(
                     pass
 
         try:
-            preview = asyncio.run(_preview())
+            preview = _run_cli_async(_preview())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -7064,7 +8382,7 @@ def folders_add_chat(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -7180,7 +8498,7 @@ def folders_remove_chat(
                     pass
 
         try:
-            preview = asyncio.run(_preview())
+            preview = _run_cli_async(_preview())
         except FolderError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=2) from exc
@@ -7280,7 +8598,7 @@ def folders_remove_chat(
                 pass
 
     try:
-        payload = asyncio.run(_run())
+        payload = _run_cli_async(_run())
     except FolderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -7300,12 +8618,15 @@ app.add_typer(operations_app, name="operations")
 
 def _open_store(config_path: Path | None) -> OperationStore:
     config = _load_config_or_exit(config_path)
-    return OperationStore(default_database_path(config))
+    return OperationStore(default_database_path(config), account_id=getattr(config, "account_id", "default"))
 
 
 def _operation_summary(store: OperationStore, operation_id: str) -> dict[str, object]:
     try:
         op = store.get_operation(operation_id)
+    except IdempotencyConflictError as exc:
+        typer.echo(f"operation conflict: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     except OperationNotFoundError as exc:
         typer.echo(f"operation {operation_id} not found", err=True)
         raise typer.Exit(code=2) from exc
@@ -7380,6 +8701,9 @@ def operations_retry(
     store = _open_store(config_path)
     try:
         op = store.get_operation(operation_id)
+    except IdempotencyConflictError as exc:
+        typer.echo(f"operation conflict: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     except OperationNotFoundError as exc:
         typer.echo(f"operation {operation_id} not found", err=True)
         raise typer.Exit(code=2) from exc
@@ -7479,7 +8803,7 @@ def _build_access_resolver(config_path: Path | None):
     ``access check --help`` cheap. Tests monkeypatch this to inject fakes.
     """
     config = _load_config_or_exit(config_path)
-    manager = TelethonSessionManager(config.telegram)
+    manager = _build_session_manager(config_path, config=config)
 
     async def _open():
         from telegram_assistant.entities import TelethonEntityResolver
@@ -7610,7 +8934,7 @@ def access_check(
                 pass
 
     try:
-        resolved, caps, matched, granted, unresolved = asyncio.run(_run())
+        resolved, caps, matched, granted, unresolved = _run_cli_async(_run())
     except Exception as exc:
         _raise_for_access_or_entity_error(exc)
         typer.echo(f"access check failed: {exc}", err=True)
@@ -7683,13 +9007,12 @@ def access_add(
     ``telegram.access`` block switches the policy from allow-all to
     deny-by-default.
     """
-    import yaml
-
-    from telegram_assistant.config import (
-        load_config_from_text,
-        resolve_config_path,
-    )
+    from telegram_assistant.account_management import append_access_rule
     from telegram_assistant.config.models import AccessRule
+
+    if _role_selection.get()[0] is not None:
+        typer.echo("The access add command requires account selection without a role", err=True)
+        raise typer.Exit(code=2)
 
     target_count = sum(
         [entity is not None, folder is not None, bool(all_chats)]
@@ -7737,40 +9060,670 @@ def access_add(
         typer.echo(json.dumps(payload, sort_keys=True))
         return
 
-    target_path = Path(config_path) if config_path is not None else resolve_config_path()
-    if target_path is None or not target_path.exists():
-        typer.echo("no config file found to update", err=True)
-        raise typer.Exit(code=2)
-
-    raw = yaml.safe_load(target_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        typer.echo(f"config at {target_path} is not a YAML mapping", err=True)
-        raise typer.Exit(code=2)
-    telegram = raw.setdefault("telegram", {})
-    access = telegram.get("access")
-    if access is None:
-        access = {"rules": []}
-        telegram["access"] = access
-    access.setdefault("rules", [])
-    access["rules"].append(rule_data)
-
-    new_text = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
-    # Re-validate the whole resulting config before persisting.
     try:
-        load_config_from_text(new_text, source=str(target_path))
-    except ConfigError as exc:
-        typer.echo(str(exc), err=True)
+        updated = append_access_rule(rule_data, account_id=_selected_account(), config=config_path)
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Could not update access rule: {type(exc).__name__}", err=True)
         raise typer.Exit(code=2) from exc
 
-    target_path.write_text(new_text, encoding="utf-8")
     payload = {
         "status": "ok",
         "command": "access.add",
         "rule": rule_data,
-        "config_path": str(target_path),
-        "rule_count": len(access["rules"]),
+        "config_path": updated["config_path"],
+        "rule_count": updated["rule_count"],
     }
     typer.echo(json.dumps(payload, sort_keys=True))
+
+
+# --- invites ----------------------------------------------------------------
+
+invites_app = typer.Typer(
+    help="Create, manage, check, and join Telegram invite links and join requests.",
+    no_args_is_help=True,
+)
+app.add_typer(invites_app, name="invites")
+
+
+def _build_invite_backends(config_path: Path | None):
+    """Open the Telethon-backed invite + folder backends + resolver for the CLI."""
+    config = _load_config_or_exit(config_path)
+    manager = _build_session_manager(config_path, config=config)
+
+    async def _open():
+        from telegram_assistant.entities import TelethonEntityResolver
+        from telegram_assistant.folders import TelethonFolderBackend
+        from telegram_assistant.invites.telethon_backend import (
+            TelethonInviteBackend,
+        )
+
+        client = await manager.get_client()
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "Telethon session is not authorized; run "
+                "`telegram-assistant auth` first."
+            )
+        return (
+            TelethonInviteBackend(client),
+            TelethonFolderBackend(client),
+            TelethonEntityResolver(client),
+        )
+
+    return config, manager, _open
+
+
+def _invite_chat_ref_or_exit(chat_id: int | None, entity: str | None) -> int | str:
+    if (chat_id is None) == (entity is None):
+        typer.echo("exactly one of --chat-id or --entity must be supplied", err=True)
+        raise typer.Exit(code=2)
+    return chat_id if chat_id is not None else entity  # type: ignore[return-value]
+
+
+@invites_app.command("create")
+def invites_create(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    title: str | None = typer.Option(None, "--title", help="Optional label for the invite link."),
+    expire_seconds: int | None = typer.Option(None, "--expire-seconds", help="Expiry duration in seconds."),
+    usage_limit: int | None = typer.Option(None, "--usage-limit", help="Maximum number of uses."),
+    request_needed: bool = typer.Option(False, "--request-needed", help="Require admin approval for join requests."),
+    revoke_permanent: bool = typer.Option(False, "--revoke-permanent", help="Revoke previous permanent link."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without creating the link."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Create a chat invite link (WRITE-gated)."""
+    from telegram_assistant.invites import create_invite_link
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await create_invite_link(
+                chat_ref,
+                backend=invite_backend,
+                title=title,
+                expire_seconds=expire_seconds,
+                usage_limit=usage_limit,
+                request_needed=request_needed,
+                revoke_permanent=revoke_permanent,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites create failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("list")
+def invites_list(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    revoked: bool = typer.Option(False, "--revoked", help="List revoked links instead of active ones."),
+    limit: int = typer.Option(50, "--limit", help="Maximum number of invite links to return."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """List exported invite links for a chat (READ-gated)."""
+    from telegram_assistant.invites import list_invite_links
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            invites = await list_invite_links(
+                chat_ref,
+                backend=invite_backend,
+                revoked=revoked,
+                limit=limit,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return {
+                "count": len(invites),
+                "revoked": revoked,
+                "invites": [inv.to_dict() for inv in invites],
+            }
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites list failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("edit")
+def invites_edit(
+    link: str = typer.Option(..., "--link", help="Existing invite link URL to edit."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    title: str | None = typer.Option(None, "--title", help="Updated title for the invite link."),
+    expire_seconds: int | None = typer.Option(None, "--expire-seconds", help="Updated expiry duration in seconds."),
+    usage_limit: int | None = typer.Option(None, "--usage-limit", help="Updated usage limit."),
+    request_needed: bool | None = typer.Option(
+        None, "--request-needed/--no-request-needed", help="Updated join-request approval requirement."
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Edit an existing invite link (WRITE-gated)."""
+    from telegram_assistant.invites import edit_invite_link
+    from telegram_assistant.invites.service import _UNSET
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await edit_invite_link(
+                chat_ref,
+                link,
+                backend=invite_backend,
+                title=title if title is not None else _UNSET,
+                expire_seconds=expire_seconds if expire_seconds is not None else _UNSET,
+                usage_limit=usage_limit if usage_limit is not None else _UNSET,
+                request_needed=request_needed if request_needed is not None else _UNSET,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites edit failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("revoke")
+def invites_revoke(
+    link: str = typer.Option(..., "--link", help="Existing invite link URL to revoke."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    delete: bool = typer.Option(False, "--delete", help="Also delete the revoked link."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without revoking."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Revoke (and optionally delete) an invite link (WRITE-gated)."""
+    from telegram_assistant.invites import revoke_invite_link
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await revoke_invite_link(
+                chat_ref,
+                link,
+                backend=invite_backend,
+                delete=delete,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites revoke failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("check")
+def invites_check(
+    link: str = typer.Option(..., "--link", help="Invite URL (t.me/+HASH, joinchat/HASH, tg://join?invite=) or raw hash."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Preview metadata for a Telegram invite link without joining."""
+    from telegram_assistant.invites import check_invite_link
+
+    _config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, _folder_backend, _resolver = await open_backends()
+            preview = await check_invite_link(link, backend=invite_backend)
+            return preview.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites check failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("join")
+def invites_join(
+    link: str = typer.Option(..., "--link", help="Invite URL or raw hash to join."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without joining."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Join a chat via an invite link or hash."""
+    from telegram_assistant.invites import join_by_invite_link
+
+    _config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, _folder_backend, _resolver = await open_backends()
+            result = await join_by_invite_link(
+                link,
+                backend=invite_backend,
+                dry_run=dry_run,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites join failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("requests")
+def invites_requests(
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    link: str | None = typer.Option(None, "--link", help="Optional filter by invite link."),
+    limit: int = typer.Option(50, "--limit", help="Maximum number of join requests to return."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """List pending join requests for a chat (READ-gated)."""
+    from telegram_assistant.invites import list_join_requests
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            reqs = await list_join_requests(
+                chat_ref,
+                backend=invite_backend,
+                link=link,
+                limit=limit,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return {
+                "count": len(reqs),
+                "requests": [r.to_dict() for r in reqs],
+            }
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites requests failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+def _cli_handle_join_request(
+    *,
+    chat_id: int | None,
+    entity: str | None,
+    user: str,
+    approved: bool,
+    dry_run: bool,
+    config_path: Path | None,
+) -> None:
+    from telegram_assistant.invites import handle_join_request
+
+    chat_ref = _invite_chat_ref_or_exit(chat_id, entity)
+    user_ref: int | str = int(user) if user.strip().lstrip("-").isdigit() else user
+    config, manager, open_backends = _build_invite_backends(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            invite_backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            result = await handle_join_request(
+                chat_ref,
+                user_ref,
+                backend=invite_backend,
+                approved=approved,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    action = "approve" if approved else "decline"
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"invites {action} failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@invites_app.command("approve")
+def invites_approve(
+    user: str = typer.Option(..., "--user", help="User reference (@username or numeric user_id) to approve."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Approve a pending join request (WRITE-gated)."""
+    _cli_handle_join_request(
+        chat_id=chat_id,
+        entity=entity,
+        user=user,
+        approved=True,
+        dry_run=dry_run,
+        config_path=config_path,
+    )
+
+
+@invites_app.command("decline")
+def invites_decline(
+    user: str = typer.Option(..., "--user", help="User reference (@username or numeric user_id) to decline."),
+    chat_id: int | None = typer.Option(None, "--chat-id", help="Numeric Telegram chat id."),
+    entity: str | None = typer.Option(None, "--entity", help="Flexible entity reference."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Decline a pending join request (WRITE-gated)."""
+    _cli_handle_join_request(
+        chat_id=chat_id,
+        entity=entity,
+        user=user,
+        approved=False,
+        dry_run=dry_run,
+        config_path=config_path,
+    )
+
+
+# --- contacts ---------------------------------------------------------------
+
+contacts_app = typer.Typer(
+    help="Safely list, add (by @username or user_id only), and delete Telegram contacts.",
+    no_args_is_help=True,
+)
+app.add_typer(contacts_app, name="contacts")
+
+
+def _build_contacts_backend(config_path: Path | None):
+    """Open the Telethon-backed contacts backend for the CLI."""
+    config = _load_config_or_exit(config_path)
+    manager = _build_session_manager(config_path, config=config)
+
+    async def _open():
+        from telegram_assistant.contacts.telethon_backend import (
+            TelethonContactsBackend,
+        )
+
+        client = await manager.get_client()
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "Telethon session is not authorized; run "
+                "`telegram-assistant auth` first."
+            )
+        return TelethonContactsBackend(client)
+
+    return config, manager, _open
+
+
+@contacts_app.command("list")
+def contacts_list(
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """List Telegram contacts (safe fields only; phone numbers are omitted)."""
+    from telegram_assistant.contacts import list_contacts
+
+    _config, manager, open_backend = _build_contacts_backend(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            backend = await open_backend()
+            contacts = await list_contacts(backend=backend)
+            return {
+                "count": len(contacts),
+                "contacts": [c.to_dict() for c in contacts],
+            }
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"contacts list failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@contacts_app.command("add")
+def contacts_add(
+    user: str = typer.Option(..., "--user", help="User reference (@username or numeric user_id; phone numbers are rejected)."),
+    first_name: str | None = typer.Option(None, "--first-name", help="Contact first name."),
+    last_name: str = typer.Option("", "--last-name", help="Contact last name."),
+    add_phone_privacy_exception: bool = typer.Option(
+        False, "--share-phone", help="Share your phone number with the added contact."
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Add a Telegram contact safely via AddContactRequest (never ImportContacts)."""
+    from telegram_assistant.contacts import add_contact
+
+    user_ref: int | str = int(user) if user.strip().isdigit() else user
+    _config, manager, open_backend = _build_contacts_backend(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            backend = await open_backend()
+            result = await add_contact(
+                user_ref,
+                backend=backend,
+                first_name=first_name,
+                last_name=last_name,
+                add_phone_privacy_exception=add_phone_privacy_exception,
+                dry_run=dry_run,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"contacts add failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
+
+
+@contacts_app.command("delete")
+def contacts_delete(
+    user: list[str] = typer.Option(..., "--user", help="User reference to remove from contacts (repeatable)."),  # noqa: B008
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None, "--config", "-c", help="Path to config.yml.", exists=False
+    ),
+) -> None:
+    """Delete one or more users from Telegram contacts."""
+    from telegram_assistant.contacts import delete_contacts
+
+    user_refs: list[int | str] = [
+        int(u) if u.strip().isdigit() else u for u in user
+    ]
+    _config, manager, open_backend = _build_contacts_backend(config_path)
+
+    async def _run() -> dict[str, object]:
+        try:
+            backend = await open_backend()
+            result = await delete_contacts(
+                user_refs,
+                backend=backend,
+                dry_run=dry_run,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        payload = _run_cli_async(_run())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"contacts delete failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(payload, sort_keys=True, default=str))
 
 
 if __name__ == "__main__":  # pragma: no cover

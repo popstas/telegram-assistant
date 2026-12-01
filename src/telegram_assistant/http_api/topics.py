@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, model_validator
 
 from telegram_assistant.access import AccessDenied, AccessLevel
@@ -23,7 +23,12 @@ from telegram_assistant.http_api.access import (
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+)
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
     BulkTopicCreateFailed,
@@ -52,7 +57,10 @@ from telegram_assistant.topics import (
     bulk_create_topics,
     close_topic,
     create_topic,
+    delete_topic,
+    list_topics,
     open_topic,
+    pin_topic,
     rename_topic,
     resolve_topic_id_by_name,
 )
@@ -206,6 +214,48 @@ class BulkTopicCreateBody(BaseModel):
             folder_name=self.folder_name,
         )
         return self
+
+
+class TopicPinBody(BaseModel):
+    topic_id: int = Field(..., gt=0)
+    pinned: bool = True
+    chat_id: int | None = None
+    telegram_chat_id: int | None = None
+    chat_name: str | None = None
+    entity: str | int | None = None
+    folder_name: str | None = None
+    folder_id: int | None = None
+    dry_run: bool = False
+
+    @property
+    def effective_chat_id(self) -> int | None:
+        return self.telegram_chat_id if self.telegram_chat_id is not None else self.chat_id
+
+    @model_validator(mode="after")
+    def _exactly_one_chat_ref(self) -> TopicPinBody:
+        if (
+            self.chat_id is not None
+            and self.telegram_chat_id is not None
+            and self.chat_id != self.telegram_chat_id
+        ):
+            raise ValueError("provide either chat_id or telegram_chat_id, not both")
+        _validate_chat_ref(
+            telegram_chat_id=self.effective_chat_id,
+            chat_name=self.chat_name,
+            entity=self.entity,
+            folder_name=self.folder_name,
+        )
+        return self
+
+
+class TopicDeleteBody(BaseModel):
+    chat_id: int | None = None
+    telegram_chat_id: int | None = None
+    chat_name: str | None = None
+    entity: str | int | None = None
+    folder_name: str | None = None
+    folder_id: int | None = None
+    dry_run: bool = False
 
 
 def _topic_backend_or_503(request: Request) -> TopicBackend:
@@ -407,6 +457,10 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -472,6 +526,10 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -528,6 +586,10 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -584,6 +646,10 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -629,6 +695,10 @@ def build_router() -> APIRouter:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": "previous_attempt_failed", "message": str(exc)},
             ) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except FloodWaitError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -700,6 +770,10 @@ def build_router() -> APIRouter:
             )
         except (AmbiguousTopicNameError, TopicNotFoundError) as exc:
             raise _translate_topic_resolution_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except FloodWaitError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -719,5 +793,224 @@ def build_router() -> APIRouter:
             new_title=body.new_title,
             reason=body.reason,
         )
+
+    @router.get("/topics/list")
+    async def list_chat_topics(
+        request: Request,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        query: str | None = None,
+        limit: int = Query(100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        if (
+            chat_id is not None
+            and telegram_chat_id is not None
+            and chat_id != telegram_chat_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="provide either chat_id or telegram_chat_id, not both",
+            )
+        eff_chat_id = telegram_chat_id if telegram_chat_id is not None else chat_id
+        try:
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+        backend = _topic_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=eff_chat_id,
+            chat_name=chat_name,
+            entity=entity,
+            folder_name=folder_name,
+            folder_id=folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            topics = await list_topics(
+                resolved_chat_id,
+                backend=backend,
+                query=query,
+                limit=limit,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return {
+            "telegram_chat_id": resolved_chat_id,
+            "count": len(topics),
+            "topics": [t.to_dict() for t in topics],
+        }
+
+    @router.post("/topics/pin")
+    async def pin(body: TopicPinBody, request: Request) -> dict[str, Any]:
+        backend = _topic_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await pin_topic(
+                resolved_chat_id,
+                body.topic_id,
+                backend=backend,
+                pinned=body.pinned,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.delete("/topics/{topic_id}")
+    async def delete(
+        topic_id: int,
+        request: Request,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+        body: Annotated[TopicDeleteBody | None, Body()] = None,
+    ) -> dict[str, Any]:
+        if topic_id <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="topic_id must be a positive integer",
+            )
+        eff_chat_id = (
+            telegram_chat_id
+            if telegram_chat_id is not None
+            else (
+                chat_id
+                if chat_id is not None
+                else (
+                    body.telegram_chat_id
+                    if body is not None and body.telegram_chat_id is not None
+                    else (body.chat_id if body is not None else None)
+                )
+            )
+        )
+        eff_chat_name = chat_name if chat_name is not None else (body.chat_name if body is not None else None)
+        eff_entity = entity if entity is not None else (body.entity if body is not None else None)
+        eff_folder_name = folder_name if folder_name is not None else (body.folder_name if body is not None else None)
+        eff_folder_id = folder_id if folder_id is not None else (body.folder_id if body is not None else None)
+        eff_dry_run = dry_run or (body.dry_run if body is not None else False)
+
+        try:
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=eff_chat_name,
+                entity=eff_entity,
+                folder_name=eff_folder_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+        backend = _topic_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=eff_chat_id,
+            chat_name=eff_chat_name,
+            entity=eff_entity,
+            folder_name=eff_folder_name,
+            folder_id=eff_folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await delete_topic(
+                resolved_chat_id,
+                topic_id,
+                backend=backend,
+                dry_run=eff_dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
 
     return router

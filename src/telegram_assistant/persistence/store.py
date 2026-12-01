@@ -67,7 +67,10 @@ class OperationNotFoundError(LookupError):
 class OperationStore:
     """Thin wrapper around the SQLite persistence schema."""
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(self, database_path: Path, *, account_id: str = 'default') -> None:
+        if not account_id:
+            raise ValueError('account_id must be non-empty')
+        self.account_id = account_id
         self._database_path = Path(database_path)
         # A coarse process-wide lock keeps the state-machine transitions
         # atomic. SQLite-level locking handles cross-process safety; this is
@@ -108,6 +111,7 @@ class OperationStore:
             error=row["error"],
             created_at=_parse_iso(row["created_at"]),
             updated_at=_parse_iso(row["updated_at"]),
+            account_id=row['account_id'],
         )
 
     @staticmethod
@@ -155,16 +159,17 @@ class OperationStore:
                 conn.execute(
                     """
                     INSERT INTO operations
-                        (id, type, status, idempotency_key,
+                        (id, type, status, idempotency_key, account_id,
                          request_payload, result_payload, error,
                          created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
                     """,
                     (
                         op_id,
                         operation_type,
                         OperationStatus.PENDING.value,
                         idempotency_key,
+                        self.account_id,
                         payload_blob,
                         _iso(now),
                         _iso(now),
@@ -191,6 +196,7 @@ class OperationStore:
             raise RuntimeError("operation lookup failed immediately after insert")
 
         operation = self._row_to_operation(row)
+        self._check_account(operation)
         if not created and operation.type != operation_type:
             raise IdempotencyConflictError(
                 f"idempotency key {idempotency_key!r} already bound to "
@@ -207,7 +213,16 @@ class OperationStore:
             ).fetchone()
         if row is None:
             raise OperationNotFoundError(operation_id)
-        return self._row_to_operation(row)
+        operation = self._row_to_operation(row)
+        self._check_account(operation)
+        return operation
+
+    def _check_account(self, operation: OperationRecord) -> None:
+        if operation.account_id != self.account_id:
+            raise IdempotencyConflictError(
+                f'Operation {operation.id} belongs to account {operation.account_id!r}, '
+                f'not {self.account_id!r}'
+            )
 
     def find_by_idempotency_key(self, idempotency_key: str) -> OperationRecord | None:
         with self._connect() as conn:
@@ -217,7 +232,9 @@ class OperationStore:
             ).fetchone()
         if row is None:
             return None
-        return self._row_to_operation(row)
+        operation = self._row_to_operation(row)
+        self._check_account(operation)
+        return operation
 
     def _transition(
         self,
@@ -227,6 +244,7 @@ class OperationStore:
         result: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> OperationRecord:
+        self.get_operation(operation_id)
         now = _utcnow()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -293,6 +311,10 @@ class OperationStore:
         key. ``foreign_keys=ON`` requires children (``operation_items``) to go
         before the parent. A missing row is a no-op.
         """
+        try:
+            self.get_operation(operation_id)
+        except OperationNotFoundError:
+            return
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -342,6 +364,7 @@ class OperationStore:
         request_payload: dict[str, Any],
     ) -> tuple[OperationItemRecord, bool]:
         """Insert a new pending item, or return the existing one for replay."""
+        self.get_operation(operation_id)
         now = _utcnow()
         item_id = uuid.uuid4().hex
         with self._lock, self._connect() as conn:
@@ -382,6 +405,7 @@ class OperationStore:
         return self._row_to_item(row), created
 
     def list_items(self, operation_id: str) -> list[OperationItemRecord]:
+        self.get_operation(operation_id)
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM operation_items WHERE operation_id = ? ORDER BY created_at",
@@ -391,6 +415,7 @@ class OperationStore:
 
     def iter_pending_items(self, operation_id: str) -> Iterable[OperationItemRecord]:
         """Yield items still in pending — used by the worker to resume on restart."""
+        self.get_operation(operation_id)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -410,6 +435,11 @@ class OperationStore:
         result: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> OperationItemRecord:
+        with self._connect() as conn:
+            parent = conn.execute('SELECT operation_id FROM operation_items WHERE id = ?', (item_id,)).fetchone()
+        if parent is None:
+            raise OperationNotFoundError(item_id)
+        self.get_operation(parent['operation_id'])
         now = _utcnow()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -472,6 +502,7 @@ class OperationStore:
         would be a footgun, and the idempotency layer already returns the
         saved result on replay. Pending operations are returned as-is.
         """
+        self.get_operation(operation_id)
         now = _utcnow()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -512,6 +543,7 @@ class OperationStore:
         Completed items keep their saved results — that's what makes retry safe
         to invoke on a partially-completed bulk operation.
         """
+        self.get_operation(operation_id)
         now = _utcnow()
         reset_ids: list[str] = []
         with self._lock, self._connect() as conn:
@@ -555,6 +587,7 @@ class OperationStore:
         self, operation_id: str, statuses: Iterable[OperationStatus]
     ) -> list[OperationItemRecord]:
         """Items belonging to `operation_id` whose status is in `statuses`."""
+        self.get_operation(operation_id)
         wanted = [s.value for s in statuses]
         if not wanted:
             return []

@@ -21,12 +21,14 @@ First-message logic, in order:
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
+from telegram_assistant.entities.service import EntityResolver
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
@@ -197,6 +199,28 @@ class TopicSummary:
     topic_id: int
     title: str
     closed: bool = False
+    pinned: bool = False
+    hidden: bool = False
+    icon_color: int | None = None
+    icon_emoji_id: int | None = None
+    unread_count: int = 0
+
+    @property
+    def id(self) -> int:
+        return self.topic_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.topic_id,
+            "topic_id": self.topic_id,
+            "title": self.title,
+            "closed": self.closed,
+            "pinned": self.pinned,
+            "hidden": self.hidden,
+            "icon_color": self.icon_color,
+            "icon_emoji_id": self.icon_emoji_id,
+            "unread_count": self.unread_count,
+        }
 
 
 class TopicBackend(Protocol):
@@ -232,7 +256,19 @@ class TopicBackend(Protocol):
     ) -> None:
         ...
 
-    async def list_topics(self, *, chat_id: int) -> list[TopicSummary]:
+    async def list_topics(
+        self,
+        *,
+        chat_id: int,
+        query: str | None = None,
+        limit: int | None = None,
+    ) -> list[TopicSummary]:
+        ...
+
+    async def pin_topic(self, *, chat_id: int, topic_id: int, pinned: bool) -> None:
+        ...
+
+    async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
         ...
 
 
@@ -1157,3 +1193,202 @@ async def rename_topic(
     )
     op = store.complete_operation(operation_id, result.to_dict())
     return result, op
+
+
+# ---------------------------------------------------------------------------
+# List, pin, and delete topics
+# ---------------------------------------------------------------------------
+
+
+def _topic_dry_run_envelope(
+    *,
+    command: str,
+    would: str,
+    resolved: dict[str, Any],
+    planned_actions: list[str],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": "dry_run",
+        "dry_run": True,
+        "command": command,
+        "would": would,
+        "resolved": resolved,
+        "planned_actions": planned_actions,
+        "warnings": list(warnings or []),
+    }
+
+
+async def _resolve_topic_chat_id(
+    chat_ref: int | str,
+    resolver: EntityResolver | None,
+) -> int:
+    if isinstance(chat_ref, bool):
+        raise ValueError("chat_ref must be an integer chat_id or non-empty string")
+    if isinstance(chat_ref, int):
+        return chat_ref
+    text = str(chat_ref).strip()
+    if not text:
+        raise ValueError("chat_ref must not be empty")
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if resolver is None:
+        raise ValueError(
+            f"cannot resolve non-numeric chat_ref {chat_ref!r} without an EntityResolver"
+        )
+    resolved = await resolver.resolve(text)
+    return resolved.chat_id
+
+
+@dataclass(frozen=True)
+class TopicPinResult:
+    """Outcome of :func:`pin_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    pinned: bool
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "pinned": self.pinned,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class TopicDeleteResult:
+    """Outcome of :func:`delete_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    deleted: bool = True
+    status: str = "deleted"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "deleted": self.deleted,
+            "status": self.status,
+        }
+
+
+async def list_topics(
+    chat_ref: int | str,
+    *,
+    backend: TopicBackend,
+    query: str | None = None,
+    limit: int = 100,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> list[TopicSummary]:
+    """List forum topics in ``chat_ref`` (READ-gated)."""
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+
+    cleaned_query = query.strip() if query is not None and query.strip() else None
+    params = inspect.signature(backend.list_topics).parameters
+    kwargs: dict[str, Any] = {"chat_id": chat_id}
+    supports_query = "query" in params
+    supports_limit = "limit" in params
+    if supports_query:
+        kwargs["query"] = cleaned_query
+    if supports_limit:
+        kwargs["limit"] = limit
+
+    topics = list(await backend.list_topics(**kwargs))
+    if cleaned_query is not None and not supports_query:
+        needle = cleaned_query.lower()
+        topics = [t for t in topics if needle in t.title.lower()]
+    if not supports_limit:
+        topics = topics[:limit]
+    return topics
+
+
+async def pin_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    backend: TopicBackend,
+    pinned: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> TopicPinResult | dict[str, Any]:
+    """Pin or unpin a forum topic in ``chat_ref`` (WRITE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("pin_topic requires a positive topic_id")
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "pin" if pinned else "unpin"
+    if dry_run:
+        return _topic_dry_run_envelope(
+            command="topics.pin",
+            would=f"{action.capitalize()} topic {topic_id} in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+                "pinned": pinned,
+            },
+            planned_actions=[f"{action} forum topic {topic_id} in chat {chat_id}"],
+        )
+
+    await backend.pin_topic(chat_id=chat_id, topic_id=topic_id, pinned=pinned)
+    return TopicPinResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        pinned=pinned,
+        status="pinned" if pinned else "unpinned",
+    )
+
+
+async def delete_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    backend: TopicBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> TopicDeleteResult | dict[str, Any]:
+    """Permanently delete a forum topic and its history (DELETE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("delete_topic requires a positive topic_id")
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.DELETE)
+
+    if dry_run:
+        return _topic_dry_run_envelope(
+            command="topics.delete",
+            would=f"Delete topic {topic_id} and its message history in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+            },
+            planned_actions=[
+                f"delete forum topic {topic_id} history in chat {chat_id}"
+            ],
+            warnings=[
+                "deleting a topic permanently removes all messages in the topic thread"
+            ],
+        )
+
+    await backend.delete_topic(chat_id=chat_id, topic_id=topic_id)
+    return TopicDeleteResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        deleted=True,
+        status="deleted",
+    )

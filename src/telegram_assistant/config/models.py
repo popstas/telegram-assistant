@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import re
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -9,9 +13,12 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
+
+_logger = logging.getLogger(__name__)
 
 TopicsLayout = Literal["list", "tabs"]
 
@@ -298,6 +305,23 @@ class TelegramConfig(BaseModel):
             "is not confined."
         ),
     )
+    invite_only: bool = Field(
+        default=False,
+        description=(
+            "When true, enforces safe onboarding: rejects non-reserve human "
+            "invitees during group creation and disables ImportContacts."
+        ),
+    )
+    pacing_jitter_ratio: float = Field(default=0.0, ge=0.0, le=0.9)
+    group_create_step_delay_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
+    group_create_min_interval_seconds: float = Field(default=0.0, ge=0.0, le=3600.0)
+    group_create_hourly_limit: int = Field(default=0, ge=0)
+    group_create_daily_limit: int = Field(default=0, ge=0)
+    invite_min_interval_seconds: float = Field(default=0.0, ge=0.0, le=3600.0)
+    invite_daily_limit: int = Field(default=0, ge=0)
+    peer_flood_quarantine_seconds: int = Field(default=86400, ge=60)
+    auto_post_login: bool = True
+    tz_offset: int | None = None
 
     @field_validator("proxy_url")
     @classmethod
@@ -515,6 +539,12 @@ class PlanfixPluginConfig(BaseModel):
     # How long to poll for the bot's reply to the `/task` command before giving
     # up and deleting only the welcome + command messages.
     task_reply_wait_seconds: int = Field(default=5, ge=0)
+    # Optional delay before deleting `/task` + bot reply to avoid instant burst cleanup.
+    cleanup_delay_seconds: float = Field(default=0.0, ge=0.0, le=300.0)
+    cleanup_jitter_ratio: float = Field(default=0.0, ge=0.0, le=0.9)
+
+
+PlanfixConfig = PlanfixPluginConfig
 
 
 class PluginsConfig(BaseModel):
@@ -523,10 +553,157 @@ class PluginsConfig(BaseModel):
     planfix: PlanfixPluginConfig = Field(default_factory=PlanfixPluginConfig)
 
 
+class TelegramAccountConfig(TelegramConfig):
+    """A complete independent Telegram account configuration."""
+
+    enabled: bool = True
+
+
+class WatcherWebhookConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    url: str = Field(..., min_length=1)
+    secret: str | None = None
+    kinds: list[str] = Field(default_factory=list)
+    folders: list[str] = Field(default_factory=list)
+    chat_ids: list[int] = Field(default_factory=list)
+    max_retries: int = Field(default=5, ge=0)
+    timeout_seconds: float = Field(default=10.0, gt=0.0)
+    batch_size: int = Field(default=20, ge=1)
+
+    @field_validator("url")
+    @classmethod
+    def _validate_webhook_url(cls, value: str) -> str:
+        raw = value.strip()
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            raise ValueError(
+                f"webhook url must use http or https scheme, got {parsed.scheme!r}"
+            )
+        if not parsed.netloc or not parsed.hostname:
+            raise ValueError("webhook url must include a valid hostname")
+        return raw
+
+
+class WatcherConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    role: str = "watcher"
+    poll_interval_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
+    retain_event_count: int = Field(default=10_000, gt=0)
+    silence_probe_seconds: float = Field(default=600.0, ge=10.0, le=86400.0)
+    enable_fts: bool = False
+    retain_days: int = Field(default=30, ge=0)
+    mode: Literal["failover", "multi_active"] = "failover"
+    accounts: list[str] = Field(default_factory=list)
+    enrich_join_requests: bool = False
+    enrich_invite_links: bool = False
+    webhooks: list[WatcherWebhookConfig] = Field(default_factory=list)
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     telegram: TelegramConfig
+    accounts: dict[str, TelegramAccountConfig] = Field(default_factory=dict)
+    account_registry_enabled: bool = False
+    default_account: str | None = None
+    retired_account_ids: list[str] = Field(default_factory=list)
+    roles: dict[str, list[str]] = Field(default_factory=dict)
+    watcher: WatcherConfig = Field(default_factory=WatcherConfig)
+    _account_id: str = PrivateAttr(default="default")
+    _operation_database_path: str | None = PrivateAttr(default=None)
+
+    @property
+    def account_id(self) -> str:
+        return self._account_id
+
+    @field_validator("accounts")
+    @classmethod
+    def validate_account_ids(cls, value):
+        for account_id in value:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", account_id):
+                raise ValueError(
+                    "Account IDs must contain only letters, digits, underscores and hyphens"
+                )
+        paths = []
+        for account in value.values():
+            path = Path(account.session_path).expanduser()
+            if not str(path).endswith(".session"):
+                path = Path(f"{path}.session")
+            paths.append(os.path.normcase(str(path.resolve())))
+        if len(paths) != len(set(paths)):
+            raise ValueError("Accounts must use distinct session paths")
+        return value
+
+    @model_validator(mode="after")
+    def validate_role_pools(self) -> AppConfig:
+        accounts = set(self.accounts)
+        if not accounts and not self.account_registry_enabled:
+            accounts.add("default")
+        retired = self.retired_account_ids
+        if len(retired) != len(set(retired)) or any(
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", account_id) for account_id in retired
+        ):
+            raise ValueError("Retired account IDs must be unique and use only letters, digits, underscores and hyphens")
+        if accounts.intersection(retired):
+            raise ValueError("Retired account IDs cannot be reused")
+        for role, pool in self.roles.items():
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", role):
+                raise ValueError("Role IDs must contain only letters, digits, underscores and hyphens")
+            if not pool or len(pool) != len(set(pool)):
+                raise ValueError(f"Role {role} must list one or more distinct accounts")
+            missing = set(pool) - accounts
+            if missing:
+                raise ValueError(f"Role {role} references unregistered accounts: {', '.join(sorted(missing))}")
+        if self.watcher.enabled:
+            if self.watcher.mode == "multi_active" and self.watcher.accounts:
+                missing_watcher = set(self.watcher.accounts) - accounts
+                if missing_watcher:
+                    raise ValueError(
+                        "Watcher accounts reference unregistered accounts: "
+                        + ", ".join(sorted(missing_watcher))
+                    )
+            elif self.watcher.role not in self.roles:
+                raise ValueError("Watcher role must reference a configured role pool")
+        for warning in self.shared_proxy_warnings():
+            _logger.warning("%s", warning)
+        return self
+
+    def shared_proxy_warnings(self) -> list[str]:
+        """Return warnings when two or more enabled accounts share the same proxy endpoint.
+
+        Does not raise — existing configs without proxies or with shared proxies
+        continue to load, while callers and diagnostics can surface the warning.
+        Credentials are stripped from the reported proxy endpoint.
+        """
+        by_endpoint: dict[str, list[str]] = {}
+        for account_id, account in self.accounts.items():
+            if not getattr(account, "enabled", True):
+                continue
+            raw_proxy = getattr(account, "proxy_url", None)
+            if not raw_proxy:
+                continue
+            parsed = urlparse(raw_proxy)
+            scheme = (parsed.scheme or "").lower()
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+            if not host:
+                continue
+            endpoint = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+            by_endpoint.setdefault(endpoint, []).append(account_id)
+        warnings: list[str] = []
+        for endpoint, account_ids in sorted(by_endpoint.items()):
+            if len(account_ids) > 1:
+                names = ", ".join(sorted(account_ids))
+                warnings.append(
+                    f"Enabled accounts share the same proxy ({endpoint}): {names}; "
+                    "assign distinct proxies per account to reduce correlated Telegram bans"
+                )
+        return warnings
+
     http: HttpConfig
     queue: QueueConfig = Field(default_factory=QueueConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

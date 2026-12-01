@@ -1,0 +1,617 @@
+"""Invite link lifecycle, safe join-by-link, and join-request management.
+
+Follows the codebase's pure-service + Protocol-backend architecture:
+
+* :class:`InviteBackend` isolates Telethon RPC calls so domain orchestration and
+  tests stay completely offline.
+* Every chat-scoped operation checks :class:`Authorizer` (READ for listing,
+  WRITE for creating/editing/revoking/handling join requests) before touching
+  Telegram.
+* Mutating operations accept ``dry_run=True`` and return the shared dry-run
+  envelope documented in ``docs/dry-run-contract.md`` without invoking Telegram.
+* :func:`join_by_invite_link` handles ``ChatInviteAlready`` /
+  ``UserAlreadyParticipantError`` idempotently as ``already_member`` so pool
+  accounts can safely enter groups via invite links instead of force-adding.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, Protocol
+from urllib.parse import parse_qs, urlparse
+
+from pydantic import BaseModel
+
+from telegram_assistant.access.service import AccessLevel, Authorizer
+from telegram_assistant.entities.service import EntityResolver
+
+_UNSET: Any = object()
+
+#: Matches raw invite hashes (Telegram hashes are URL-safe base64/alphanumeric).
+_RAW_HASH_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+#: Known Telegram hosts that serve invite links.
+_INVITE_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog"})
+
+
+def parse_invite_hash(link_or_hash: str) -> str:
+    """Extract the bare invite hash from a Telegram invite link or raw hash.
+
+    Supported forms:
+    * ``https://t.me/+HASH`` / ``t.me/+HASH`` / ``telegram.me/+HASH``
+    * ``https://t.me/joinchat/HASH`` / ``t.me/joinchat/HASH``
+    * ``tg://join?invite=HASH``
+    * ``+HASH`` or bare ``HASH``
+    """
+    raw = (link_or_hash or "").strip()
+    if not raw:
+        raise ValueError("invite link or hash must not be empty")
+
+    # tg://join?invite=HASH
+    if raw.lower().startswith("tg://"):
+        parsed = urlparse(raw)
+        if parsed.netloc.lower() == "join":
+            invite_vals = parse_qs(parsed.query).get("invite", [])
+            if invite_vals and _RAW_HASH_RE.match(invite_vals[0].strip()):
+                return invite_vals[0].strip()
+        raise ValueError(f"invalid tg:// invite link: {link_or_hash!r}")
+
+    # URL with or without scheme: https://t.me/+HASH, t.me/joinchat/HASH, etc.
+    candidate = raw
+    if not re.match(r"^https?://", candidate, flags=re.IGNORECASE):
+        lower = candidate.lower()
+        if any(lower.startswith(f"{host}/") for host in _INVITE_HOSTS):
+            candidate = f"https://{candidate}"
+
+    if re.match(r"^https?://", candidate, flags=re.IGNORECASE):
+        parsed = urlparse(candidate)
+        host = parsed.netloc.lower()
+        if host not in _INVITE_HOSTS:
+            raise ValueError(f"unsupported invite link host: {parsed.netloc!r}")
+        path = parsed.path.strip("/")
+        if path.startswith("+"):
+            invite_hash = path[1:]
+        elif path.lower().startswith("joinchat/"):
+            invite_hash = path.split("/", 1)[1].strip("/")
+        else:
+            raise ValueError(
+                f"URL is not a Telegram invite link (expected /+HASH or /joinchat/HASH): {link_or_hash!r}"
+            )
+        if not _RAW_HASH_RE.match(invite_hash):
+            raise ValueError(f"invalid invite hash in link: {link_or_hash!r}")
+        return invite_hash
+
+    # Raw "+HASH" or "HASH"
+    bare = raw[1:] if raw.startswith("+") else raw
+    if not _RAW_HASH_RE.match(bare):
+        raise ValueError(f"invalid invite hash: {link_or_hash!r}")
+    return bare
+
+
+def _dry_run_envelope(
+    *,
+    command: str,
+    would: str,
+    resolved: dict[str, Any],
+    planned_actions: list[str],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build the shared ``--dry-run`` payload (``docs/dry-run-contract.md``)."""
+    return {
+        "status": "dry_run",
+        "dry_run": True,
+        "command": command,
+        "would": would,
+        "resolved": resolved,
+        "planned_actions": planned_actions,
+        "warnings": list(warnings or []),
+    }
+
+
+async def _resolve_chat_id(
+    chat_ref: int | str,
+    resolver: EntityResolver | None,
+) -> int:
+    """Turn a numeric id or string entity reference into a numeric ``chat_id``."""
+    if isinstance(chat_ref, bool):
+        raise ValueError("chat_ref must be an integer chat_id or non-empty string")
+    if isinstance(chat_ref, int):
+        return chat_ref
+    text = str(chat_ref).strip()
+    if not text:
+        raise ValueError("chat_ref must not be empty")
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if resolver is None:
+        raise ValueError(
+            f"cannot resolve non-numeric chat_ref {chat_ref!r} without an EntityResolver"
+        )
+    resolved = await resolver.resolve(text)
+    return resolved.chat_id
+
+
+class InviteLinkInfo(BaseModel):
+    """Metadata for an exported Telegram chat invite link."""
+
+    link: str
+    title: str | None = None
+    admin_id: int | None = None
+    date: datetime | None = None
+    expire_date: datetime | None = None
+    usage_limit: int | None = None
+    usage: int = 0
+    requested: int = 0
+    revoked: bool = False
+    permanent: bool = False
+    request_needed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class InviteLinkRevokeResult(BaseModel):
+    """Outcome of revoking (and optionally deleting) an invite link."""
+
+    chat_id: int
+    link: str
+    revoked: bool = True
+    deleted: bool = False
+    invite: InviteLinkInfo | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class InvitePreview(BaseModel):
+    """Read-only preview returned by :func:`check_invite_link`."""
+
+    invite_hash: str
+    title: str | None = None
+    about: str | None = None
+    participants_count: int | None = None
+    already_member: bool = False
+    request_needed: bool = False
+    chat_id: int | None = None
+    channel: bool = False
+    broadcast: bool = False
+    megagroup: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class JoinByInviteResult(BaseModel):
+    """Outcome of :func:`join_by_invite_link`."""
+
+    status: Literal["joined", "already_member", "join_request_sent"]
+    already_member: bool = False
+    request_needed: bool = False
+    chat_id: int | None = None
+    title: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class JoinRequestInfo(BaseModel):
+    """One pending join request surfaced by :func:`list_join_requests`."""
+
+    user_id: int
+    username: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    date: datetime | None = None
+    about: str | None = None
+    via_chatlist: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class HandleJoinRequestResult(BaseModel):
+    """Outcome of approving or declining a pending join request."""
+
+    chat_id: int
+    user_ref: str | int
+    approved: bool
+    status: Literal["approved", "declined"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class InviteBackend(Protocol):
+    """Telethon-facing surface for invite-link and join-request operations."""
+
+    async def create_invite_link(
+        self,
+        *,
+        chat_id: int,
+        title: str | None = None,
+        expire_date: datetime | None = None,
+        usage_limit: int | None = None,
+        request_needed: bool = False,
+        revoke_permanent: bool = False,
+    ) -> InviteLinkInfo: ...
+
+    async def list_invite_links(
+        self,
+        *,
+        chat_id: int,
+        revoked: bool = False,
+        limit: int = 50,
+    ) -> list[InviteLinkInfo]: ...
+
+    async def edit_invite_link(
+        self,
+        *,
+        chat_id: int,
+        link: str,
+        title: str | None = None,
+        expire_date: datetime | None = None,
+        usage_limit: int | None = None,
+        request_needed: bool | None = None,
+    ) -> InviteLinkInfo: ...
+
+    async def revoke_invite_link(
+        self,
+        *,
+        chat_id: int,
+        link: str,
+        delete: bool = False,
+    ) -> InviteLinkRevokeResult: ...
+
+    async def check_invite_link(
+        self,
+        *,
+        invite_hash: str,
+    ) -> InvitePreview: ...
+
+    async def join_by_invite_link(
+        self,
+        *,
+        invite_hash: str,
+    ) -> JoinByInviteResult: ...
+
+    async def list_join_requests(
+        self,
+        *,
+        chat_id: int,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> list[JoinRequestInfo]: ...
+
+    async def handle_join_request(
+        self,
+        *,
+        chat_id: int,
+        user_ref: str | int,
+        approved: bool,
+    ) -> HandleJoinRequestResult: ...
+
+
+async def create_invite_link(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    title: str | None = None,
+    expire_seconds: int | None = None,
+    usage_limit: int | None = None,
+    request_needed: bool = False,
+    revoke_permanent: bool = False,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> InviteLinkInfo | dict[str, Any]:
+    """Create a new invite link for ``chat_ref`` (WRITE-gated)."""
+    if expire_seconds is not None and expire_seconds <= 0:
+        raise ValueError("expire_seconds must be a positive integer")
+    if usage_limit is not None and usage_limit <= 0:
+        raise ValueError("usage_limit must be a positive integer")
+
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        warnings: list[str] = []
+        if request_needed and usage_limit is not None:
+            warnings.append(
+                "Telegram does not allow combining request_needed=True with usage_limit"
+            )
+        if revoke_permanent:
+            warnings.append(
+                "revoke_permanent=True will revoke the existing primary invite link"
+            )
+        planned = [f"export new invite link for chat {chat_id}"]
+        if revoke_permanent:
+            planned.append(f"revoke previous permanent invite link for chat {chat_id}")
+        return _dry_run_envelope(
+            command="invites.create",
+            would=f"Create invite link for chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "title": title,
+                "expire_seconds": expire_seconds,
+                "usage_limit": usage_limit,
+                "request_needed": request_needed,
+                "revoke_permanent": revoke_permanent,
+            },
+            planned_actions=planned,
+            warnings=warnings,
+        )
+
+    expire_date = (
+        datetime.now(UTC) + timedelta(seconds=expire_seconds)
+        if expire_seconds is not None
+        else None
+    )
+    return await backend.create_invite_link(
+        chat_id=chat_id,
+        title=title,
+        expire_date=expire_date,
+        usage_limit=usage_limit,
+        request_needed=request_needed,
+        revoke_permanent=revoke_permanent,
+    )
+
+
+async def list_invite_links(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    revoked: bool = False,
+    limit: int = 50,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> list[InviteLinkInfo]:
+    """List exported invite links for ``chat_ref`` (READ-gated)."""
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+    return await backend.list_invite_links(
+        chat_id=chat_id,
+        revoked=revoked,
+        limit=limit,
+    )
+
+
+async def edit_invite_link(
+    chat_ref: int | str,
+    link: str,
+    *,
+    backend: InviteBackend,
+    title: str | None = _UNSET,
+    expire_seconds: int | None = _UNSET,
+    usage_limit: int | None = _UNSET,
+    request_needed: bool | None = _UNSET,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> InviteLinkInfo | dict[str, Any]:
+    """Edit metadata on an existing invite link (WRITE-gated)."""
+    cleaned_link = (link or "").strip()
+    if not cleaned_link:
+        raise ValueError("link must not be empty")
+
+    if all(
+        val is _UNSET
+        for val in (title, expire_seconds, usage_limit, request_needed)
+    ):
+        raise ValueError(
+            "edit_invite_link requires at least one of title, expire_seconds, "
+            "usage_limit, or request_needed"
+        )
+
+    if expire_seconds is not _UNSET and expire_seconds is not None and expire_seconds <= 0:
+        raise ValueError("expire_seconds must be a positive integer")
+    if usage_limit is not _UNSET and usage_limit is not None and usage_limit <= 0:
+        raise ValueError("usage_limit must be a positive integer")
+
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    changes: dict[str, Any] = {}
+    if title is not _UNSET:
+        changes["title"] = title
+    if expire_seconds is not _UNSET:
+        changes["expire_seconds"] = expire_seconds
+    if usage_limit is not _UNSET:
+        changes["usage_limit"] = usage_limit
+    if request_needed is not _UNSET:
+        changes["request_needed"] = request_needed
+
+    if dry_run:
+        return _dry_run_envelope(
+            command="invites.edit",
+            would=f"Edit invite link in chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "changes": changes,
+            },
+            planned_actions=[
+                f"update invite link fields ({', '.join(sorted(changes))}) in chat {chat_id}"
+            ],
+        )
+
+    expire_date: datetime | None = None
+    if expire_seconds is not _UNSET and expire_seconds is not None:
+        expire_date = datetime.now(UTC) + timedelta(seconds=expire_seconds)
+
+    return await backend.edit_invite_link(
+        chat_id=chat_id,
+        link=cleaned_link,
+        title=None if title is _UNSET else title,
+        expire_date=expire_date,
+        usage_limit=None if usage_limit is _UNSET else usage_limit,
+        request_needed=None if request_needed is _UNSET else request_needed,
+    )
+
+
+async def revoke_invite_link(
+    chat_ref: int | str,
+    link: str,
+    *,
+    backend: InviteBackend,
+    delete: bool = False,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> InviteLinkRevokeResult | dict[str, Any]:
+    """Revoke (and optionally delete) an exported invite link (WRITE-gated)."""
+    cleaned_link = (link or "").strip()
+    if not cleaned_link:
+        raise ValueError("link must not be empty")
+
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        actions = [f"revoke invite link in chat {chat_id}"]
+        if delete:
+            actions.append(f"delete revoked invite link record in chat {chat_id}")
+        return _dry_run_envelope(
+            command="invites.revoke",
+            would=f"Revoke{' and delete' if delete else ''} invite link in chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "delete": delete,
+            },
+            planned_actions=actions,
+        )
+
+    return await backend.revoke_invite_link(
+        chat_id=chat_id,
+        link=cleaned_link,
+        delete=delete,
+    )
+
+
+async def check_invite_link(
+    link_or_hash: str,
+    *,
+    backend: InviteBackend,
+) -> InvitePreview:
+    """Read-only preview of an invite link or hash."""
+    invite_hash = parse_invite_hash(link_or_hash)
+    return await backend.check_invite_link(invite_hash=invite_hash)
+
+
+async def join_by_invite_link(
+    link_or_hash: str,
+    *,
+    backend: InviteBackend,
+    dry_run: bool = False,
+) -> JoinByInviteResult | dict[str, Any]:
+    """Safely join a chat via invite link or hash.
+
+    Handles ``ChatInviteAlready`` / ``UserAlreadyParticipantError`` idempotently
+    as ``status="already_member"`` without raising an error.
+    """
+    invite_hash = parse_invite_hash(link_or_hash)
+    if dry_run:
+        return _dry_run_envelope(
+            command="invites.join",
+            would="Join Telegram chat using invite link",
+            resolved={
+                "link_valid": True,
+                "hash_length": len(invite_hash),
+            },
+            planned_actions=["join target chat via parsed invite hash"],
+        )
+    return await backend.join_by_invite_link(invite_hash=invite_hash)
+
+
+async def list_join_requests(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    link: str | None = None,
+    limit: int = 50,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> list[JoinRequestInfo]:
+    """List pending join requests for ``chat_ref`` (READ-gated)."""
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+    cleaned_link = link.strip() if link is not None and link.strip() else None
+    return await backend.list_join_requests(
+        chat_id=chat_id,
+        link=cleaned_link,
+        limit=limit,
+    )
+
+
+async def handle_join_request(
+    chat_ref: int | str,
+    user_ref: str | int,
+    *,
+    backend: InviteBackend,
+    approved: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> HandleJoinRequestResult | dict[str, Any]:
+    """Approve or decline a pending join request for ``user_ref`` (WRITE-gated)."""
+    if isinstance(user_ref, bool):
+        raise ValueError("user_ref must be a username or positive user_id")
+    if isinstance(user_ref, int):
+        if user_ref <= 0:
+            raise ValueError("user_ref must be a positive integer")
+        normalized_user: str | int = user_ref
+    else:
+        text = str(user_ref).strip()
+        if not text:
+            raise ValueError("user_ref must not be empty")
+        normalized_user = int(text) if text.isdigit() else text
+
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "approve" if approved else "decline"
+    if dry_run:
+        return _dry_run_envelope(
+            command="invites.handle_join_request",
+            would=f"{action.capitalize()} join request in chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "user_ref": normalized_user,
+                "approved": approved,
+            },
+            planned_actions=[f"{action} pending join request in chat {chat_id}"],
+        )
+
+    return await backend.handle_join_request(
+        chat_id=chat_id,
+        user_ref=normalized_user,
+        approved=approved,
+    )
+
+
+__all__ = [
+    "HandleJoinRequestResult",
+    "InviteBackend",
+    "InviteLinkInfo",
+    "InviteLinkRevokeResult",
+    "InvitePreview",
+    "JoinByInviteResult",
+    "JoinRequestInfo",
+    "check_invite_link",
+    "create_invite_link",
+    "edit_invite_link",
+    "handle_join_request",
+    "join_by_invite_link",
+    "list_invite_links",
+    "list_join_requests",
+    "parse_invite_hash",
+    "revoke_invite_link",
+]
