@@ -135,7 +135,7 @@ class FolderMembershipCache:
                 row = conn.execute(
                     "SELECT fetched_at FROM folder_membership_cache WHERE id = 1"
                 ).fetchone()
-                if row is not None and float(row["fetched_at"]) > float(not_after):
+                if row is not None and float(row["fetched_at"]) >= float(not_after):
                     conn.execute("COMMIT")
                     return False
             conn.execute(
