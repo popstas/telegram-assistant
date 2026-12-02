@@ -1,8 +1,11 @@
 """Invite link lifecycle, safe join-by-link, and join-request management."""
 
 from telegram_assistant.invites.service import (
+    DeleteRevokedInvitesResult,
+    HandleAllJoinRequestsResult,
     HandleJoinRequestResult,
     InviteBackend,
+    InviteImporterInfo,
     InviteLinkInfo,
     InviteLinkRevokeResult,
     InvitePreview,
@@ -10,9 +13,13 @@ from telegram_assistant.invites.service import (
     JoinRequestInfo,
     check_invite_link,
     create_invite_link,
+    delete_revoked_invite_links,
     edit_invite_link,
+    get_primary_invite_link,
+    handle_all_join_requests,
     handle_join_request,
     join_by_invite_link,
+    list_invite_importers,
     list_invite_links,
     list_join_requests,
     parse_invite_hash,
@@ -21,8 +28,11 @@ from telegram_assistant.invites.service import (
 from telegram_assistant.invites.telethon_backend import TelethonInviteBackend
 
 __all__ = [
+    "DeleteRevokedInvitesResult",
+    "HandleAllJoinRequestsResult",
     "HandleJoinRequestResult",
     "InviteBackend",
+    "InviteImporterInfo",
     "InviteLinkInfo",
     "InviteLinkRevokeResult",
     "InvitePreview",
@@ -31,9 +41,13 @@ __all__ = [
     "TelethonInviteBackend",
     "check_invite_link",
     "create_invite_link",
+    "delete_revoked_invite_links",
     "edit_invite_link",
+    "get_primary_invite_link",
+    "handle_all_join_requests",
     "handle_join_request",
     "join_by_invite_link",
+    "list_invite_importers",
     "list_invite_links",
     "list_join_requests",
     "parse_invite_hash",

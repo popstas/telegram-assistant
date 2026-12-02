@@ -42,6 +42,7 @@ from telegram_assistant.members import (
 )
 from telegram_assistant.members.service import (
     demote_member,
+    promote_member,
     restrict_member,
     unban_member,
 )
@@ -104,6 +105,22 @@ class _MemberModerationBaseBody(BaseModel):
         if self.chat_name is not None and self.folder_name is None:
             raise ValueError("chat_name requires folder_name")
         return self
+
+
+class MemberPromoteBody(_MemberModerationBaseBody):
+    change_info: bool = True
+    post_messages: bool = False
+    edit_messages: bool = False
+    delete_messages: bool = True
+    ban_users: bool = True
+    invite_users: bool = True
+    pin_messages: bool = True
+    manage_topics: bool = True
+    manage_call: bool = True
+    add_admins: bool = False
+    anonymous: bool = False
+    other: bool = True
+    rank: str = "admin"
 
 
 class MemberDemoteBody(_MemberModerationBaseBody):
@@ -665,6 +682,60 @@ def build_router() -> APIRouter:
                 backend=backend,
                 chat_id=resolved_chat_id,
                 user=body.user,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result.to_dict()
+
+    @router.post("/members/promote")
+    async def promote(body: MemberPromoteBody, request: Request) -> dict[str, Any]:
+        backend = _member_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        config = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None) if config is not None else None
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await promote_member(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                change_info=body.change_info,
+                post_messages=body.post_messages,
+                edit_messages=body.edit_messages,
+                delete_messages=body.delete_messages,
+                ban_users=body.ban_users,
+                invite_users=body.invite_users,
+                pin_messages=body.pin_messages,
+                manage_topics=body.manage_topics,
+                manage_call=body.manage_call,
+                add_admins=body.add_admins,
+                anonymous=body.anonymous,
+                other=body.other,
+                rank=body.rank,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
                 rate_gate=rate_gate,

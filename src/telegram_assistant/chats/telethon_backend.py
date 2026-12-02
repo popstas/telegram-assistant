@@ -10,10 +10,16 @@ is a flag on ``Channel``, not on ``ChannelFull``, which is why
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
-from telegram_assistant.chats.service import ChatInfo
+from telegram_assistant.chats.service import (
+    DEFAULT_BANNED_RIGHT_FIELDS,
+    AdminLogEntry,
+    ChatInfo,
+)
 from telegram_assistant.telegram_client.errors import translate_rpc_error
 
 #: Never leaves the process: a peer credential, not metadata.
@@ -554,20 +560,78 @@ def _is_not_modified_error(exc: BaseException, *markers: str) -> bool:
     return name in markers or any(marker in msg for marker in markers)
 
 
+def _summarize_admin_log_action(action: Any) -> str:
+    """Produce a short human-readable summary for one Telethon admin log action."""
+    if action is None:
+        return "unknown"
+    action_type = type(action).__name__
+    prev_val = getattr(action, "prev_value", None)
+    new_val = getattr(action, "new_value", None)
+    if prev_val is not None and new_val is not None:
+        return f"{action_type}: {prev_val!r} -> {new_val!r}"
+    if new_val is not None:
+        return f"{action_type}: {new_val!r}"
+
+    new_topic = getattr(action, "new_topic", None) or getattr(action, "topic", None)
+    if new_topic is not None:
+        tid = getattr(new_topic, "id", None)
+        title = getattr(new_topic, "title", None)
+        return f"{action_type}: topic_id={tid} title={title!r}"
+
+    msg = getattr(action, "new_message", None) or getattr(action, "message", None)
+    if msg is not None:
+        mid = getattr(msg, "id", None)
+        return f"{action_type}: message_id={mid}"
+
+    participant = getattr(action, "new_participant", None) or getattr(
+        action, "participant", None
+    )
+    if participant is not None:
+        uid = getattr(participant, "user_id", None)
+        return f"{action_type}: user_id={uid}"
+
+    if hasattr(action, "new_banned_rights") or hasattr(action, "prev_banned_rights"):
+        return f"{action_type}: updated default banned rights"
+
+    return action_type
+
+
 class TelethonChatManageBackend:
     """Adapter from Telethon ``TelegramClient`` to :class:`ChatManageBackend`."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, *, account_id: str | None = None) -> None:
         self._client = client
+        self._account_id = account_id
+
+    def _raise_translated(self, exc: BaseException) -> NoReturn:
+        translated = translate_rpc_error(exc, account_id=self._account_id)
+        if translated is not exc:
+            raise translated from exc
+        raise exc
 
     async def _peer(self, chat_id: int) -> Any:
         try:
             return await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+            self._raise_translated(exc)
+
+    async def _call_rpc(
+        self,
+        request: Any,
+        *,
+        not_modified_markers: tuple[str, ...] = (
+            "ChatNotModifiedError",
+            "CHAT_NOT_MODIFIED",
+        ),
+    ) -> Any:
+        try:
+            return await self._client(request)
+        except Exception as exc:
+            if not_modified_markers and _is_not_modified_error(
+                exc, *not_modified_markers
+            ):
+                return None
+            self._raise_translated(exc)
 
     async def get_chat_about(self, *, chat_id: int) -> str | None:
         info = await TelethonChatInspectBackend(self._client).inspect_chat(
@@ -579,102 +643,225 @@ class TelethonChatManageBackend:
         from telethon.tl import functions
 
         peer = await self._peer(chat_id)
-        try:
-            await self._client(
-                functions.messages.EditChatAboutRequest(peer=peer, about=about)
-            )
-        except Exception as exc:
-            if _is_not_modified_error(
-                exc, "ChatAboutNotModifiedError", "CHAT_ABOUT_NOT_MODIFIED"
-            ):
-                return
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+        await self._call_rpc(
+            functions.messages.EditChatAboutRequest(peer=peer, about=about),
+            not_modified_markers=(
+                "ChatAboutNotModifiedError",
+                "CHAT_ABOUT_NOT_MODIFIED",
+            ),
+        )
 
     async def leave_chat(self, *, chat_id: int) -> None:
         from telethon.tl import functions, types
 
         peer = await self._peer(chat_id)
         kind = type(peer).__name__
-        try:
-            if kind == "InputPeerChat":
-                await self._client(
-                    functions.messages.DeleteChatUserRequest(
-                        chat_id=peer.chat_id,
-                        user_id=types.InputUserSelf(),
-                    )
-                )
-            else:
-                await self._client(
-                    functions.channels.LeaveChannelRequest(channel=peer)
-                )
-        except Exception as exc:
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.DeleteChatUserRequest(
+                chat_id=peer.chat_id,
+                user_id=types.InputUserSelf(),
+            )
+        else:
+            request = functions.channels.LeaveChannelRequest(channel=peer)
+        await self._call_rpc(request, not_modified_markers=())
 
     async def set_slowmode(self, *, chat_id: int, seconds: int) -> None:
         from telethon.tl import functions
 
         peer = await self._peer(chat_id)
-        try:
-            await self._client(
-                functions.channels.ToggleSlowModeRequest(
-                    channel=peer, seconds=seconds
-                )
-            )
-        except Exception as exc:
-            if _is_not_modified_error(
-                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
-            ):
-                return
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+        await self._call_rpc(
+            functions.channels.ToggleSlowModeRequest(channel=peer, seconds=seconds)
+        )
 
     async def set_noforwards(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
         peer = await self._peer(chat_id)
-        try:
-            await self._client(
-                functions.messages.ToggleNoForwardsRequest(
-                    peer=peer, enabled=enabled
-                )
-            )
-        except Exception as exc:
-            if _is_not_modified_error(
-                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
-            ):
-                return
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+        await self._call_rpc(
+            functions.messages.ToggleNoForwardsRequest(peer=peer, enabled=enabled)
+        )
 
     async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None:
         from telethon.tl import functions
 
         peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.TogglePreHistoryHiddenRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
+    async def set_participants_hidden(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.ToggleParticipantsHiddenRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
+    async def set_antispam(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.ToggleAntiSpamRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_join_to_send(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.ToggleJoinToSendRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_join_request(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.channels.ToggleJoinRequestRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_forum_enabled(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        toggle_cls = functions.channels.ToggleForumRequest
+        params = inspect.signature(toggle_cls.__init__).parameters
+        kwargs: dict[str, Any] = {"channel": peer, "enabled": enabled}
+        if "tabs" in params:
+            kwargs["tabs"] = bool(enabled)
+        if "sidebar" in params:
+            kwargs["sidebar"] = False
         try:
-            await self._client(
-                functions.channels.TogglePreHistoryHiddenRequest(
-                    channel=peer, enabled=enabled
+            req = toggle_cls(**kwargs)
+        except TypeError:
+            req = toggle_cls(channel=peer, enabled=enabled)
+        await self._call_rpc(req)
+
+    async def set_default_banned_rights(
+        self, *, chat_id: int, allowed: Mapping[str, bool]
+    ) -> dict[str, Any] | None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no default_banned_rights (resolved to {kind})"
+            )
+
+        if kind == "InputPeerChat":
+            fetch_req: Any = functions.messages.GetFullChatRequest(chat_id=peer.chat_id)
+        else:
+            fetch_req = functions.channels.GetFullChannelRequest(channel=peer)
+        fetched = await self._call_rpc(fetch_req, not_modified_markers=())
+
+        full = getattr(fetched, "full_chat", None)
+        entity = (
+            _shallow_for(fetched, full, "chats")
+            if full is not None
+            else next(iter(getattr(fetched, "chats", None) or ()), None)
+        )
+        current_rights = getattr(entity, "default_banned_rights", None)
+
+        rights_cls = types.ChatBannedRights
+        params = inspect.signature(rights_cls.__init__).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        explicit_flags = [
+            name for name in params if name not in {"self", "until_date", "kwargs"}
+        ]
+        if has_var_kw and not explicit_flags:
+            candidate_flags = list(
+                dict.fromkeys((*DEFAULT_BANNED_RIGHT_FIELDS, *allowed.keys()))
+            )
+        else:
+            candidate_flags = explicit_flags
+
+        rights_kwargs: dict[str, Any] = {
+            "until_date": getattr(current_rights, "until_date", None)
+        }
+        for flag in candidate_flags:
+            if flag in allowed:
+                rights_kwargs[flag] = not bool(allowed[flag])
+            elif current_rights is not None and hasattr(current_rights, flag):
+                val = getattr(current_rights, flag)
+                if val is not None:
+                    rights_kwargs[flag] = val
+
+        rights = rights_cls(**rights_kwargs)
+        await self._call_rpc(
+            functions.messages.EditChatDefaultBannedRightsRequest(
+                peer=peer, banned_rights=rights
+            )
+        )
+        return _rights(rights)
+
+    async def set_chat_archived(self, *, chat_id: int, archived: bool) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        folder_id = 1 if archived else 0
+        await self._call_rpc(
+            functions.folders.EditPeerFoldersRequest(
+                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=folder_id)]
+            )
+        )
+
+    async def get_admin_log(
+        self, *, chat_id: int, query: str = "", limit: int = 50
+    ) -> list[AdminLogEntry]:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChat":
+            return []
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no admin log (resolved to {kind})"
+            )
+
+        result = await self._call_rpc(
+            functions.channels.GetAdminLogRequest(
+                channel=peer,
+                q=query,
+                max_id=0,
+                min_id=0,
+                limit=limit,
+            ),
+            not_modified_markers=(),
+        )
+        users_by_id = {
+            int(getattr(u, "id", 0)): u
+            for u in (getattr(result, "users", None) or ())
+            if getattr(u, "id", None) is not None
+        }
+        entries: list[AdminLogEntry] = []
+        for ev in getattr(result, "events", None) or ():
+            ev_id = int(getattr(ev, "id", 0))
+            uid_raw = getattr(ev, "user_id", None)
+            user_id = int(uid_raw) if uid_raw is not None else None
+            user = users_by_id.get(user_id) if user_id is not None else None
+            username = getattr(user, "username", None) if user is not None else None
+            action = getattr(ev, "action", None)
+            action_type = type(action).__name__ if action is not None else "unknown"
+            entries.append(
+                AdminLogEntry(
+                    id=ev_id,
+                    date=getattr(ev, "date", None),
+                    user_id=user_id,
+                    username=username,
+                    action_type=action_type,
+                    summary=_summarize_admin_log_action(action),
                 )
             )
-        except Exception as exc:
-            if _is_not_modified_error(
-                exc, "ChatNotModifiedError", "CHAT_NOT_MODIFIED"
-            ):
-                return
-            translated = translate_rpc_error(exc)
-            if translated is not exc:
-                raise translated from exc
-            raise
+        return entries
 
 
 __all__ = [

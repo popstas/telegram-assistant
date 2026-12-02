@@ -40,8 +40,10 @@ from telegram_assistant.groups import (
 )
 from telegram_assistant.groups.service import (
     BackfillReserveAdminsRequest,
+    BackfillReserveBotsRequest,
     InviteOnlyViolationError,
     backfill_reserve_admins,
+    backfill_reserve_bots,
 )
 from telegram_assistant.http_api.access import (
     build_authorizer,
@@ -156,6 +158,17 @@ class BackfillAdminsBody(BaseModel):
     group_delay_seconds: float | None = Field(default=None, ge=0.0)
     jitter_ratio: float | None = Field(default=None, ge=0.0, le=0.9)
     rank: str = "admin"
+
+
+class BackfillBotsBody(BaseModel):
+    chat_ids: list[int] | None = None
+    reserve_bots: list[str] | None = None
+    as_admin: bool = False
+    dry_run: bool = False
+    step_delay_seconds: float | None = Field(default=None, ge=0.0)
+    group_delay_seconds: float | None = Field(default=None, ge=0.0)
+    jitter_ratio: float | None = Field(default=None, ge=0.0, le=0.9)
+    rank: str = "bot"
 
 
 def _build_group_pacer(request: Request) -> Pacer | None:
@@ -568,6 +581,72 @@ def build_router() -> APIRouter:
                     "message": str(exc),
                 },
                 headers={"Retry-After": str(int(max(1, round(float(getattr(exc, "seconds", 0.0) or 0.0)))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        return result.to_dict()
+
+    @router.post("/groups/backfill-bots")
+    async def backfill_bots(
+        body: BackfillBotsBody, request: Request
+    ) -> dict[str, Any]:
+        config = request.app.state.config
+        backend, folder_backend = _backends_or_503(request)
+        store = getattr(request.app.state, "operation_store", None)
+        if body.chat_ids is None and store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Operation store is not configured",
+            )
+        member_list_factory = getattr(request.app.state, "member_list_backend_factory", None)
+        member_list_backend = (
+            member_list_factory(request) if member_list_factory is not None else None
+        )
+        authorizer = build_authorizer(request, folder_backend=folder_backend)
+        pacer = _build_group_pacer(request)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None)
+        domain_request = BackfillReserveBotsRequest(
+            reserve_bots=body.reserve_bots,
+            chat_ids=body.chat_ids,
+            dry_run=body.dry_run,
+            step_delay_seconds=body.step_delay_seconds,
+            group_delay_seconds=body.group_delay_seconds,
+            jitter_ratio=body.jitter_ratio,
+            as_admin=body.as_admin,
+            rank=body.rank,
+        )
+        try:
+            result = await backfill_reserve_bots(
+                backend=backend,
+                config=config.telegram,
+                store=store,
+                member_list_backend=member_list_backend,
+                request=domain_request,
+                authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
             ) from exc
         except ValueError as exc:
             raise HTTPException(

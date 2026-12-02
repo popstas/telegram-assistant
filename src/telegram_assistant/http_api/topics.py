@@ -58,11 +58,13 @@ from telegram_assistant.topics import (
     close_topic,
     create_topic,
     delete_topic,
+    edit_topic,
     list_topics,
     open_topic,
     pin_topic,
     rename_topic,
     resolve_topic_id_by_name,
+    set_general_topic_hidden,
 )
 from telegram_assistant.worker.queue import FloodWaitError, WorkerQueue
 
@@ -256,6 +258,72 @@ class TopicDeleteBody(BaseModel):
     folder_name: str | None = None
     folder_id: int | None = None
     dry_run: bool = False
+
+
+class TopicToggleGeneralBody(BaseModel):
+    hidden: bool
+    chat_id: int | None = None
+    telegram_chat_id: int | None = None
+    chat_name: str | None = None
+    entity: str | int | None = None
+    folder_name: str | None = None
+    folder_id: int | None = None
+    dry_run: bool = False
+
+    @property
+    def effective_chat_id(self) -> int | None:
+        return self.telegram_chat_id if self.telegram_chat_id is not None else self.chat_id
+
+    @model_validator(mode="after")
+    def _exactly_one_chat_ref(self) -> TopicToggleGeneralBody:
+        if (
+            self.chat_id is not None
+            and self.telegram_chat_id is not None
+            and self.chat_id != self.telegram_chat_id
+        ):
+            raise ValueError("provide either chat_id or telegram_chat_id, not both")
+        _validate_chat_ref(
+            telegram_chat_id=self.effective_chat_id,
+            chat_name=self.chat_name,
+            entity=self.entity,
+            folder_name=self.folder_name,
+        )
+        return self
+
+
+class TopicEditBody(BaseModel):
+    topic_id: int = Field(..., gt=0)
+    title: str | None = None
+    icon_emoji_id: int | None = None
+    closed: bool | None = None
+    hidden: bool | None = None
+    chat_id: int | None = None
+    telegram_chat_id: int | None = None
+    chat_name: str | None = None
+    entity: str | int | None = None
+    folder_name: str | None = None
+    folder_id: int | None = None
+    dry_run: bool = False
+
+    @property
+    def effective_chat_id(self) -> int | None:
+        return self.telegram_chat_id if self.telegram_chat_id is not None else self.chat_id
+
+    @model_validator(mode="after")
+    def _exactly_one_chat_ref(self) -> TopicEditBody:
+        if (
+            self.chat_id is not None
+            and self.telegram_chat_id is not None
+            and self.chat_id != self.telegram_chat_id
+        ):
+            raise ValueError("provide either chat_id or telegram_chat_id, not both")
+        _validate_chat_ref(
+            telegram_chat_id=self.effective_chat_id,
+            chat_name=self.chat_name,
+            entity=self.entity,
+            folder_name=self.folder_name,
+        )
+        return self
 
 
 def _topic_backend_or_503(request: Request) -> TopicBackend:
@@ -988,6 +1056,102 @@ def build_router() -> APIRouter:
                 topic_id,
                 backend=backend,
                 dry_run=eff_dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/topics/toggle-general")
+    async def toggle_general(
+        body: TopicToggleGeneralBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _topic_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_general_topic_hidden(
+                resolved_chat_id,
+                backend=backend,
+                hidden=body.hidden,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/topics/edit")
+    async def edit(body: TopicEditBody, request: Request) -> dict[str, Any]:
+        backend = _topic_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await edit_topic(
+                resolved_chat_id,
+                body.topic_id,
+                backend=backend,
+                title=body.title,
+                icon_emoji_id=body.icon_emoji_id,
+                closed=body.closed,
+                hidden=body.hidden,
+                dry_run=body.dry_run,
                 authorizer=authorizer,
             )
         except AccessDenied as exc:

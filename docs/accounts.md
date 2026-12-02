@@ -364,13 +364,19 @@ and `/watcher/webhooks/*` require bearer authentication.
   account quarantine, and emit alerts. Multi-account `GET /health` uses cached
   connection/auth state without waking disconnected accounts, and `--role` CLI
   invocations reuse a single connection with `auto_post_login=False`.
-- **Invites, contacts, topics, chats, and moderation**: Full CLI/HTTP/MCP
-  coverage is available for `invites` (`create`, `list`, `edit`, `revoke`,
-  `check`, `join`, `requests`, `approve`/`decline`), `contacts` (`list`, `add`
-  by `@username`/`user_id` only, `delete`), `topics` (`list`, `pin`, `delete`),
-  `chats` (`edit-about`, `leave`, `settings`, `set-ttl`), `folders unread`, and
-  `members` (`demote`, `restrict`, `unban`, with protected-account guard requiring
-  `--force` / `force=true`).
+- **Bots, invites, contacts, topics, chats, and moderation**: Full CLI/HTTP/MCP
+  coverage is available for `bots` (`add` with `is_bot` verification even under
+  `invite_only`, `bind` slash-command reply verification and optional cleanup),
+  `groups` (`backfill-admins`, `backfill-bots`), `invites` (`primary`, `create`,
+  `list` with `--admin`/`--all-admins`, `importers`, `edit`, `revoke`,
+  `delete-revoked`, `check`, `join`, `requests`, `approve`/`decline`,
+  `handle-all-requests`), `contacts` (`list`, `add` by `@username`/`user_id`
+  only, `delete`), `topics` (`list`, `edit`, `pin`, `delete`, `toggle-general`),
+  `chats` (`edit-about`, `leave`, `settings` including `participants_hidden`,
+  `antispam`, `join_to_send`, `join_request`, `forum_enabled`, `default-rights`,
+  `archive`, `admin-log`, `set-ttl`), `folders unread`, and `members` (`promote`
+  with granular `ChatAdminRights`, `demote`, `restrict`, `unban`, with
+  protected-account guard requiring `--force` / `force=true`).
 
 See [config.safe-2account.example.yml](config.safe-2account.example.yml) for the
 recommended primary 2-account production template (`creator` +

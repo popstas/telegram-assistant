@@ -169,11 +169,23 @@ async def _call_promote_admin(
     user: str,
     add_admins: bool = False,
     rank: str = "admin",
+    change_info: bool | None = None,
+    post_messages: bool | None = None,
+    edit_messages: bool | None = None,
+    delete_messages: bool | None = None,
+    ban_users: bool | None = None,
+    invite_users: bool | None = None,
+    pin_messages: bool | None = None,
+    manage_topics: bool | None = None,
+    manage_call: bool | None = None,
+    anonymous: bool | None = None,
+    other: bool | None = None,
 ) -> None:
     """Invoke ``backend.promote_admin``, passing optional kwargs only if supported.
 
     Keeps legacy test fakes whose ``promote_admin(self, *, chat_id, user)``
-    predates ``add_admins``/``rank`` working without modification.
+    predates granular rights / ``add_admins`` / ``rank`` working without
+    modification.
     """
     params = inspect.signature(backend.promote_admin).parameters
     accepts_varkw = any(
@@ -184,6 +196,22 @@ async def _call_promote_admin(
         kwargs["add_admins"] = add_admins
     if accepts_varkw or "rank" in params:
         kwargs["rank"] = rank
+    optional_rights = {
+        "change_info": change_info,
+        "post_messages": post_messages,
+        "edit_messages": edit_messages,
+        "delete_messages": delete_messages,
+        "ban_users": ban_users,
+        "invite_users": invite_users,
+        "pin_messages": pin_messages,
+        "manage_topics": manage_topics,
+        "manage_call": manage_call,
+        "anonymous": anonymous,
+        "other": other,
+    }
+    for key, val in optional_rights.items():
+        if val is not None and (accepts_varkw or key in params):
+            kwargs[key] = bool(val)
     await backend.promote_admin(**kwargs)
 
 
@@ -1540,6 +1568,17 @@ class MemberModerationBackend(Protocol):
         user: str,
         add_admins: bool = False,
         rank: str = "admin",
+        change_info: bool = True,
+        post_messages: bool = False,
+        edit_messages: bool = False,
+        delete_messages: bool = True,
+        ban_users: bool = True,
+        invite_users: bool = True,
+        pin_messages: bool = True,
+        manage_topics: bool = True,
+        manage_call: bool = True,
+        anonymous: bool = False,
+        other: bool = True,
     ) -> None:
         ...
 
@@ -1597,12 +1636,26 @@ class MemberModerationResult:
         return payload
 
 
+MemberPromoteResult = MemberModerationResult
+
+
 async def promote_member(
     *,
     backend: Any,
     chat_id: int,
     user: str,
+    change_info: bool = True,
+    post_messages: bool = False,
+    edit_messages: bool = False,
+    delete_messages: bool = True,
+    ban_users: bool = True,
+    invite_users: bool = True,
+    pin_messages: bool = True,
+    manage_topics: bool = True,
+    manage_call: bool = True,
     add_admins: bool = False,
+    anonymous: bool = False,
+    other: bool = True,
     rank: str = "admin",
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
@@ -1610,14 +1663,28 @@ async def promote_member(
     rate_gate: Any | None = None,
     alert_sink: Any | None = None,
     account_id: str | None = None,
-) -> MemberModerationResult:
-    """Promote ``user`` to admin in ``chat_id``, with optional ``add_admins``/``rank``."""
+) -> MemberPromoteResult:
+    """Promote ``user`` to admin in ``chat_id`` with granular admin rights."""
     normalized = normalize_user_ref(user)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.WRITE)
-    details = {"add_admins": bool(add_admins), "rank": rank}
+    details: dict[str, Any] = {
+        "change_info": bool(change_info),
+        "post_messages": bool(post_messages),
+        "edit_messages": bool(edit_messages),
+        "delete_messages": bool(delete_messages),
+        "ban_users": bool(ban_users),
+        "invite_users": bool(invite_users),
+        "pin_messages": bool(pin_messages),
+        "manage_topics": bool(manage_topics),
+        "manage_call": bool(manage_call),
+        "add_admins": bool(add_admins),
+        "anonymous": bool(anonymous),
+        "other": bool(other),
+        "rank": rank,
+    }
     if dry_run:
-        return MemberModerationResult(
+        return MemberPromoteResult(
             telegram_chat_id=chat_id,
             user=user,
             normalized_user=normalized.value,
@@ -1631,8 +1698,19 @@ async def promote_member(
             backend,
             chat_id=chat_id,
             user=normalized.value,
-            add_admins=add_admins,
+            add_admins=bool(add_admins),
             rank=rank,
+            change_info=bool(change_info),
+            post_messages=bool(post_messages),
+            edit_messages=bool(edit_messages),
+            delete_messages=bool(delete_messages),
+            ban_users=bool(ban_users),
+            invite_users=bool(invite_users),
+            pin_messages=bool(pin_messages),
+            manage_topics=bool(manage_topics),
+            manage_call=bool(manage_call),
+            anonymous=bool(anonymous),
+            other=bool(other),
         )
 
     try:
@@ -1651,7 +1729,7 @@ async def promote_member(
         )
         raise
 
-    return MemberModerationResult(
+    return MemberPromoteResult(
         telegram_chat_id=chat_id,
         user=user,
         normalized_user=normalized.value,

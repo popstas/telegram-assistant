@@ -271,6 +271,21 @@ class TopicBackend(Protocol):
     async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
         ...
 
+    async def set_general_topic_hidden(self, *, chat_id: int, hidden: bool) -> None:
+        ...
+
+    async def edit_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str | None = None,
+        icon_emoji_id: int | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+    ) -> None:
+        ...
+
 
 def _first_message(
     *,
@@ -1276,6 +1291,48 @@ class TopicDeleteResult:
         }
 
 
+@dataclass(frozen=True)
+class TopicGeneralVisibilityResult:
+    """Outcome of :func:`set_general_topic_hidden`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    hidden: bool
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "hidden": self.hidden,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class TopicEditResult:
+    """Outcome of :func:`edit_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    title: str | None = None
+    icon_emoji_id: int | None = None
+    closed: bool | None = None
+    hidden: bool | None = None
+    applied: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "title": self.title,
+            "icon_emoji_id": self.icon_emoji_id,
+            "closed": self.closed,
+            "hidden": self.hidden,
+            "applied": list(self.applied),
+        }
+
+
 async def list_topics(
     chat_ref: int | str,
     *,
@@ -1391,4 +1448,126 @@ async def delete_topic(
         telegram_topic_id=topic_id,
         deleted=True,
         status="deleted",
+    )
+
+
+async def set_general_topic_hidden(
+    chat_ref: int | str,
+    *,
+    backend: TopicBackend,
+    hidden: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> TopicGeneralVisibilityResult | dict[str, Any]:
+    """Hide or unhide the General forum topic (id=1) in ``chat_ref`` (WRITE-gated)."""
+    if not isinstance(hidden, bool):
+        raise ValueError("hidden must be a boolean")
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "hide" if hidden else "unhide"
+    if dry_run:
+        return _topic_dry_run_envelope(
+            command="topics.set_general_hidden",
+            would=f"{action.capitalize()} General topic (id=1) in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": 1,
+                "hidden": hidden,
+            },
+            planned_actions=[f"{action} General forum topic (id=1) in chat {chat_id}"],
+        )
+
+    await backend.set_general_topic_hidden(chat_id=chat_id, hidden=hidden)
+    return TopicGeneralVisibilityResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=1,
+        hidden=hidden,
+        status="hidden" if hidden else "visible",
+    )
+
+
+async def edit_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    backend: TopicBackend,
+    title: str | None = None,
+    icon_emoji_id: int | None = None,
+    closed: bool | None = None,
+    hidden: bool | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> TopicEditResult | dict[str, Any]:
+    """Edit a forum topic's title, icon emoji, closed, and/or hidden state (WRITE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("edit_topic requires a positive topic_id")
+    cleaned_title = title.strip() if title is not None else None
+    if title is not None and not cleaned_title:
+        raise ValueError("edit_topic requires a non-empty title when provided")
+    if icon_emoji_id is not None and (
+        isinstance(icon_emoji_id, bool) or icon_emoji_id < 0
+    ):
+        raise ValueError("icon_emoji_id must be a non-negative integer")
+    if closed is not None and not isinstance(closed, bool):
+        raise ValueError("closed must be a boolean")
+    if hidden is not None and not isinstance(hidden, bool):
+        raise ValueError("hidden must be a boolean")
+
+    updates: tuple[tuple[str, Any, str], ...] = (
+        ("title", cleaned_title, f"rename topic {topic_id} in chat {{chat_id}} to {cleaned_title!r}"),
+        ("icon_emoji_id", icon_emoji_id, f"set icon_emoji_id={icon_emoji_id} on topic {topic_id} in chat {{chat_id}}"),
+        ("closed", closed, f"set closed={closed} on topic {topic_id} in chat {{chat_id}}"),
+        ("hidden", hidden, f"set hidden={hidden} on topic {topic_id} in chat {{chat_id}}"),
+    )
+    applied_fields = tuple(name for name, val, _ in updates if val is not None)
+    if not applied_fields:
+        raise ValueError(
+            "edit_topic requires at least one of title, icon_emoji_id, closed, or hidden"
+        )
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        planned = [
+            tpl.format(chat_id=chat_id)
+            for _, val, tpl in updates
+            if val is not None
+        ]
+        return _topic_dry_run_envelope(
+            command="topics.edit",
+            would=f"Edit topic {topic_id} in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+                "title": cleaned_title,
+                "icon_emoji_id": icon_emoji_id,
+                "closed": closed,
+                "hidden": hidden,
+            },
+            planned_actions=planned,
+        )
+
+    await backend.edit_topic(
+        chat_id=chat_id,
+        topic_id=topic_id,
+        title=cleaned_title,
+        icon_emoji_id=icon_emoji_id,
+        closed=closed,
+        hidden=hidden,
+    )
+    return TopicEditResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        title=cleaned_title,
+        icon_emoji_id=icon_emoji_id,
+        closed=closed,
+        hidden=hidden,
+        applied=applied_fields,
     )

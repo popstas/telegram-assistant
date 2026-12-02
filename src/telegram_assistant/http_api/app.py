@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
 from telegram_assistant import __version__
+from telegram_assistant.bots import BotBackend
 from telegram_assistant.chats import (
     ChatInspectBackend,
     ChatManageBackend,
@@ -31,6 +32,7 @@ from telegram_assistant.folders import FolderBackend
 from telegram_assistant.groups import GroupBackend
 from telegram_assistant.health import collect_health, default_database_path
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.bots import build_router as build_bots_router
 from telegram_assistant.http_api.chats import build_router as build_chats_router
 from telegram_assistant.http_api.contacts import build_router as build_contacts_router
 from telegram_assistant.http_api.folders import build_router as build_folders_router
@@ -85,6 +87,7 @@ from telegram_assistant.watcher import WatcherSupervisor
 
 _log = get_logger(__name__)
 
+BotBackendFactory = Callable[[Request], BotBackend | None]
 ChatInspectBackendFactory = Callable[[Request], ChatInspectBackend | None]
 ChatManageBackendFactory = Callable[[Request], ChatManageBackend | None]
 ChatTtlBackendFactory = Callable[[Request], ChatTtlBackend | None]
@@ -338,6 +341,32 @@ def _default_contacts_backend_factory(
         )
 
         return TelethonContactsBackend(client)
+
+    return _factory
+
+
+def _default_bot_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> BotBackendFactory:
+    def _factory(request: Request) -> BotBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.bots.telethon_backend import TelethonBotBackend
+
+        config = getattr(request.app.state, "config", None)
+        tg = getattr(config, "telegram", None) if config is not None else None
+        account_id = getattr(config, "account_id", None) if config is not None else None
+        quarantine_seconds = int(
+            getattr(tg, "peer_flood_quarantine_seconds", 86400) or 86400
+        )
+        return TelethonBotBackend(
+            client,
+            account_id=account_id,
+            peer_flood_quarantine_seconds=quarantine_seconds,
+        )
 
     return _factory
 
@@ -710,6 +739,7 @@ def create_app(
     chat_ttl_backend_factory: ChatTtlBackendFactory | None = None,
     invite_backend_factory: InviteBackendFactory | None = None,
     contacts_backend_factory: ContactsBackendFactory | None = None,
+    bot_backend_factory: BotBackendFactory | None = None,
     message_backend_factory: MessageBackendFactory | None = None,
     message_read_backend_factory: MessageReadBackendFactory | None = None,
     search_backend_factory: SearchBackendFactory | None = None,
@@ -1024,6 +1054,11 @@ def create_app(
         if contacts_backend_factory is not None
         else _default_contacts_backend_factory(session_manager)
     )
+    app.state.bot_backend_factory = (
+        bot_backend_factory
+        if bot_backend_factory is not None
+        else _default_bot_backend_factory(session_manager)
+    )
     app.state.resolver_factory = (
         resolver_factory
         if resolver_factory is not None
@@ -1114,6 +1149,7 @@ def create_app(
     app.include_router(build_chats_router(), prefix="/telegram")
     app.include_router(build_invites_router())
     app.include_router(build_contacts_router())
+    app.include_router(build_bots_router())
     app.include_router(build_messages_router(), prefix="/telegram")
     app.include_router(build_notifications_router(), prefix="/telegram")
     app.include_router(build_profile_dialogs_router(), prefix="/telegram")

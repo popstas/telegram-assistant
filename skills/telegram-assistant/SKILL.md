@@ -69,25 +69,26 @@ telegram-assistant health
 Commands fall into three buckets:
 
 1. **Read-only** — `profile get`, `dialogs recent`, `health`, `folders inspect`, `folders unread`, `operations status`,
-   `groups get-layout`, `topics list`, `members list`, `chats inspect`, `invites list`, `invites check`, `invites requests`, `contacts list`, `watcher status`, `watcher events`. Run them
+   `groups get-layout`, `topics list`, `members list`, `chats inspect`, `chats admin-log`, `invites primary`, `invites list`, `invites check`, `invites requests`, `invites importers`, `contacts list`, `watcher status`, `watcher events`. Run them
    immediately, no confirmation, no `--dry-run`.
 2. **State-changing, single object** — `profile set-username`, `groups create`, `groups set-layout`,
    `groups rename`, `topics create`, `topics close`, `topics open`,
-   `topics rename`, `topics pin`, `topics delete`,
-   `members demote`, `members restrict`, `members unban`,
+   `topics rename`, `topics edit`, `topics pin`, `topics delete`, `topics toggle-general`,
+   `members promote`, `members demote`, `members restrict`, `members unban`,
+   `bots add`, `bots bind`,
    `invites create`, `invites edit`, `invites revoke`, `invites join`, `invites approve`, `invites decline`,
    `contacts add`, `contacts delete`,
    `messages send` (single chat),
    `messages react`, `messages forward`, `notifications mute`,
    `notifications unmute`, `folders add-chat`, `folders remove-chat`,
-   `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`,
+   `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
    `operations retry`. Always:
    prepare command → run with `--dry-run` →
    show the plan and dry-run output → ask for explicit human confirmation
    **via the `AskUserQuestion` tool** → run the same command without
    `--dry-run`.
-3. **State-changing, bulk or destructive** — `groups backfill-admins`, `topics bulk-create`,
-   `members bulk-add`, `members bulk-remove`, `messages send` in fan-out mode
+3. **State-changing, bulk or destructive** — `groups backfill-admins`, `groups backfill-bots`, `topics bulk-create`,
+   `members bulk-add`, `members bulk-remove`, `invites delete-revoked`, `invites handle-all-requests`, `messages send` in fan-out mode
    (folder + topic name). Same flow as bucket 2, plus the plan must show how
    many objects are affected, and `members bulk-remove` must explicitly list
    every user it would touch.
@@ -167,15 +168,16 @@ not skip steps, even if the request looks obvious.
    described above.
 7. For state-changing commands that support `--dry-run`, run with
    `--dry-run` first. The supported set is: `groups create`,
-   `groups set-layout`, `groups rename`, `groups backfill-admins`, `topics create`,
-   `topics bulk-create`, `topics close`, `topics open`, `topics rename`,
-   `topics pin`, `topics delete`,
-   `members bulk-add`, `members bulk-remove`, `members demote`, `members restrict`, `members unban`,
-   `invites create`, `invites edit`, `invites revoke`, `invites join`, `invites approve`, `invites decline`,
+   `groups set-layout`, `groups rename`, `groups backfill-admins`, `groups backfill-bots`, `topics create`,
+   `topics bulk-create`, `topics close`, `topics open`, `topics rename`, `topics edit`,
+   `topics pin`, `topics delete`, `topics toggle-general`,
+   `members bulk-add`, `members bulk-remove`, `members promote`, `members demote`, `members restrict`, `members unban`,
+   `bots add`, `bots bind`,
+   `invites create`, `invites edit`, `invites revoke`, `invites delete-revoked`, `invites join`, `invites approve`, `invites decline`, `invites handle-all-requests`,
    `contacts add`, `contacts delete`,
    `messages send`, `messages react`, `messages forward`,
    `notifications mute`, `notifications unmute`, `folders add-chat`,
-   `folders remove-chat`, `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`,
+   `folders remove-chat`, `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
    `operations retry`.
 8. Present a short plan to the human: what was found (chat id, folder,
    matched users), the full command that would run, and the relevant parts
@@ -274,29 +276,39 @@ agent stops and asks for clarification — it does not invent a new path.
 | `groups` | `get-layout` | Read the current topics layout (`list` or `tabs`) for a forum supergroup. | `telegram-assistant groups get-layout ...` |
 | `groups` | `rename` | Rename an existing supergroup (change its title). | `telegram-assistant groups rename ...` |
 | `groups` | `backfill-admins` | Ensure configured reserve pool admins are present and promoted with `add_admins=True` across groups. | `telegram-assistant groups backfill-admins ...` |
+| `groups` | `backfill-bots` | Ensure configured reserve bots/members (e.g. `@planfix_bot`) are present across stored or named groups (`--dry-run`). | `telegram-assistant groups backfill-bots ...` |
+| `bots` | `add` | Verify `is_bot` and add a Telegram bot to a chat (`--start-param`, optional `--as-admin` with granular rights, `--dry-run`). | `telegram-assistant bots add ...` |
+| `bots` | `bind` | Send a bot slash command in a chat/topic, inspect the reply for errors, and optionally clean up (`--dry-run`). | `telegram-assistant bots bind ...` |
 | `topics` | `list` | Read-only: list forum topics in a supergroup (READ-gated). | `telegram-assistant topics list ...` |
 | `topics` | `create` | Add one forum topic to an existing supergroup. | `telegram-assistant topics create ...` |
 | `topics` | `bulk-create` | Add several topics to one chat from a CSV/JSON list. | `telegram-assistant topics bulk-create ...` |
 | `topics` | `close` | Close (but not delete) an existing topic. | `telegram-assistant topics close ...` |
 | `topics` | `open` | Reopen a previously closed topic. | `telegram-assistant topics open ...` |
 | `topics` | `rename` | Rename an existing forum topic (change its title). | `telegram-assistant topics rename ...` |
+| `topics` | `edit` | Edit a forum topic's title, custom emoji icon (`--icon-emoji-id`), closed, or hidden state (WRITE-gated; `--dry-run`). | `telegram-assistant topics edit ...` |
 | `topics` | `pin` | Pin or unpin an existing forum topic (WRITE-gated; `--dry-run`). | `telegram-assistant topics pin ...` |
 | `topics` | `delete` | Delete a forum topic and its history (DELETE-gated; `--dry-run`). | `telegram-assistant topics delete ...` |
+| `topics` | `toggle-general` | Hide (`--hidden`) or show (`--show`) the General forum topic (`topic_id=1`, WRITE-gated; `--dry-run`). | `telegram-assistant topics toggle-general ...` |
 | `members` | `bulk-add` | Add one or many users to a chat, optionally as admin. | `telegram-assistant members bulk-add ...` |
 | `members` | `bulk-remove` | Remove one or many users from a chat (kick or permanent ban). | `telegram-assistant members bulk-remove ...` |
+| `members` | `promote` | Promote a member to admin with granular `ChatAdminRights` flags and custom `--rank` (WRITE-gated; `--dry-run`). | `telegram-assistant members promote ...` |
 | `members` | `demote` | Revoke admin privileges from a member without kicking (WRITE-gated; `--dry-run`). | `telegram-assistant members demote ...` |
 | `members` | `restrict` | Restrict/mute a member without kicking (WRITE-gated; `--dry-run`). | `telegram-assistant members restrict ...` |
 | `members` | `unban` | Lift ban or restrictions for a user in a chat (WRITE-gated; `--dry-run`). | `telegram-assistant members unban ...` |
 | `members` | `list` | Read-only: list a chat's participants (`--query`, `--filter all\|admins\|bots`, `--limit`, default 200), or check one user's membership with `--user` (READ-gated, never writes). | `telegram-assistant members list ...` |
+| `invites` | `primary` | Read-only: fetch the active primary permanent invite link for a chat (READ-gated). | `telegram-assistant invites primary ...` |
 | `invites` | `create` | Create a chat invite link with optional title, expiry, usage limit, or join-request approval (`--dry-run`). | `telegram-assistant invites create ...` |
-| `invites` | `list` | Read-only: list active or revoked exported invite links for a chat (READ-gated). | `telegram-assistant invites list ...` |
+| `invites` | `list` | Read-only: list active or revoked exported invite links for a chat (`--admin`, `--all-admins`, READ-gated). | `telegram-assistant invites list ...` |
+| `invites` | `importers` | Read-only: list users who joined a chat via invite links (`--link`, `--limit`, READ-gated). | `telegram-assistant invites importers ...` |
 | `invites` | `edit` | Edit an existing chat invite link (`--dry-run`). | `telegram-assistant invites edit ...` |
 | `invites` | `revoke` | Revoke (and optionally delete) a chat invite link (`--dry-run`). | `telegram-assistant invites revoke ...` |
+| `invites` | `delete-revoked` | Bulk-delete all revoked invite links for a chat/admin (`--admin`, WRITE-gated; `--dry-run`). | `telegram-assistant invites delete-revoked ...` |
 | `invites` | `check` | Read-only: inspect a Telegram invite link or hash before joining. | `telegram-assistant invites check ...` |
 | `invites` | `join` | Join a chat using an invite link or hash (`--dry-run`). | `telegram-assistant invites join ...` |
 | `invites` | `requests` | Read-only: list pending join requests for a chat (READ-gated). | `telegram-assistant invites requests ...` |
 | `invites` | `approve` | Approve a pending join request for a user (`--dry-run`). | `telegram-assistant invites approve ...` |
 | `invites` | `decline` | Decline a pending join request for a user (`--dry-run`). | `telegram-assistant invites decline ...` |
+| `invites` | `handle-all-requests` | Bulk-approve (`--approve`) or bulk-decline (`--decline`) all pending join requests (`--link`, WRITE-gated; `--dry-run`). | `telegram-assistant invites handle-all-requests ...` |
 | `contacts` | `list` | Read-only: list safe contact metadata (omitting raw phone numbers). | `telegram-assistant contacts list` |
 | `contacts` | `add` | Add an existing Telegram user to contacts by `@username` or `user_id` (`--dry-run`). | `telegram-assistant contacts add ...` |
 | `contacts` | `delete` | Remove one or more contacts by `@username` or `user_id` (`--dry-run`). | `telegram-assistant contacts delete ...` |
@@ -304,7 +316,10 @@ agent stops and asks for clarification — it does not invent a new path.
 | `chats` | `set-ttl` | Change a chat's auto-delete period (`--ttl off\|1d\|93d`, WRITE-gated; `--dry-run`). Setting the period the chat already has writes nothing. | `telegram-assistant chats set-ttl ...` |
 | `chats` | `edit-about` | Update a chat's description/about text (WRITE-gated; `--dry-run`). | `telegram-assistant chats edit-about ...` |
 | `chats` | `leave` | Leave a supergroup/channel (WRITE-gated; `--dry-run`). | `telegram-assistant chats leave ...` |
-| `chats` | `settings` | Configure chat slowmode, noforwards, or hidden prehistory (WRITE-gated; `--dry-run`). | `telegram-assistant chats settings ...` |
+| `chats` | `settings` | Configure chat slowmode, noforwards, hidden prehistory, participants hidden, antispam, join-to-send, join-request, or forum mode (WRITE-gated; `--dry-run`). | `telegram-assistant chats settings ...` |
+| `chats` | `default-rights` | Update default member permissions (`--allow-*`/`--block-*`, preserves unspecified rights; WRITE-gated, `--dry-run`). | `telegram-assistant chats default-rights ...` |
+| `chats` | `archive` | Archive (`--archive`) or unarchive (`--unarchive`) a chat (WRITE-gated; `--dry-run`). | `telegram-assistant chats archive ...` |
+| `chats` | `admin-log` | Read-only: fetch recent supergroup/channel admin-log audit events (`--query`, `--limit`, READ-gated). | `telegram-assistant chats admin-log ...` |
 | `messages` | `send` | Send a message or service command to one chat/topic, or fan it out across a folder. `--rich-markdown <file.md>` sends a Telegram rich message (article) instead of plain text, with paragraph spacing, line splitting and `<tg-collage>` grouping on by default (`--no-spaced-paragraphs`, `--no-line-breaks`, `--media-group`) and local media resolved from the article's directory (`--rich-file`, `--vault-dir`). | `telegram-assistant messages send ...` |
 | `messages` | `recent` | Read-only: return the most recent messages from a chat (READ-gated; default limit 5). | `telegram-assistant messages recent ...` |
 | `messages` | `react` | Set (`--emoji`) or clear (`--clear`) an emoji reaction on a message (`--message-id`, WRITE-gated). | `telegram-assistant messages react ...` |

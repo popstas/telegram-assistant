@@ -14,6 +14,7 @@ escape hatch for everything left out.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -247,14 +248,93 @@ class ChatSettingsResult(BaseModel):
     slowmode_seconds: int | None = None
     noforwards: bool | None = None
     hidden_prehistory: bool | None = None
+    participants_hidden: bool | None = None
+    antispam: bool | None = None
+    join_to_send: bool | None = None
+    join_request: bool | None = None
+    forum_enabled: bool | None = None
     applied: list[str]
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
 
+DEFAULT_BANNED_RIGHT_FIELDS: tuple[str, ...] = (
+    "send_messages",
+    "send_media",
+    "send_stickers",
+    "send_gifs",
+    "send_games",
+    "send_inline",
+    "embed_links",
+    "send_polls",
+    "change_info",
+    "invite_users",
+    "pin_messages",
+    "manage_topics",
+    "send_photos",
+    "send_videos",
+    "send_audios",
+    "send_docs",
+    "send_voices",
+    "send_roundvideos",
+    "send_plain",
+)
+
+
+class DefaultBannedRightsResult(BaseModel):
+    """Outcome of :func:`set_default_banned_rights`."""
+
+    chat_id: int
+    applied: list[str]
+    allow: dict[str, bool]
+    default_banned_rights: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class ChatArchiveResult(BaseModel):
+    """Outcome of :func:`set_chat_archived`."""
+
+    chat_id: int
+    archived: bool
+    folder_id: int
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class AdminLogEntry(BaseModel):
+    """One curated entry from a supergroup/channel admin log."""
+
+    id: int
+    date: datetime | None = None
+    user_id: int | None = None
+    username: str | None = None
+    action_type: str
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class AdminLogResult(BaseModel):
+    """Outcome of :func:`get_admin_log`."""
+
+    chat_id: int
+    query: str = ""
+    limit: int = 50
+    count: int
+    events: list[AdminLogEntry]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
 class ChatManageBackend(Protocol):
-    """Telethon-facing surface for chat management WRITE operations."""
+    """Telethon-facing surface for chat management WRITE/READ operations."""
 
     async def get_chat_about(self, *, chat_id: int) -> str | None: ...
 
@@ -267,6 +347,26 @@ class ChatManageBackend(Protocol):
     async def set_noforwards(self, *, chat_id: int, enabled: bool) -> None: ...
 
     async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_participants_hidden(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_antispam(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_join_to_send(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_join_request(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_forum_enabled(self, *, chat_id: int, enabled: bool) -> None: ...
+
+    async def set_default_banned_rights(
+        self, *, chat_id: int, allowed: Mapping[str, bool]
+    ) -> dict[str, Any] | None: ...
+
+    async def set_chat_archived(self, *, chat_id: int, archived: bool) -> None: ...
+
+    async def get_admin_log(
+        self, *, chat_id: int, query: str = "", limit: int = 50
+    ) -> list[AdminLogEntry]: ...
 
 
 async def edit_chat_about(
@@ -368,19 +468,30 @@ async def set_chat_settings(
     slowmode_seconds: int | None = None,
     noforwards: bool | None = None,
     hidden_prehistory: bool | None = None,
+    participants_hidden: bool | None = None,
+    antispam: bool | None = None,
+    join_to_send: bool | None = None,
+    join_request: bool | None = None,
+    forum_enabled: bool | None = None,
     dry_run: bool = False,
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
 ) -> ChatSettingsResult | dict[str, Any]:
-    """Toggle slowmode, content protection (noforwards), and/or pre-history visibility (WRITE-gated)."""
-    if (
-        slowmode_seconds is None
-        and noforwards is None
-        and hidden_prehistory is None
-    ):
+    """Toggle supergroup/chat settings (WRITE-gated)."""
+    bool_settings: tuple[tuple[str, bool | None, str], ...] = (
+        ("noforwards", noforwards, "set_noforwards"),
+        ("hidden_prehistory", hidden_prehistory, "set_hidden_prehistory"),
+        ("participants_hidden", participants_hidden, "set_participants_hidden"),
+        ("antispam", antispam, "set_antispam"),
+        ("join_to_send", join_to_send, "set_join_to_send"),
+        ("join_request", join_request, "set_join_request"),
+        ("forum_enabled", forum_enabled, "set_forum_enabled"),
+    )
+    if slowmode_seconds is None and all(val is None for _, val, _ in bool_settings):
         raise ValueError(
             "set_chat_settings requires at least one of slowmode_seconds, "
-            "noforwards, or hidden_prehistory"
+            "noforwards, hidden_prehistory, participants_hidden, antispam, "
+            "join_to_send, join_request, or forum_enabled"
         )
     if slowmode_seconds is not None:
         if isinstance(slowmode_seconds, bool) or slowmode_seconds < 0:
@@ -400,12 +511,9 @@ async def set_chat_settings(
                     f"slowmode_seconds={slowmode_seconds} is outside Telegram standard presets "
                     f"({sorted(_STANDARD_SLOWMODE_SECONDS)})"
                 )
-        if noforwards is not None:
-            planned.append(f"set noforwards={noforwards} on chat {chat_id}")
-        if hidden_prehistory is not None:
-            planned.append(
-                f"set hidden_prehistory={hidden_prehistory} on chat {chat_id}"
-            )
+        for name, val, _ in bool_settings:
+            if val is not None:
+                planned.append(f"set {name}={val} on chat {chat_id}")
         return _chat_dry_run_envelope(
             command="chats.set_settings",
             would=f"Update settings for chat {chat_id}",
@@ -414,6 +522,11 @@ async def set_chat_settings(
                 "slowmode_seconds": slowmode_seconds,
                 "noforwards": noforwards,
                 "hidden_prehistory": hidden_prehistory,
+                "participants_hidden": participants_hidden,
+                "antispam": antispam,
+                "join_to_send": join_to_send,
+                "join_request": join_request,
+                "forum_enabled": forum_enabled,
             },
             planned_actions=planned,
             warnings=warnings,
@@ -423,35 +536,211 @@ async def set_chat_settings(
     if slowmode_seconds is not None:
         await backend.set_slowmode(chat_id=chat_id, seconds=slowmode_seconds)
         applied.append("slowmode_seconds")
-    if noforwards is not None:
-        await backend.set_noforwards(chat_id=chat_id, enabled=noforwards)
-        applied.append("noforwards")
-    if hidden_prehistory is not None:
-        await backend.set_hidden_prehistory(
-            chat_id=chat_id, enabled=hidden_prehistory
-        )
-        applied.append("hidden_prehistory")
+    for name, val, method_name in bool_settings:
+        if val is not None:
+            method = getattr(backend, method_name, None)
+            if not callable(method):
+                raise NotImplementedError(
+                    f"chat manage backend does not implement {method_name}"
+                )
+            await method(chat_id=chat_id, enabled=val)
+            applied.append(name)
 
     return ChatSettingsResult(
         chat_id=chat_id,
         slowmode_seconds=slowmode_seconds,
         noforwards=noforwards,
         hidden_prehistory=hidden_prehistory,
+        participants_hidden=participants_hidden,
+        antispam=antispam,
+        join_to_send=join_to_send,
+        join_request=join_request,
+        forum_enabled=forum_enabled,
         applied=applied,
+    )
+
+
+async def set_default_banned_rights(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    allow_send_messages: bool | None = None,
+    allow_send_media: bool | None = None,
+    allow_send_stickers: bool | None = None,
+    allow_send_gifs: bool | None = None,
+    allow_send_games: bool | None = None,
+    allow_send_inline: bool | None = None,
+    allow_embed_links: bool | None = None,
+    allow_send_polls: bool | None = None,
+    allow_change_info: bool | None = None,
+    allow_invite_users: bool | None = None,
+    allow_pin_messages: bool | None = None,
+    allow_manage_topics: bool | None = None,
+    allow_send_photos: bool | None = None,
+    allow_send_videos: bool | None = None,
+    allow_send_audios: bool | None = None,
+    allow_send_docs: bool | None = None,
+    allow_send_voices: bool | None = None,
+    allow_send_roundvideos: bool | None = None,
+    allow_send_plain: bool | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> DefaultBannedRightsResult | dict[str, Any]:
+    """Update default member permissions (``default_banned_rights``) on a chat (WRITE-gated)."""
+    raw_flags: tuple[tuple[str, bool | None], ...] = (
+        ("send_messages", allow_send_messages),
+        ("send_media", allow_send_media),
+        ("send_stickers", allow_send_stickers),
+        ("send_gifs", allow_send_gifs),
+        ("send_games", allow_send_games),
+        ("send_inline", allow_send_inline),
+        ("embed_links", allow_embed_links),
+        ("send_polls", allow_send_polls),
+        ("change_info", allow_change_info),
+        ("invite_users", allow_invite_users),
+        ("pin_messages", allow_pin_messages),
+        ("manage_topics", allow_manage_topics),
+        ("send_photos", allow_send_photos),
+        ("send_videos", allow_send_videos),
+        ("send_audios", allow_send_audios),
+        ("send_docs", allow_send_docs),
+        ("send_voices", allow_send_voices),
+        ("send_roundvideos", allow_send_roundvideos),
+        ("send_plain", allow_send_plain),
+    )
+    allowed: dict[str, bool] = {}
+    for field_name, val in raw_flags:
+        if val is not None:
+            if not isinstance(val, bool):
+                raise ValueError(f"allow_{field_name} must be a boolean")
+            allowed[field_name] = val
+
+    if not allowed:
+        raise ValueError(
+            "set_default_banned_rights requires at least one allow_* flag"
+        )
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        return _chat_dry_run_envelope(
+            command="chats.set_default_banned_rights",
+            would=f"Update default member permissions for chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "allow": dict(allowed),
+            },
+            planned_actions=[
+                f"set default right {k} allow={v} (banned={not v}) on chat {chat_id}"
+                for k, v in allowed.items()
+            ],
+        )
+
+    resulting = await backend.set_default_banned_rights(
+        chat_id=chat_id, allowed=dict(allowed)
+    )
+    return DefaultBannedRightsResult(
+        chat_id=chat_id,
+        applied=list(allowed.keys()),
+        allow=dict(allowed),
+        default_banned_rights=resulting,
+    )
+
+
+async def set_chat_archived(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    archived: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> ChatArchiveResult | dict[str, Any]:
+    """Archive (folder_id=1) or unarchive (folder_id=0) a chat (WRITE-gated)."""
+    if not isinstance(archived, bool):
+        raise ValueError("archived must be a boolean")
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    folder_id = 1 if archived else 0
+    if dry_run:
+        action = "Archive" if archived else "Unarchive"
+        return _chat_dry_run_envelope(
+            command="chats.set_archived",
+            would=f"{action} chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "archived": archived,
+                "folder_id": folder_id,
+            },
+            planned_actions=[
+                f"move chat {chat_id} to folder_id={folder_id} "
+                f"({'archive' if archived else 'main'})"
+            ],
+        )
+
+    await backend.set_chat_archived(chat_id=chat_id, archived=archived)
+    return ChatArchiveResult(
+        chat_id=chat_id,
+        archived=archived,
+        folder_id=folder_id,
+        status="archived" if archived else "unarchived",
+    )
+
+
+async def get_admin_log(
+    chat_ref: int | str,
+    *,
+    backend: ChatManageBackend,
+    query: str = "",
+    limit: int = 50,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> AdminLogResult:
+    """Read curated admin log events for a supergroup or channel (READ-gated)."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 100):
+        raise ValueError("limit must be an integer between 1 and 100")
+
+    chat_id = await _resolve_chat_ref(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+
+    events = list(
+        await backend.get_admin_log(chat_id=chat_id, query=query, limit=limit)
+    )
+    return AdminLogResult(
+        chat_id=chat_id,
+        query=query,
+        limit=limit,
+        count=len(events),
+        events=events,
     )
 
 
 __all__ = [
     "CHAT_KINDS",
+    "DEFAULT_BANNED_RIGHT_FIELDS",
     "MAX_CHAT_ABOUT_LENGTH",
+    "AdminLogEntry",
+    "AdminLogResult",
+    "ChatArchiveResult",
     "ChatInfo",
     "ChatInspectBackend",
     "ChatManageBackend",
     "ChatSettingsResult",
+    "DefaultBannedRightsResult",
     "EditChatAboutResult",
     "LeaveChatResult",
     "edit_chat_about",
+    "get_admin_log",
     "inspect_chat",
     "leave_chat",
+    "set_chat_archived",
     "set_chat_settings",
+    "set_default_banned_rights",
 ]

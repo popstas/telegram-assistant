@@ -12,7 +12,11 @@ import inspect
 from collections.abc import Sequence
 from typing import Any
 
-from telegram_assistant.members.service import MemberPrivacyError, coerce_user_ref
+from telegram_assistant.members.service import (
+    MemberAlreadyPresentError,
+    MemberPrivacyError,
+    coerce_user_ref,
+)
 from telegram_assistant.messages.pacing import SleepFn, sleep_step
 from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
@@ -76,6 +80,8 @@ class TelethonGroupBackend:
         )
         if safety is not None:
             return safety
+        if type(exc).__name__ == "UserAlreadyParticipantError":
+            return MemberAlreadyPresentError(str(exc) or "UserAlreadyParticipantError")
         return translate_flood_wait(exc)
 
     async def create_supergroup(

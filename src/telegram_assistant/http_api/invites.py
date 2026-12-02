@@ -23,9 +23,13 @@ from telegram_assistant.invites import (
     TelethonInviteBackend,
     check_invite_link,
     create_invite_link,
+    delete_revoked_invite_links,
     edit_invite_link,
+    get_primary_invite_link,
+    handle_all_join_requests,
     handle_join_request,
     join_by_invite_link,
+    list_invite_importers,
     list_invite_links,
     list_join_requests,
     revoke_invite_link,
@@ -85,6 +89,17 @@ class InviteJoinBody(BaseModel):
 class HandleJoinRequestBody(_ChatRefBody):
     user_ref: str | int
     approved: bool
+    dry_run: bool = False
+
+
+class InviteDeleteRevokedBody(_ChatRefBody):
+    admin: str | int | None = None
+    dry_run: bool = False
+
+
+class HandleAllJoinRequestsBody(_ChatRefBody):
+    approved: bool
+    link: str | None = None
     dry_run: bool = False
 
 
@@ -182,6 +197,34 @@ def build_router() -> APIRouter:
             raise _handle_domain_error(exc) from exc
         return result if isinstance(result, dict) else result.to_dict()
 
+    @router.get("/primary")
+    async def primary(
+        request: Request,
+        chat_id: int | None = None,
+        entity: str | None = None,
+    ) -> dict[str, Any]:
+        if (chat_id is None) == (entity is None):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="provide exactly one of chat_id or entity",
+            )
+        chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+        backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        resolver = resolver_optional(request)
+        try:
+            info = await get_primary_invite_link(
+                chat_ref,
+                backend=backend,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+        except Exception as exc:
+            raise _handle_domain_error(exc) from exc
+        return info.to_dict()
+
     @router.get("/list")
     async def list_links(
         request: Request,
@@ -189,6 +232,8 @@ def build_router() -> APIRouter:
         entity: str | None = None,
         revoked: bool = False,
         limit: int = Query(50, ge=1, le=100),
+        admin: str | None = None,
+        all_admins: bool = False,
     ) -> dict[str, Any]:
         if (chat_id is None) == (entity is None):
             raise HTTPException(
@@ -207,6 +252,8 @@ def build_router() -> APIRouter:
                 backend=backend,
                 revoked=revoked,
                 limit=limit,
+                admin_ref=admin,
+                all_admins=all_admins,
                 authorizer=authorizer,
                 resolver=resolver,
             )
@@ -217,6 +264,63 @@ def build_router() -> APIRouter:
             "revoked": revoked,
             "invites": [inv.to_dict() for inv in invites],
         }
+
+    @router.get("/importers")
+    async def importers(
+        request: Request,
+        chat_id: int | None = None,
+        entity: str | None = None,
+        link: str | None = None,
+        limit: int = Query(50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        if (chat_id is None) == (entity is None):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="provide exactly one of chat_id or entity",
+            )
+        chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+        backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        resolver = resolver_optional(request)
+        try:
+            items = await list_invite_importers(
+                chat_ref,
+                backend=backend,
+                link=link,
+                limit=limit,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+        except Exception as exc:
+            raise _handle_domain_error(exc) from exc
+        return {
+            "count": len(items),
+            "importers": [item.to_dict() for item in items],
+        }
+
+    @router.post("/delete-revoked")
+    async def delete_revoked(
+        body: InviteDeleteRevokedBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        resolver = resolver_optional(request)
+        try:
+            result = await delete_revoked_invite_links(
+                body.chat_ref,
+                backend=backend,
+                admin_ref=body.admin,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+        except Exception as exc:
+            raise _handle_domain_error(exc) from exc
+        return result if isinstance(result, dict) else result.to_dict()
 
     @router.post("/edit")
     async def edit(body: InviteEditBody, request: Request) -> dict[str, Any]:
@@ -342,6 +446,29 @@ def build_router() -> APIRouter:
                 body.user_ref,
                 backend=backend,
                 approved=body.approved,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+        except Exception as exc:
+            raise _handle_domain_error(exc) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/requests/handle-all")
+    async def handle_all_requests(
+        body: HandleAllJoinRequestsBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        resolver = resolver_optional(request)
+        try:
+            result = await handle_all_join_requests(
+                body.chat_ref,
+                backend=backend,
+                approved=body.approved,
+                link=body.link,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
                 resolver=resolver,

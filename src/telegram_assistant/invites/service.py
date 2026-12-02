@@ -16,6 +16,7 @@ Follows the codebase's pure-service + Protocol-backend architecture:
 
 from __future__ import annotations
 
+import inspect
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
@@ -131,6 +132,25 @@ async def _resolve_chat_id(
     return resolved.chat_id
 
 
+def _normalize_user_ref(user_ref: str | int, *, param_name: str = "user_ref") -> str | int:
+    """Validate and normalize a username or positive integer user ID."""
+    if isinstance(user_ref, bool):
+        raise ValueError(f"{param_name} must be a username or positive user_id")
+    if isinstance(user_ref, int):
+        if user_ref <= 0:
+            raise ValueError(f"{param_name} must be a positive integer")
+        return user_ref
+    text = str(user_ref).strip()
+    if not text:
+        raise ValueError(f"{param_name} must not be empty")
+    if text.lstrip("-").isdigit():
+        uid = int(text)
+        if uid <= 0:
+            raise ValueError(f"{param_name} must be a positive integer")
+        return uid
+    return text
+
+
 class InviteLinkInfo(BaseModel):
     """Metadata for an exported Telegram chat invite link."""
 
@@ -209,6 +229,13 @@ class JoinRequestInfo(BaseModel):
         return self.model_dump(mode="json")
 
 
+class InviteImporterInfo(JoinRequestInfo):
+    """One user who joined via an invite link surfaced by :func:`list_invite_importers`."""
+
+    requested: bool = False
+    approved_by: int | None = None
+
+
 class HandleJoinRequestResult(BaseModel):
     """Outcome of approving or declining a pending join request."""
 
@@ -216,6 +243,29 @@ class HandleJoinRequestResult(BaseModel):
     user_ref: str | int
     approved: bool
     status: Literal["approved", "declined"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class DeleteRevokedInvitesResult(BaseModel):
+    """Outcome of deleting all revoked invite links for an admin."""
+
+    chat_id: int
+    admin_ref: str | int | None = None
+    deleted: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class HandleAllJoinRequestsResult(BaseModel):
+    """Outcome of approving or declining all pending join requests."""
+
+    chat_id: int
+    approved: bool
+    status: Literal["approved", "declined"]
+    link: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -241,7 +291,15 @@ class InviteBackend(Protocol):
         chat_id: int,
         revoked: bool = False,
         limit: int = 50,
+        admin_ref: str | int | None = None,
+        all_admins: bool = False,
     ) -> list[InviteLinkInfo]: ...
+
+    async def get_primary_invite_link(
+        self,
+        *,
+        chat_id: int,
+    ) -> InviteLinkInfo: ...
 
     async def edit_invite_link(
         self,
@@ -261,6 +319,13 @@ class InviteBackend(Protocol):
         link: str,
         delete: bool = False,
     ) -> InviteLinkRevokeResult: ...
+
+    async def delete_revoked_invite_links(
+        self,
+        *,
+        chat_id: int,
+        admin_ref: str | int | None = None,
+    ) -> DeleteRevokedInvitesResult: ...
 
     async def check_invite_link(
         self,
@@ -282,6 +347,14 @@ class InviteBackend(Protocol):
         limit: int = 50,
     ) -> list[JoinRequestInfo]: ...
 
+    async def list_invite_importers(
+        self,
+        *,
+        chat_id: int,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> list[InviteImporterInfo]: ...
+
     async def handle_join_request(
         self,
         *,
@@ -289,6 +362,14 @@ class InviteBackend(Protocol):
         user_ref: str | int,
         approved: bool,
     ) -> HandleJoinRequestResult: ...
+
+    async def handle_all_join_requests(
+        self,
+        *,
+        chat_id: int,
+        approved: bool,
+        link: str | None = None,
+    ) -> HandleAllJoinRequestsResult: ...
 
 
 async def create_invite_link(
@@ -363,20 +444,79 @@ async def list_invite_links(
     backend: InviteBackend,
     revoked: bool = False,
     limit: int = 50,
+    admin_ref: str | int | None = None,
+    all_admins: bool = False,
     authorizer: Authorizer | None = None,
     resolver: EntityResolver | None = None,
 ) -> list[InviteLinkInfo]:
     """List exported invite links for ``chat_ref`` (READ-gated)."""
     if limit <= 0:
         raise ValueError("limit must be a positive integer")
+    normalized_admin = (
+        _normalize_user_ref(admin_ref, param_name="admin_ref")
+        if admin_ref is not None
+        else None
+    )
+    if normalized_admin is not None and all_admins:
+        raise ValueError("admin_ref and all_admins are mutually exclusive")
+
     chat_id = await _resolve_chat_id(chat_ref, resolver)
     if authorizer is not None:
         await authorizer.require(chat_id, AccessLevel.READ)
-    return await backend.list_invite_links(
-        chat_id=chat_id,
-        revoked=revoked,
-        limit=limit,
+
+    if normalized_admin is None and not all_admins:
+        return await backend.list_invite_links(
+            chat_id=chat_id,
+            revoked=revoked,
+            limit=limit,
+        )
+
+    params = inspect.signature(backend.list_invite_links).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
+    if not accepts_varkw:
+        if normalized_admin is not None and "admin_ref" not in params:
+            raise NotImplementedError("backend does not support admin_ref filtering")
+        if all_admins and "all_admins" not in params:
+            raise NotImplementedError("backend does not support all_admins listing")
+
+    kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "revoked": revoked,
+        "limit": limit,
+    }
+    if accepts_varkw or "admin_ref" in params:
+        kwargs["admin_ref"] = normalized_admin
+    if accepts_varkw or "all_admins" in params:
+        kwargs["all_admins"] = all_admins
+    return await backend.list_invite_links(**kwargs)
+
+
+async def get_primary_invite_link(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> InviteLinkInfo:
+    """Return the active permanent/primary invite link for ``chat_ref`` (READ-gated)."""
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+
+    get_primary_fn = getattr(backend, "get_primary_invite_link", None)
+    if get_primary_fn is not None:
+        primary = await get_primary_fn(chat_id=chat_id)
+        if primary is None or not getattr(primary, "link", "") or getattr(primary, "revoked", False):
+            raise ValueError(f"no active primary invite link found for chat {chat_id}")
+        return primary
+
+    links = await backend.list_invite_links(chat_id=chat_id, revoked=False, limit=100)
+    for inv in links:
+        if inv.permanent and not inv.revoked and inv.link:
+            return inv
+    raise ValueError(f"no active primary invite link found for chat {chat_id}")
 
 
 async def edit_invite_link(
@@ -492,6 +632,49 @@ async def revoke_invite_link(
     )
 
 
+async def delete_revoked_invite_links(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    admin_ref: str | int | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> DeleteRevokedInvitesResult | dict[str, Any]:
+    """Delete all revoked invite links for an admin in ``chat_ref`` (WRITE-gated)."""
+    normalized_admin = (
+        _normalize_user_ref(admin_ref, param_name="admin_ref")
+        if admin_ref is not None
+        else None
+    )
+
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        scope_desc = (
+            "for specified admin" if normalized_admin is not None else "for current account"
+        )
+        return _dry_run_envelope(
+            command="invites.delete_revoked",
+            would=f"Delete all revoked invite links in chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "admin_ref": normalized_admin,
+            },
+            planned_actions=[
+                f"delete all revoked invite links in chat {chat_id} {scope_desc}"
+            ],
+        )
+
+    delete_fn = getattr(backend, "delete_revoked_invite_links", None)
+    if delete_fn is None:
+        raise NotImplementedError("backend does not support delete_revoked_invite_links")
+
+    return await delete_fn(chat_id=chat_id, admin_ref=normalized_admin)
+
+
 async def check_invite_link(
     link_or_hash: str,
     *,
@@ -550,6 +733,32 @@ async def list_join_requests(
     )
 
 
+async def list_invite_importers(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    link: str | None = None,
+    limit: int = 50,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> list[InviteImporterInfo]:
+    """List users who already joined ``chat_ref`` via invite links (READ-gated)."""
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+    cleaned_link = link.strip() if link is not None and link.strip() else None
+    importers_fn = getattr(backend, "list_invite_importers", None)
+    if importers_fn is None:
+        raise NotImplementedError("backend does not support list_invite_importers")
+    return await importers_fn(
+        chat_id=chat_id,
+        link=cleaned_link,
+        limit=limit,
+    )
+
+
 async def handle_join_request(
     chat_ref: int | str,
     user_ref: str | int,
@@ -561,17 +770,7 @@ async def handle_join_request(
     resolver: EntityResolver | None = None,
 ) -> HandleJoinRequestResult | dict[str, Any]:
     """Approve or decline a pending join request for ``user_ref`` (WRITE-gated)."""
-    if isinstance(user_ref, bool):
-        raise ValueError("user_ref must be a username or positive user_id")
-    if isinstance(user_ref, int):
-        if user_ref <= 0:
-            raise ValueError("user_ref must be a positive integer")
-        normalized_user: str | int = user_ref
-    else:
-        text = str(user_ref).strip()
-        if not text:
-            raise ValueError("user_ref must not be empty")
-        normalized_user = int(text) if text.isdigit() else text
+    normalized_user = _normalize_user_ref(user_ref, param_name="user_ref")
 
     chat_id = await _resolve_chat_id(chat_ref, resolver)
     if authorizer is not None:
@@ -597,9 +796,55 @@ async def handle_join_request(
     )
 
 
+async def handle_all_join_requests(
+    chat_ref: int | str,
+    *,
+    backend: InviteBackend,
+    approved: bool,
+    link: str | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> HandleAllJoinRequestsResult | dict[str, Any]:
+    """Approve or decline all pending join requests for ``chat_ref`` (WRITE-gated)."""
+    cleaned_link = link.strip() if link is not None and link.strip() else None
+    chat_id = await _resolve_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "approve" if approved else "decline"
+    if dry_run:
+        return _dry_run_envelope(
+            command="invites.handle_all_join_requests",
+            would=f"{action.capitalize()} all pending join requests in chat {chat_id}",
+            resolved={
+                "chat_id": chat_id,
+                "approved": approved,
+                "has_link_filter": cleaned_link is not None,
+            },
+            planned_actions=[
+                f"{action} all pending join requests in chat {chat_id}"
+                + (" matching specified invite link" if cleaned_link is not None else "")
+            ],
+        )
+
+    handle_all_fn = getattr(backend, "handle_all_join_requests", None)
+    if handle_all_fn is None:
+        raise NotImplementedError("backend does not support handle_all_join_requests")
+
+    return await handle_all_fn(
+        chat_id=chat_id,
+        approved=approved,
+        link=cleaned_link,
+    )
+
+
 __all__ = [
+    "DeleteRevokedInvitesResult",
+    "HandleAllJoinRequestsResult",
     "HandleJoinRequestResult",
     "InviteBackend",
+    "InviteImporterInfo",
     "InviteLinkInfo",
     "InviteLinkRevokeResult",
     "InvitePreview",
@@ -607,9 +852,13 @@ __all__ = [
     "JoinRequestInfo",
     "check_invite_link",
     "create_invite_link",
+    "delete_revoked_invite_links",
     "edit_invite_link",
+    "get_primary_invite_link",
+    "handle_all_join_requests",
     "handle_join_request",
     "join_by_invite_link",
+    "list_invite_importers",
     "list_invite_links",
     "list_join_requests",
     "parse_invite_hash",

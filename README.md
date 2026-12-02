@@ -96,6 +96,12 @@ Select the account with global `--account <id>` and pass `--config <path>` on th
 - `groups get-layout` — read the current topics layout (`list` or `tabs`) for a forum chat.
 - `groups rename` — rename an existing supergroup (change its title; WRITE-gated, idempotent by target title).
 - `groups backfill-admins` — reconcile missing configured `reserve_admins` (with `add_admins=True`) across existing groups from the operations store (WRITE-gated, supports `--dry-run`).
+- `groups backfill-bots` — reconcile missing configured `reserve_members`/bots (e.g. `@planfix_bot`) across stored or named groups, optionally promoting with `--as-admin` (WRITE-gated, supports `--dry-run`).
+
+`bots` — add verified Telegram bots and run binding commands:
+
+- `bots add` — verify `is_bot == True` (even under `invite_only`) and add a bot via `StartBotRequest` (`--start-param`) or `InviteToChannelRequest`, with optional `--as-admin` granular rights and `--rank` (WRITE-gated, `--dry-run`).
+- `bots bind` — send a bot slash command in a chat or forum topic (`--topic-id`/`--topic-name`), poll for and inspect the bot's reply for error markers, and optionally run delayed `--cleanup` (WRITE-gated, `--dry-run`).
 
 `topics` — manage forum topics:
 
@@ -105,13 +111,16 @@ Select the account with global `--account <id>` and pass `--config <path>` on th
 - `topics close` — close an existing forum topic (the topic and its history are kept).
 - `topics open` — reopen a closed forum topic (the topic and its history are kept).
 - `topics rename` — rename an existing forum topic (`--topic-id` or `--topic-name`; WRITE-gated, idempotent by target title).
+- `topics edit` — update a forum topic's title, custom emoji icon (`--icon-emoji-id`), closed, or hidden state (WRITE-gated, `--dry-run`).
 - `topics pin` — pin or unpin a forum topic (`--pinned` / `--unpin`; WRITE-gated, supports `--dry-run`).
-- `topics delete` — delete a forum topic and its history (WRITE-gated, supports `--dry-run`).
+- `topics delete` — delete a forum topic and its history (DELETE-gated, supports `--dry-run`).
+- `topics toggle-general` — hide (`--hidden`) or show (`--show`) the General forum topic (`topic_id=1`; WRITE-gated, `--dry-run`).
 
 `members` — manage group membership:
 
 - `members bulk-add` — bulk-add members to an existing supergroup, optionally promoting to admin (honors `telegram.invite_only` and returns `invite_link` hints on privacy skips).
 - `members bulk-remove` — bulk-remove members from a supergroup (kick or permanently ban).
+- `members promote` — promote a member to admin with granular `ChatAdminRights` flags and custom `--rank` (WRITE-gated, `--dry-run`).
 - `members demote` — strip admin rights from a user in a supergroup without removing them (`--force` required for protected accounts; `--dry-run`).
 - `members restrict` — restrict permissions (`cant_send_messages`, `cant_send_media`, etc.) on a member (`--force` required for protected accounts; `--dry-run`).
 - `members unban` — unban a kicked/banned member in a supergroup (`--dry-run`).
@@ -119,14 +128,18 @@ Select the account with global `--account <id>` and pass `--config <path>` on th
 
 `invites` — create and manage invite links and join requests:
 
+- `invites primary` — read-only lookup of a chat's active primary permanent invite link (READ-gated).
 - `invites create` — export a new invite link (`--title`, `--expire-seconds`, `--usage-limit`, `--request-needed`, `--revoke-permanent`; WRITE-gated, `--dry-run`).
-- `invites list` — read-only list of exported invite links for a chat (`--revoked`, `--limit`; READ-gated).
+- `invites list` — read-only paginated list of exported invite links for a chat (`--revoked`, `--limit`, `--admin`, `--all-admins`; READ-gated).
+- `invites importers` — read-only list of users who joined a chat via invite links (`--link`, `--limit`; READ-gated).
 - `invites edit` — update metadata on an existing invite link (`--link`, `--title`, `--expire-seconds`, `--usage-limit`, `--request-needed`; WRITE-gated, `--dry-run`).
 - `invites revoke` — revoke (and optionally `--delete`) an invite link (WRITE-gated, `--dry-run`).
+- `invites delete-revoked` — bulk-delete all revoked invite links for a chat/admin (`--admin`; WRITE-gated, `--dry-run`).
 - `invites check` — read-only preview of an invite link or hash (`--link`).
 - `invites join` — join a chat or send a join request using an invite link/hash (`--dry-run`).
 - `invites requests` — read-only list of pending join requests (`--link`, `--limit`; READ-gated).
 - `invites approve` / `invites decline` — approve or decline a pending join request for a user (WRITE-gated, `--dry-run`).
+- `invites handle-all-requests` — bulk-approve (`--approve`) or bulk-decline (`--decline`) all pending join requests (`--link`; WRITE-gated, `--dry-run`).
 
 `contacts` — inspect and manage technical account contacts safely:
 
@@ -139,7 +152,10 @@ Select the account with global `--account <id>` and pass `--config <path>` on th
 - `chats inspect` — read-only: report one chat's metadata (READ-gated, no writes, no `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`. Returns one flat JSON object with the same keys for every chat kind (`null` where a field does not apply): `ttl_period` (auto-delete window in seconds, `null` when off), `about`, `pinned_message_id`, `archived`, `muted`/`muted_until`/`silent` (`muted` is true only while the mute is still in force — an expired mute and the epoch timestamp Telegram writes for an unmute both report `false` with a `null` `muted_until`; `silent` is the separate sound-off flag), `restricted` + `restriction_reason`, `invite_link`, `my_admin_rights`, `default_banned_rights`, plus `is_forum`/`topics_layout`/`participants_count`/`admins_count`/`slowmode_seconds`/`linked_chat_id` for groups and channels and `phone`/`is_premium`/`blocked`/`common_chats_count`/`birthday` for private chats. Supergroups, channels, legacy basic groups, users and bots are all supported (one `GetFull*` request each). `--raw` adds the serialized entity and Full objects under `raw` for fields the curated set does not name; `access_hash` is never included.
 - `chats edit-about` — update the chat description (`--about`, max 255 chars; WRITE-gated, `--dry-run`).
 - `chats leave` — leave a chat or supergroup (`--dry-run`, WRITE-gated).
-- `chats settings` — update supergroup settings (`--slowmode`, `--noforwards`/`--allow-forwards`, `--hidden-prehistory`/`--visible-prehistory`; WRITE-gated, `--dry-run`).
+- `chats settings` — update supergroup settings (`--slowmode`, `--noforwards`/`--allow-forwards`, `--hidden-prehistory`/`--visible-prehistory`, `--participants-hidden`/`--participants-visible`, `--antispam`/`--no-antispam`, `--join-to-send`/`--no-join-to-send`, `--join-request`/`--no-join-request`, `--forum`/`--no-forum`; WRITE-gated, `--dry-run`).
+- `chats default-rights` — update default member permissions (`--allow-*`/`--block-*` across 19 granular rights, preserving unspecified flags; WRITE-gated, `--dry-run`).
+- `chats archive` — archive (`--archive`) or unarchive (`--unarchive`) a chat (WRITE-gated, `--dry-run`).
+- `chats admin-log` — read-only supergroup/channel admin-log audit events (`--query`, `--limit`; READ-gated).
 - `chats set-ttl` — set a chat's auto-delete period (WRITE-gated, supports `--dry-run`). Target with `--chat-id`/`--chat-name`/`--entity`; `--ttl` takes `off` (or `0`) or `<integer><unit>` with unit `s`/`m`/`h`/`d`/`w` (`1d`, `24h`, `93d`), a bare integer being seconds. Telegram accepts arbitrary periods, not just the day/week/month its clients offer, so there is no preset allow-list — the server rejects what it will not take. Returns `{chat_id, chat_name, requested_ttl_seconds, previous_ttl_seconds, ttl_period, changed, dry_run}`, where `ttl_period` is re-read from the server after the write rather than echoed from the request (Telegram's response to this call does not always parse, while the write still applies). Setting the period a chat already has issues **no write at all**: every successful change posts a service message visible to every member, so a re-run over a folder would otherwise spam it. Flood waits on this method escalate into the hundreds of seconds; the command sits through them, paced through the shared SQLite gate on its own row and bounded by `telegram.ttl_min_interval_seconds` (default 2.0), `telegram.ttl_max_flood_wait_seconds` (default 3600) and `telegram.ttl_max_flood_wait_retries` (default 5). Also available over HTTP (`POST /telegram/chats/set-ttl`) and MCP (`telegram_chats_set_ttl`).
 
 `messages` — send messages and service commands:
@@ -344,7 +360,10 @@ MCP tool catalog:
 | `telegram_messages_react` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `message_id`, `emoji` or `clear` |
 | `telegram_groups_create` | `title`, `about`, `admins`, `members`, `managers` (alias of `members`), `contacts` (`[{phone, name}]` — imported to contacts then added), `folder_name`/`folder_id`, `external_ref`, `topics_layout`, reserve/skip flags |
 | `telegram_groups_rename` | `new_title`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, idempotent by target title |
-| `telegram_groups_backfill_admins` | `dry_run`; reconcile missing configured `reserve_admins` (`add_admins=True`) across stored groups |
+| `telegram_groups_backfill_admins` | `chat_ids`, `reserve_admins`, `dry_run`; reconcile missing configured `reserve_admins` (`add_admins=True`) across stored/named groups |
+| `telegram_groups_backfill_bots` | `chat_ids`, `reserve_bots`, `as_admin`, `rank`, `dry_run`; reconcile missing configured reserve bots/members across groups |
+| `telegram_bots_add` | `bot`, chat ref, `start_param`, `as_admin`, granular admin rights, `rank`, `invite_only`, `dry_run`; WRITE-gated |
+| `telegram_bots_bind` | `command`, chat ref, `topic_id`/`topic_name`, `bot`, `wait_seconds`, `cleanup`, `cleanup_delay_seconds`, `dry_run`; WRITE-gated |
 | `telegram_topics_layout` | `chat_id`, optional `layout` (`list`/`tabs`) |
 | `telegram_topics_list` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `query`, `limit`; READ-gated |
 | `telegram_topics_create` | `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `external_ref`, `message` |
@@ -352,27 +371,37 @@ MCP tool catalog:
 | `telegram_topics_close` | `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, optional `delete_messages`, `operation_id` |
 | `telegram_topics_open` | `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, executes every call (already-open is a Telegram-level no-op) |
 | `telegram_topics_rename` | `new_title`, `topic_id` or `topic_name`, `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, optional `reason`; WRITE-gated, idempotent by target title |
-| `telegram_topics_pin` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`/`topic_name`, `pinned`, `dry_run`; WRITE-gated |
-| `telegram_topics_delete` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`/`topic_name`, `dry_run`; WRITE-gated |
+| `telegram_topics_edit` | `topic_id`, chat ref, `title`, `icon_emoji_id`, `closed`, `hidden`, `dry_run`; WRITE-gated |
+| `telegram_topics_pin` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`, `pinned`, `dry_run`; WRITE-gated |
+| `telegram_topics_delete` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `topic_id`, `dry_run`; DELETE-gated |
+| `telegram_topics_toggle_general` | `hidden`, chat ref, `dry_run`; hide or show the General forum topic (`topic_id=1`, WRITE-gated) |
 | `telegram_members_list` | exactly one of `chat_id`/`entity`, optional `limit` (default 200), `query`, `filter` (`all`\|`admins`\|`bots`), `user`; READ-gated read op — with `user` it answers `is_member` for one user in a single request, otherwise it returns the participants page plus `participants_count`/`truncated` |
 | `telegram_chats_inspect` | exactly one of `chat_id`/`entity`/`chat_name` (+ `folder_name`, optional `folder_id`); READ-gated read op returning one flat metadata payload per chat kind — `ttl_period`, `about`, `pinned_message_id`, `archived`, `muted`/`muted_until`/`silent`, `restricted`, `invite_link`, `my_admin_rights`, `default_banned_rights`, plus the groups/channels and users/bots blocks. `raw` is CLI-only and is **rejected** (tool error) rather than ignored; a `FLOOD_WAIT` comes back as `needs_review` with `retry_after_seconds` |
 | `telegram_chats_edit_about` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `about`, `dry_run`; WRITE-gated |
 | `telegram_chats_leave` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `dry_run`; WRITE-gated |
-| `telegram_chats_settings` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `slowmode_seconds`, `noforwards`, `hidden_prehistory`, `dry_run`; WRITE-gated |
-| `telegram_chats_set_ttl` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `ttl_seconds`, `dry_run`; WRITE-gated |
+| `telegram_chats_settings` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `slowmode_seconds`, `noforwards`, `hidden_prehistory`, `participants_hidden`, `antispam`, `join_to_send`, `join_request`, `forum_enabled`, `dry_run`; WRITE-gated |
+| `telegram_chats_default_rights` | chat ref, 19 optional `allow_*` flags, `dry_run`; WRITE-gated |
+| `telegram_chats_archive` | chat ref, `archived`, `dry_run`; WRITE-gated |
+| `telegram_chats_admin_log` | chat ref, `query`, `limit`; READ-gated supergroup/channel admin audit log |
+| `telegram_chats_set_ttl` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `ttl`, `dry_run`; WRITE-gated |
 | `telegram_members_add` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `items`, `mode`, `continue_on_error`, `operation_id` |
 | `telegram_members_remove` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`, `items`, `mode`, `continue_on_error`, `operation_id` |
+| `telegram_members_promote` | chat ref, `user`, granular admin rights flags, `rank`, `dry_run`; WRITE-gated |
 | `telegram_members_demote` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `force`, `dry_run`; WRITE-gated |
 | `telegram_members_restrict` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, restriction flags, `force`, `dry_run`; WRITE-gated |
 | `telegram_members_unban` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `dry_run`; WRITE-gated |
-| `telegram_invites_create` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `revoke_permanent`, `dry_run` |
-| `telegram_invites_list` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `revoked`, `limit`; READ-gated |
-| `telegram_invites_edit` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `dry_run` |
-| `telegram_invites_revoke` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `delete`, `dry_run` |
-| `telegram_invites_check` | `link`; read-only invite link preview |
-| `telegram_invites_join` | `link`, `dry_run` |
-| `telegram_invites_requests` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `link`, `limit`; READ-gated |
-| `telegram_invites_handle_request` | `telegram_chat_id`/`entity`/`chat_name` + `folder_name`/`folder_id`, `user`, `approved`, `dry_run` |
+| `telegram_invites_primary` | `chat_id`/`entity`; READ-gated active primary permanent invite link |
+| `telegram_invites_create` | `chat_id`/`entity`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `revoke_permanent`, `dry_run` |
+| `telegram_invites_list` | `chat_id`/`entity`, `revoked`, `limit`, `admin`, `all_admins`; READ-gated |
+| `telegram_invites_importers` | `chat_id`/`entity`, `link`, `limit`; READ-gated users who joined via invite links |
+| `telegram_invites_edit` | `chat_id`/`entity`, `link`, `title`, `expire_seconds`, `usage_limit`, `request_needed`, `dry_run` |
+| `telegram_invites_revoke` | `chat_id`/`entity`, `link`, `delete`, `dry_run` |
+| `telegram_invites_delete_revoked` | `chat_id`/`entity`, `admin`, `dry_run`; WRITE-gated bulk deletion of revoked links |
+| `telegram_invites_check` | `link_or_hash`; read-only invite link preview |
+| `telegram_invites_join` | `link_or_hash`, `dry_run` |
+| `telegram_invites_requests` | `chat_id`/`entity`, `link`, `limit`; READ-gated |
+| `telegram_invites_handle_request` | `chat_id`/`entity`, `user_ref`, `approved`, `dry_run` |
+| `telegram_invites_handle_all_requests` | `chat_id`/`entity`, `approved`, `link`, `dry_run`; WRITE-gated bulk join-request handling |
 | `telegram_contacts_list` | none; read-only contact list |
 | `telegram_contacts_add` | `user` (`@username` or user ID; phones rejected), `first_name`, `last_name`, `dry_run` |
 | `telegram_contacts_delete` | `users`, `dry_run` |

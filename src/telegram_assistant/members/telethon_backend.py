@@ -24,7 +24,10 @@ from telegram_assistant.members.service import (
     MemberPrivacyError,
     coerce_user_ref,
 )
-from telegram_assistant.telegram_client.errors import classify_account_safety_error
+from telegram_assistant.telegram_client.errors import (
+    classify_account_safety_error,
+    translate_rpc_error,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 # Telegram's RPC error class names that map to our domain errors. We match by
@@ -65,6 +68,9 @@ def _classify_rpc_error(
     )
     if safety is not None:
         return safety
+    translated = translate_rpc_error(exc, account_id=account_id)
+    if translated is not exc and isinstance(translated, Exception):
+        return translated
     name = type(exc).__name__
     if name == "FloodWaitError":
         seconds = getattr(exc, "seconds", 0) or 0

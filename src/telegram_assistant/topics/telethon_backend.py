@@ -143,52 +143,93 @@ class TelethonTopicBackend:
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
 
-    async def close_topic(self, *, chat_id: int, topic_id: int) -> None:
+    async def _edit_forum_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        fields: dict[str, Any],
+        ignore_not_modified: bool = True,
+    ) -> None:
         try:
             request_cls = _import_forum_request("EditForumTopicRequest")
             peer = await self._client.get_input_entity(chat_id)
+            params = inspect.signature(request_cls).parameters
+            has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
             kwargs: dict[str, Any] = {
                 **_peer_kwarg(request_cls, peer),
                 "topic_id": topic_id,
-                "closed": True,
             }
+            for key, value in fields.items():
+                if has_var_kw or key in params:
+                    kwargs[key] = value
             await self._client(request_cls(**kwargs))
         except Exception as exc:
-            if is_topic_not_modified(exc):
-                # Topic is already closed — the desired state holds, so this is
-                # a successful no-op rather than an error.
+            if ignore_not_modified and is_topic_not_modified(exc):
                 return
             raise translate_rpc_error(exc) from exc
+
+    async def close_topic(self, *, chat_id: int, topic_id: int) -> None:
+        await self._edit_forum_topic(
+            chat_id=chat_id, topic_id=topic_id, fields={"closed": True}
+        )
 
     async def open_topic(self, *, chat_id: int, topic_id: int) -> None:
-        try:
-            request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
-            kwargs: dict[str, Any] = {
-                **_peer_kwarg(request_cls, peer),
-                "topic_id": topic_id,
-                "closed": False,
-            }
-            await self._client(request_cls(**kwargs))
-        except Exception as exc:
-            if is_topic_not_modified(exc):
-                # Topic is already open — the desired state holds, so this is
-                # a successful no-op rather than an error.
-                return
-            raise translate_rpc_error(exc) from exc
+        await self._edit_forum_topic(
+            chat_id=chat_id, topic_id=topic_id, fields={"closed": False}
+        )
 
-    async def rename_topic(self, *, chat_id: int, topic_id: int, title: str) -> None:
-        try:
-            request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
-            kwargs: dict[str, Any] = {
-                **_peer_kwarg(request_cls, peer),
-                "topic_id": topic_id,
-                "title": title,
-            }
-            await self._client(request_cls(**kwargs))
-        except Exception as exc:
-            raise translate_rpc_error(exc) from exc
+    async def rename_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str,
+        icon_emoji_id: int | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"title": title}
+        if icon_emoji_id is not None:
+            fields["icon_emoji_id"] = icon_emoji_id
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=topic_id,
+            fields=fields,
+            ignore_not_modified=False,
+        )
+
+    async def set_general_topic_hidden(self, *, chat_id: int, hidden: bool) -> None:
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=1,
+            fields={"hidden": hidden},
+        )
+
+    async def edit_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str | None = None,
+        icon_emoji_id: int | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {}
+        if title is not None:
+            fields["title"] = title
+        if icon_emoji_id is not None:
+            fields["icon_emoji_id"] = icon_emoji_id
+        if closed is not None:
+            fields["closed"] = closed
+        if hidden is not None:
+            fields["hidden"] = hidden
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=topic_id,
+            fields=fields,
+        )
 
     async def list_topics(
         self,

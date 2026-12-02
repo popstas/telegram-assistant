@@ -6,21 +6,35 @@ from datetime import datetime
 from typing import Any
 
 from telegram_assistant.invites.service import (
+    DeleteRevokedInvitesResult,
+    HandleAllJoinRequestsResult,
     HandleJoinRequestResult,
+    InviteImporterInfo,
     InviteLinkInfo,
     InviteLinkRevokeResult,
     InvitePreview,
     JoinByInviteResult,
     JoinRequestInfo,
 )
-from telegram_assistant.telegram_client.errors import translate_rpc_error
+from telegram_assistant.members.service import coerce_user_ref
+from telegram_assistant.telegram_client.errors import (
+    classify_account_safety_error,
+    translate_rpc_error,
+)
 
 
 def _raise_translated(exc: Exception) -> None:
+    safety = classify_account_safety_error(exc)
+    if safety is not None:
+        raise safety from exc
     translated = translate_rpc_error(exc)
     if translated is not exc:
         raise translated from exc
     raise exc
+
+
+def _coerce_ref(ref: str | int) -> str | int:
+    return ref if isinstance(ref, int) else coerce_user_ref(ref)
 
 
 def _to_invite_info(raw: Any) -> InviteLinkInfo:
@@ -96,23 +110,188 @@ class TelethonInviteBackend:
         chat_id: int,
         revoked: bool = False,
         limit: int = 50,
+        admin_ref: str | int | None = None,
+        all_admins: bool = False,
     ) -> list[InviteLinkInfo]:
-        from telethon.tl import functions, types
+        if limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if admin_ref is not None and all_admins:
+            raise ValueError("admin_ref and all_admins are mutually exclusive")
 
         try:
             peer = await self._client.get_input_entity(chat_id)
-            result = await self._client(
-                functions.messages.GetExportedChatInvitesRequest(
-                    peer=peer,
-                    admin_id=types.InputUserSelf(),
-                    limit=limit,
-                    revoked=revoked,
-                )
+            admin_inputs = await self._resolve_admin_inputs(
+                peer=peer,
+                admin_ref=admin_ref,
+                all_admins=all_admins,
             )
+            if not admin_inputs:
+                return []
+
+            collected: list[InviteLinkInfo] = []
+            seen_links: set[str] = set()
+            for admin_input in admin_inputs:
+                if len(collected) >= limit:
+                    break
+                await self._paginate_admin_invites(
+                    peer=peer,
+                    admin_input=admin_input,
+                    revoked=revoked,
+                    limit=limit,
+                    collected=collected,
+                    seen_links=seen_links,
+                )
         except Exception as exc:
             _raise_translated(exc)
-        invites = getattr(result, "invites", None) or []
-        return [_to_invite_info(inv) for inv in invites]
+        return collected
+
+    async def _resolve_admin_inputs(
+        self,
+        *,
+        peer: Any,
+        admin_ref: str | int | None,
+        all_admins: bool,
+    ) -> list[Any]:
+        from telethon.tl import functions, types
+
+        if all_admins:
+            admins_res = await self._client(
+                functions.messages.GetAdminsWithInvitesRequest(peer=peer)
+            )
+            admins_list = list(getattr(admins_res, "admins", None) or [])
+            if not admins_list:
+                return []
+            users_by_id = {
+                int(u.id): u
+                for u in (getattr(admins_res, "users", None) or [])
+                if getattr(u, "id", None) is not None
+            }
+            resolved: list[Any] = []
+            for entry in admins_list:
+                aid = getattr(entry, "admin_id", None)
+                if aid is None:
+                    continue
+                aid_int = int(aid)
+                user_obj = users_by_id.get(aid_int)
+                access_hash = (
+                    getattr(user_obj, "access_hash", None)
+                    if user_obj is not None
+                    else None
+                )
+                if access_hash is not None:
+                    resolved.append(
+                        types.InputUser(user_id=aid_int, access_hash=int(access_hash))
+                    )
+                else:
+                    resolved.append(
+                        await self._client.get_input_entity(_coerce_ref(aid_int))
+                    )
+            return resolved
+
+        if admin_ref is not None:
+            return [await self._client.get_input_entity(_coerce_ref(admin_ref))]
+
+        return [types.InputUserSelf()]
+
+    async def _paginate_admin_invites(
+        self,
+        *,
+        peer: Any,
+        admin_input: Any,
+        revoked: bool,
+        limit: int,
+        collected: list[InviteLinkInfo],
+        seen_links: set[str],
+    ) -> None:
+        from telethon.tl import functions
+
+        offset_date: datetime | None = None
+        offset_link: str | None = None
+        while len(collected) < limit:
+            batch_limit = min(100, limit - len(collected))
+            req_kwargs: dict[str, Any] = {
+                "peer": peer,
+                "admin_id": admin_input,
+                "limit": batch_limit,
+                "revoked": revoked,
+            }
+            if offset_date is not None:
+                req_kwargs["offset_date"] = offset_date
+            if offset_link is not None:
+                req_kwargs["offset_link"] = offset_link
+
+            result = await self._client(
+                functions.messages.GetExportedChatInvitesRequest(**req_kwargs)
+            )
+            raw_invites = list(getattr(result, "invites", None) or [])
+            if not raw_invites:
+                break
+
+            added = 0
+            for raw_inv in raw_invites:
+                info = _to_invite_info(raw_inv)
+                if info.link and info.link in seen_links:
+                    continue
+                if info.link:
+                    seen_links.add(info.link)
+                collected.append(info)
+                added += 1
+                if len(collected) >= limit:
+                    break
+
+            if len(raw_invites) < batch_limit or added == 0:
+                break
+
+            last_inv = raw_invites[-1]
+            next_date = getattr(last_inv, "date", None)
+            next_link = getattr(last_inv, "link", None)
+            if (next_date is None and not next_link) or (
+                next_date,
+                next_link,
+            ) == (offset_date, offset_link):
+                break
+            offset_date = next_date
+            offset_link = next_link
+
+    async def get_primary_invite_link(
+        self,
+        *,
+        chat_id: int,
+    ) -> InviteLinkInfo:
+        from telethon.tl import functions
+
+        links = await self.list_invite_links(
+            chat_id=chat_id,
+            revoked=False,
+            limit=100,
+        )
+        for inv in links:
+            if inv.permanent and not inv.revoked and inv.link:
+                return inv
+
+        try:
+            peer = await self._client.get_input_entity(chat_id)
+            kind = type(peer).__name__
+            full_res: Any = None
+            if kind == "InputPeerChannel":
+                full_res = await self._client(
+                    functions.channels.GetFullChannelRequest(channel=peer)
+                )
+            elif kind == "InputPeerChat":
+                full_res = await self._client(
+                    functions.messages.GetFullChatRequest(chat_id=peer.chat_id)
+                )
+        except Exception as exc:
+            _raise_translated(exc)
+
+        full_chat = getattr(full_res, "full_chat", None)
+        exported = getattr(full_chat, "exported_invite", None)
+        if exported is not None and getattr(exported, "link", None):
+            info = _to_invite_info(exported)
+            if info.link and not info.revoked:
+                return info
+
+        raise ValueError(f"no active primary invite link found for chat {chat_id}")
 
     async def edit_invite_link(
         self,
@@ -179,6 +358,36 @@ class TelethonInviteBackend:
             revoked=True,
             deleted=deleted,
             invite=info,
+        )
+
+    async def delete_revoked_invite_links(
+        self,
+        *,
+        chat_id: int,
+        admin_ref: str | int | None = None,
+    ) -> DeleteRevokedInvitesResult:
+        from telethon.tl import functions, types
+
+        try:
+            peer = await self._client.get_input_entity(chat_id)
+            admin_id = (
+                types.InputUserSelf()
+                if admin_ref is None
+                else await self._client.get_input_entity(_coerce_ref(admin_ref))
+            )
+            result = await self._client(
+                functions.messages.DeleteRevokedExportedChatInvitesRequest(
+                    peer=peer,
+                    admin_id=admin_id,
+                )
+            )
+        except Exception as exc:
+            _raise_translated(exc)
+
+        return DeleteRevokedInvitesResult(
+            chat_id=chat_id,
+            admin_ref=admin_ref,
+            deleted=bool(result) if result is not None else True,
         )
 
     async def check_invite_link(
@@ -294,6 +503,110 @@ class TelethonInviteBackend:
             title=getattr(chat, "title", None),
         )
 
+    async def _fetch_invite_importers(
+        self,
+        *,
+        chat_id: int,
+        requested: bool,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> list[Any]:
+        from telethon.tl import functions, types
+
+        if limit <= 0:
+            raise ValueError("limit must be a positive integer")
+
+        try:
+            peer = await self._client.get_input_entity(chat_id)
+            collected: list[Any] = []
+            seen_users: set[int] = set()
+            offset_date: datetime | None = None
+            offset_user: Any = types.InputUserEmpty()
+
+            while len(collected) < limit:
+                batch_limit = min(100, limit - len(collected))
+                result = await self._client(
+                    functions.messages.GetChatInviteImportersRequest(
+                        peer=peer,
+                        offset_date=offset_date,
+                        offset_user=offset_user,
+                        limit=batch_limit,
+                        requested=requested,
+                        link=link,
+                    )
+                )
+                importers = list(getattr(result, "importers", None) or [])
+                if not importers:
+                    break
+
+                users_by_id = {
+                    int(u.id): u
+                    for u in (getattr(result, "users", None) or [])
+                    if getattr(u, "id", None) is not None
+                }
+                added = 0
+                for imp in importers:
+                    uid = int(getattr(imp, "user_id", 0))
+                    if uid in seen_users:
+                        continue
+                    seen_users.add(uid)
+                    user = users_by_id.get(uid)
+                    common_kwargs: dict[str, Any] = {
+                        "user_id": uid,
+                        "username": getattr(user, "username", None) if user else None,
+                        "first_name": getattr(user, "first_name", None) if user else None,
+                        "last_name": getattr(user, "last_name", None) if user else None,
+                        "date": getattr(imp, "date", None),
+                        "about": getattr(imp, "about", None),
+                        "via_chatlist": bool(getattr(imp, "via_chatlist", False)),
+                    }
+                    if requested:
+                        collected.append(JoinRequestInfo(**common_kwargs))
+                    else:
+                        raw_approved_by = getattr(imp, "approved_by", None)
+                        collected.append(
+                            InviteImporterInfo(
+                                **common_kwargs,
+                                requested=bool(getattr(imp, "requested", False)),
+                                approved_by=(
+                                    int(raw_approved_by)
+                                    if raw_approved_by is not None
+                                    else None
+                                ),
+                            )
+                        )
+                    added += 1
+                    if len(collected) >= limit:
+                        break
+
+                if len(importers) < batch_limit or added == 0:
+                    break
+
+                last_imp = importers[-1]
+                last_uid = int(getattr(last_imp, "user_id", 0))
+                next_date = getattr(last_imp, "date", None)
+                if next_date is None and last_uid <= 0:
+                    break
+                last_user = users_by_id.get(last_uid)
+                access_hash = (
+                    getattr(last_user, "access_hash", None)
+                    if last_user is not None
+                    else None
+                )
+                if access_hash is not None:
+                    offset_user = types.InputUser(
+                        user_id=last_uid, access_hash=int(access_hash)
+                    )
+                elif last_uid > 0:
+                    offset_user = await self._client.get_input_entity(last_uid)
+                else:
+                    break
+                offset_date = next_date
+        except Exception as exc:
+            _raise_translated(exc)
+
+        return collected
+
     async def list_join_requests(
         self,
         *,
@@ -301,44 +614,26 @@ class TelethonInviteBackend:
         link: str | None = None,
         limit: int = 50,
     ) -> list[JoinRequestInfo]:
-        from telethon.tl import functions, types
+        return await self._fetch_invite_importers(
+            chat_id=chat_id,
+            requested=True,
+            link=link,
+            limit=limit,
+        )
 
-        try:
-            peer = await self._client.get_input_entity(chat_id)
-            result = await self._client(
-                functions.messages.GetChatInviteImportersRequest(
-                    peer=peer,
-                    offset_date=None,
-                    offset_user=types.InputUserEmpty(),
-                    limit=limit,
-                    requested=True,
-                    link=link,
-                )
-            )
-        except Exception as exc:
-            _raise_translated(exc)
-
-        users_by_id = {
-            int(u.id): u
-            for u in (getattr(result, "users", None) or [])
-            if getattr(u, "id", None) is not None
-        }
-        out: list[JoinRequestInfo] = []
-        for imp in getattr(result, "importers", None) or []:
-            uid = int(getattr(imp, "user_id", 0))
-            user = users_by_id.get(uid)
-            out.append(
-                JoinRequestInfo(
-                    user_id=uid,
-                    username=getattr(user, "username", None) if user else None,
-                    first_name=getattr(user, "first_name", None) if user else None,
-                    last_name=getattr(user, "last_name", None) if user else None,
-                    date=getattr(imp, "date", None),
-                    about=getattr(imp, "about", None),
-                    via_chatlist=bool(getattr(imp, "via_chatlist", False)),
-                )
-            )
-        return out
+    async def list_invite_importers(
+        self,
+        *,
+        chat_id: int,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> list[InviteImporterInfo]:
+        return await self._fetch_invite_importers(
+            chat_id=chat_id,
+            requested=False,
+            link=link,
+            limit=limit,
+        )
 
     async def handle_join_request(
         self,
@@ -351,7 +646,7 @@ class TelethonInviteBackend:
 
         try:
             peer = await self._client.get_input_entity(chat_id)
-            user_peer = await self._client.get_input_entity(user_ref)
+            user_peer = await self._client.get_input_entity(_coerce_ref(user_ref))
             await self._client(
                 functions.messages.HideChatJoinRequestRequest(
                     peer=peer,
@@ -367,6 +662,34 @@ class TelethonInviteBackend:
             user_ref=user_ref,
             approved=approved,
             status="approved" if approved else "declined",
+        )
+
+    async def handle_all_join_requests(
+        self,
+        *,
+        chat_id: int,
+        approved: bool,
+        link: str | None = None,
+    ) -> HandleAllJoinRequestsResult:
+        from telethon.tl import functions
+
+        try:
+            peer = await self._client.get_input_entity(chat_id)
+            await self._client(
+                functions.messages.HideAllChatJoinRequestsRequest(
+                    peer=peer,
+                    approved=approved,
+                    link=link,
+                )
+            )
+        except Exception as exc:
+            _raise_translated(exc)
+
+        return HandleAllJoinRequestsResult(
+            chat_id=chat_id,
+            approved=approved,
+            status="approved" if approved else "declined",
+            link=link,
         )
 
 
