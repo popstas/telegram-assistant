@@ -10,9 +10,15 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
 
 from telegram_assistant import __version__
-from telegram_assistant.chats import ChatInspectBackend
+from telegram_assistant.bots import BotBackend
+from telegram_assistant.chats import (
+    ChatInspectBackend,
+    ChatManageBackend,
+    ChatTtlBackend,
+)
 from telegram_assistant.config import (
     AppConfig,
     ConfigWatcher,
@@ -20,14 +26,18 @@ from telegram_assistant.config import (
     reload_config_into_state,
     resolve_config_path,
 )
+from telegram_assistant.contacts import ContactsBackend
 from telegram_assistant.entities import EntityResolver
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.groups import GroupBackend
 from telegram_assistant.health import collect_health, default_database_path
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.bots import build_router as build_bots_router
 from telegram_assistant.http_api.chats import build_router as build_chats_router
+from telegram_assistant.http_api.contacts import build_router as build_contacts_router
 from telegram_assistant.http_api.folders import build_router as build_folders_router
 from telegram_assistant.http_api.groups import build_router as build_groups_router
+from telegram_assistant.http_api.invites import build_router as build_invites_router
 from telegram_assistant.http_api.mcp import (
     GoogleOidcProvider,
     OAuthAuthorizationServer,
@@ -40,7 +50,10 @@ from telegram_assistant.http_api.messages import build_router as build_messages_
 from telegram_assistant.http_api.notifications import (
     build_router as build_notifications_router,
 )
+from telegram_assistant.http_api.profile_dialogs import build_router as build_profile_dialogs_router
 from telegram_assistant.http_api.topics import build_router as build_topics_router
+from telegram_assistant.http_api.watcher import build_router as build_watcher_router
+from telegram_assistant.invites import InviteBackend
 from telegram_assistant.members import (
     MemberAddBackend,
     MemberListBackend,
@@ -60,18 +73,26 @@ from telegram_assistant.messages import (
 )
 from telegram_assistant.notifications import NotificationBackend
 from telegram_assistant.observability.logging import configure_logging, get_logger
+from telegram_assistant.persistence import IdempotencyConflictError
 from telegram_assistant.persistence.folder_cache import FolderMembershipCache
 from telegram_assistant.persistence.rate_gate import RateGateStore
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.plugins import build_registry
+from telegram_assistant.telegram_client.accounts import has_account_registry
 from telegram_assistant.telegram_client.session import (
     TelethonSessionManager,
 )
 from telegram_assistant.topics import TopicBackend
+from telegram_assistant.watcher import WatcherSupervisor
 
 _log = get_logger(__name__)
 
+BotBackendFactory = Callable[[Request], BotBackend | None]
 ChatInspectBackendFactory = Callable[[Request], ChatInspectBackend | None]
+ChatManageBackendFactory = Callable[[Request], ChatManageBackend | None]
+ChatTtlBackendFactory = Callable[[Request], ChatTtlBackend | None]
+ContactsBackendFactory = Callable[[Request], ContactsBackend | None]
+InviteBackendFactory = Callable[[Request], InviteBackend | None]
 FolderBackendFactory = Callable[[Request], FolderBackend | None]
 GroupBackendFactory = Callable[[Request], GroupBackend | None]
 TopicBackendFactory = Callable[[Request], TopicBackend | None]
@@ -95,7 +116,10 @@ def _build_health_router() -> APIRouter:
     router = APIRouter()
 
     @router.get("/health")
-    async def health(request: Request) -> dict[str, str]:
+    async def health(request: Request) -> dict[str, object]:
+        runtime = getattr(request.app.state, "account_runtime", None)
+        if runtime is not None and has_account_registry(runtime.registry.config):
+            return {**await runtime.health(), "version": __version__}
         report = await collect_health(
             request.app.state.config,
             session_manager=request.app.state.session_manager,
@@ -245,6 +269,104 @@ def _default_chat_inspect_backend_factory(
         )
 
         return TelethonChatInspectBackend(client)
+
+    return _factory
+
+
+def _default_chat_manage_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> ChatManageBackendFactory:
+    def _factory(_request: Request) -> ChatManageBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.chats.telethon_backend import (
+            TelethonChatManageBackend,
+        )
+
+        return TelethonChatManageBackend(client)
+
+    return _factory
+
+
+def _default_chat_ttl_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> ChatTtlBackendFactory:
+    def _factory(_request: Request) -> ChatTtlBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.chats.telethon_backend import (
+            TelethonChatTtlBackend,
+        )
+
+        return TelethonChatTtlBackend(client)
+
+    return _factory
+
+
+def _default_invite_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> InviteBackendFactory:
+    def _factory(_request: Request) -> InviteBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.invites.telethon_backend import (
+            TelethonInviteBackend,
+        )
+
+        return TelethonInviteBackend(client)
+
+    return _factory
+
+
+def _default_contacts_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> ContactsBackendFactory:
+    def _factory(_request: Request) -> ContactsBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.contacts.telethon_backend import (
+            TelethonContactsBackend,
+        )
+
+        return TelethonContactsBackend(client)
+
+    return _factory
+
+
+def _default_bot_backend_factory(
+    session_manager: TelethonSessionManager | None,
+) -> BotBackendFactory:
+    def _factory(request: Request) -> BotBackend | None:
+        if session_manager is None:
+            return None
+        client = getattr(session_manager, "_client", None)
+        if client is None:
+            return None
+        from telegram_assistant.bots.telethon_backend import TelethonBotBackend
+
+        config = getattr(request.app.state, "config", None)
+        tg = getattr(config, "telegram", None) if config is not None else None
+        account_id = getattr(config, "account_id", None) if config is not None else None
+        quarantine_seconds = int(
+            getattr(tg, "peer_flood_quarantine_seconds", 86400) or 86400
+        )
+        return TelethonBotBackend(
+            client,
+            account_id=account_id,
+            peer_flood_quarantine_seconds=quarantine_seconds,
+        )
 
     return _factory
 
@@ -573,7 +695,7 @@ def _ensure_state_stores(
         and getattr(config.telegram, "access", None) is not None
     ):
         try:
-            app.state.folder_membership_cache = FolderMembershipCache(db_path)
+            app.state.folder_membership_cache = FolderMembershipCache(db_path, account_id=config.account_id)
         except Exception as exc:
             _log.warning(
                 "folder_membership_cache_unavailable",
@@ -582,12 +704,16 @@ def _ensure_state_stores(
             )
             app.state.folder_membership_cache = None
 
-    if (
-        getattr(app.state, "rate_gate_store", None) is None
-        and float(getattr(config.telegram, "pin_min_interval_seconds", 0.0)) > 0
+    if getattr(app.state, "rate_gate_store", None) is None and (
+        float(getattr(config.telegram, "pin_min_interval_seconds", 0.0)) > 0
+        or float(getattr(config.telegram, "group_create_min_interval_seconds", 0.0)) > 0
+        or int(getattr(config.telegram, "group_create_hourly_limit", 0)) > 0
+        or int(getattr(config.telegram, "group_create_daily_limit", 0)) > 0
+        or float(getattr(config.telegram, "invite_min_interval_seconds", 0.0)) > 0
+        or int(getattr(config.telegram, "invite_daily_limit", 0)) > 0
     ):
         try:
-            app.state.rate_gate_store = RateGateStore(db_path)
+            app.state.rate_gate_store = RateGateStore(db_path, account_id=config.account_id)
         except Exception as exc:
             _log.warning(
                 "rate_gate_store_unavailable",
@@ -609,6 +735,11 @@ def create_app(
     member_remove_backend_factory: MemberRemoveBackendFactory | None = None,
     member_list_backend_factory: MemberListBackendFactory | None = None,
     chat_inspect_backend_factory: ChatInspectBackendFactory | None = None,
+    chat_manage_backend_factory: ChatManageBackendFactory | None = None,
+    chat_ttl_backend_factory: ChatTtlBackendFactory | None = None,
+    invite_backend_factory: InviteBackendFactory | None = None,
+    contacts_backend_factory: ContactsBackendFactory | None = None,
+    bot_backend_factory: BotBackendFactory | None = None,
     message_backend_factory: MessageBackendFactory | None = None,
     message_read_backend_factory: MessageReadBackendFactory | None = None,
     search_backend_factory: SearchBackendFactory | None = None,
@@ -622,6 +753,7 @@ def create_app(
     resolver_factory: ResolverFactory | None = None,
     operation_store: OperationStore | None = None,
     mcp_google_provider: GoogleOidcProvider | None = None,
+    _account_child: bool = False,
 ) -> FastAPI:
     """Build a FastAPI instance.
 
@@ -658,10 +790,10 @@ def create_app(
     # would come up permanently unauthorized. Tests inject their own manager
     # (or explicitly pass None to opt out).
     auto_constructed_manager = False
-    if session_manager is None:
+    if session_manager is None and not has_account_registry(config):
         try:
             session_manager = TelethonSessionManager(config.telegram)
-            auto_constructed_manager = True
+            auto_constructed_manager = not config.watcher.enabled
         except Exception:
             session_manager = None
 
@@ -766,6 +898,9 @@ def create_app(
                     # `app.state.config` lazily, so it picks up the swap
                     # automatically; the MCP tool surface is registered once, so
                     # re-apply `mcp.disabled_tools` explicitly here.
+                    runtime = getattr(app.state, "account_runtime", None)
+                    if runtime is not None and (has_account_registry(new_config) or has_account_registry(runtime.registry.config) or new_config.roles or runtime.registry.config.roles or new_config.watcher.enabled or runtime.registry.config.watcher.enabled):
+                        runtime.invalidate(new_config)
                     app.state.plugin_registry = build_registry(new_config)
                     # Access rules (including folder targets) may have changed;
                     # drop the persistent membership cache so the next gated op
@@ -814,11 +949,37 @@ def create_app(
 
         lifespan = _with_config_watcher
 
+    if not _account_child:
+        resource_lifespan = lifespan
+
+        @asynccontextmanager
+        async def _with_account_shutdown(app: FastAPI) -> AsyncIterator[None]:
+            try:
+                async with AsyncExitStack() as stack:
+                    if resource_lifespan is not None:
+                        await stack.enter_async_context(resource_lifespan(app))
+                    await app.state.watcher.start()
+                    yield
+            finally:
+                try:
+                    await app.state.watcher.stop()
+                finally:
+                    await app.state.account_runtime.disconnect()
+
+        lifespan = _with_account_shutdown
+
     app = FastAPI(
         title="telegram-assistant",
         version=__version__,
         lifespan=lifespan,
     )
+    @app.exception_handler(IdempotencyConflictError)
+    async def operation_conflict(request: Request, exc: IdempotencyConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {"error": "idempotency_conflict", "message": str(exc)}},
+        )
+
     if mcp_oauth_server is not None:
         app.add_middleware(
             CORSMiddleware,
@@ -872,6 +1033,31 @@ def create_app(
         chat_inspect_backend_factory
         if chat_inspect_backend_factory is not None
         else _default_chat_inspect_backend_factory(session_manager)
+    )
+    app.state.chat_manage_backend_factory = (
+        chat_manage_backend_factory
+        if chat_manage_backend_factory is not None
+        else _default_chat_manage_backend_factory(session_manager)
+    )
+    app.state.chat_ttl_backend_factory = (
+        chat_ttl_backend_factory
+        if chat_ttl_backend_factory is not None
+        else _default_chat_ttl_backend_factory(session_manager)
+    )
+    app.state.invite_backend_factory = (
+        invite_backend_factory
+        if invite_backend_factory is not None
+        else _default_invite_backend_factory(session_manager)
+    )
+    app.state.contacts_backend_factory = (
+        contacts_backend_factory
+        if contacts_backend_factory is not None
+        else _default_contacts_backend_factory(session_manager)
+    )
+    app.state.bot_backend_factory = (
+        bot_backend_factory
+        if bot_backend_factory is not None
+        else _default_bot_backend_factory(session_manager)
     )
     app.state.resolver_factory = (
         resolver_factory
@@ -937,7 +1123,7 @@ def create_app(
             else default_database_path(config)
         )
         try:
-            app.state.operation_store = OperationStore(db_path)
+            app.state.operation_store = OperationStore(db_path, account_id=config.account_id)
         except Exception:
             # If the store can't be opened (e.g. read-only mount during a
             # smoke test) leave the slot empty — the groups router will return
@@ -961,8 +1147,26 @@ def create_app(
     app.include_router(build_topics_router(), prefix="/telegram")
     app.include_router(build_members_router(), prefix="/telegram")
     app.include_router(build_chats_router(), prefix="/telegram")
+    app.include_router(build_invites_router())
+    app.include_router(build_contacts_router())
+    app.include_router(build_bots_router())
     app.include_router(build_messages_router(), prefix="/telegram")
     app.include_router(build_notifications_router(), prefix="/telegram")
+    app.include_router(build_profile_dialogs_router(), prefix="/telegram")
+    if not _account_child:
+        from telegram_assistant.http_api.accounts import AccountDispatchMiddleware, AccountRuntime
+        app.state.account_runtime = AccountRuntime(config, database_path=database_path, legacy_app=app)
+        app.state.watcher = WatcherSupervisor(config, app.state.account_runtime, database_path or default_database_path(config))
+        app.include_router(build_watcher_router())
+        app.add_middleware(AccountDispatchMiddleware, parent=app)
+
+        @app.get("/accounts", dependencies=[BearerAuth])
+        async def list_accounts(request: Request):
+            from telegram_assistant.telegram_client.accounts import AccountRegistry
+
+            return {"accounts": AccountRegistry(request.app.state.config).list_accounts()}
+
+
     if mcp_asgi_app is not None:
         app.mount("/", mcp_asgi_app)
 

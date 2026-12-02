@@ -16,6 +16,7 @@ from telegram_assistant.folders import (
     FolderNotFoundError,
     FolderPeerFailureError,
     add_chat_to_folder,
+    folder_unread,
     inspect_folder,
     remove_chat_from_folder,
     resolve_chat_in_folder,
@@ -26,6 +27,7 @@ from telegram_assistant.http_api.access import (
     translate_access_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.worker.queue import FloodWaitError
 
 
 class AddChatRequest(BaseModel):
@@ -139,6 +141,53 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except Exception as exc:
+            raise _translate_folder_error(exc) from exc
+        return snapshot.to_dict()
+
+    @router.get("/folders/{folder_name}/unread")
+    async def unread(
+        folder_name: str,
+        request: Request,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        backend = _backend_or_503(request)
+        unread_factory = getattr(request.app.state, "folder_unread_backend_factory", None)
+        unread_backend: Any = unread_factory(request) if unread_factory is not None else backend
+        if unread_backend is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telegram folder backend is not available",
+            )
+        authorizer = build_authorizer(request, folder_backend=backend)
+        try:
+            try:
+                snapshot = await folder_unread(
+                    unread_backend,
+                    folder_name=folder_name,
+                    folder_id=folder_id,
+                )
+            except (FolderNotFoundError, FolderIdMismatchError):
+                await authorizer.require_folder(folder_name, AccessLevel.READ)
+                raise
+            await authorizer.require_folder(
+                snapshot.folder_name,
+                AccessLevel.READ,
+                folder_id=snapshot.folder_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "error": "flood_wait",
+                    "retry_after_seconds": seconds,
+                    "message": str(exc),
+                },
+                headers={"Retry-After": str(int(max(1, round(seconds))))},
+            ) from exc
         except Exception as exc:
             raise _translate_folder_error(exc) from exc
         return snapshot.to_dict()

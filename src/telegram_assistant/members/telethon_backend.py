@@ -13,6 +13,8 @@ counterpart, backing :func:`telegram_assistant.members.listing.list_members`.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from telegram_assistant.members.listing import MemberListResult, Participant
@@ -22,16 +24,25 @@ from telegram_assistant.members.service import (
     MemberPrivacyError,
     coerce_user_ref,
 )
+from telegram_assistant.telegram_client.errors import (
+    classify_account_safety_error,
+    translate_rpc_error,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 # Telegram's RPC error class names that map to our domain errors. We match by
 # class name so we don't have to import telethon at module load — the import
 # happens lazily inside the methods.
+#
+# CRITICAL ANTI-BAN INVARIANT: ``PeerFloodError`` MUST NEVER be in this set!
+# ``PEER_FLOOD`` is an account-level spam signal from Telegram; treating it as
+# per-user privacy caused bulk loops to keep hammering Telegram on subsequent
+# users and get accounts banned. It is classified into ``PeerFloodAccountError``
+# via ``classify_account_safety_error`` instead.
 _PRIVACY_RPC_ERRORS = {
     "UserPrivacyRestrictedError",
     "UserNotMutualContactError",
     "UserChannelsTooMuchError",
-    "PeerFloodError",
 }
 
 _ALREADY_PRESENT_RPC_ERRORS = {
@@ -44,7 +55,22 @@ _NOT_PRESENT_RPC_ERRORS = {
 }
 
 
-def _classify_rpc_error(exc: Exception) -> Exception:
+def _classify_rpc_error(
+    exc: Exception,
+    *,
+    account_id: str | None = None,
+    quarantine_seconds: int = 86400,
+) -> Exception:
+    safety = classify_account_safety_error(
+        exc,
+        account_id=account_id,
+        quarantine_seconds=quarantine_seconds,
+    )
+    if safety is not None:
+        return safety
+    translated = translate_rpc_error(exc, account_id=account_id)
+    if translated is not exc and isinstance(translated, Exception):
+        return translated
     name = type(exc).__name__
     if name == "FloodWaitError":
         seconds = getattr(exc, "seconds", 0) or 0
@@ -58,11 +84,47 @@ def _classify_rpc_error(exc: Exception) -> Exception:
     return exc
 
 
+def _check_missing_invitees(result: Any, *, user: str) -> None:
+    """Raise :class:`MemberPrivacyError` when Telegram returns ``missing_invitees``."""
+    missing = getattr(result, "missing_invitees", None)
+    if (
+        isinstance(missing, Sequence)
+        and not isinstance(missing, (str, bytes))
+        and len(missing) > 0
+    ):
+        entry = missing[0]
+        uid = getattr(entry, "user_id", None)
+        premium_hint = (
+            " (premium_would_allow_invite=True)"
+            if getattr(entry, "premium_would_allow_invite", False)
+            else ""
+        )
+        raise MemberPrivacyError(
+            f"user {user} (id={uid}) was not invited by Telegram "
+            f"(missing_invitees){premium_hint}"
+        )
+
+
 class TelethonMemberBackend:
     """Adapter from the Telethon ``TelegramClient`` to ``MemberAddBackend``."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        account_id: str | None = None,
+        peer_flood_quarantine_seconds: int = 86400,
+    ) -> None:
         self._client = client
+        self._account_id = account_id
+        self._peer_flood_quarantine_seconds = int(peer_flood_quarantine_seconds)
+
+    def _classify(self, exc: Exception) -> Exception:
+        return _classify_rpc_error(
+            exc,
+            account_id=self._account_id,
+            quarantine_seconds=self._peer_flood_quarantine_seconds,
+        )
 
     async def add_member(self, *, chat_id: int, user: str) -> None:
         from telethon.tl.functions.channels import InviteToChannelRequest
@@ -70,13 +132,32 @@ class TelethonMemberBackend:
         try:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
-            await self._client(
+            result = await self._client(
                 InviteToChannelRequest(channel=channel, users=[member])
             )
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
+        _check_missing_invitees(result, user=user)
 
-    async def promote_admin(self, *, chat_id: int, user: str) -> None:
+    async def promote_admin(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        add_admins: bool = False,
+        rank: str = "admin",
+        change_info: bool = True,
+        post_messages: bool = False,
+        edit_messages: bool = False,
+        delete_messages: bool = True,
+        ban_users: bool = True,
+        invite_users: bool = True,
+        pin_messages: bool = True,
+        anonymous: bool = False,
+        manage_call: bool = True,
+        other: bool = True,
+        manage_topics: bool = True,
+    ) -> None:
         from telethon.tl.functions.channels import EditAdminRequest
         from telethon.tl.types import ChatAdminRights
 
@@ -84,20 +165,20 @@ class TelethonMemberBackend:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
         rights = ChatAdminRights(
-            change_info=True,
-            post_messages=False,
-            edit_messages=False,
-            delete_messages=True,
-            ban_users=True,
-            invite_users=True,
-            pin_messages=True,
-            add_admins=False,
-            anonymous=False,
-            manage_call=True,
-            other=True,
-            manage_topics=True,
+            change_info=change_info,
+            post_messages=post_messages,
+            edit_messages=edit_messages,
+            delete_messages=delete_messages,
+            ban_users=ban_users,
+            invite_users=invite_users,
+            pin_messages=pin_messages,
+            add_admins=add_admins,
+            anonymous=anonymous,
+            manage_call=manage_call,
+            other=other,
+            manage_topics=manage_topics,
         )
         try:
             await self._client(
@@ -105,11 +186,110 @@ class TelethonMemberBackend:
                     channel=channel,
                     user_id=member,
                     admin_rights=rights,
-                    rank="admin",
+                    rank=rank,
                 )
             )
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
+
+    async def demote_admin(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        rank: str = "",
+    ) -> None:
+        """Revoke all admin rights for ``user`` without removing them."""
+        from telethon.tl.functions.channels import EditAdminRequest
+        from telethon.tl.types import ChatAdminRights
+
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+            member = await self._client.get_input_entity(coerce_user_ref(user))
+        except Exception as exc:
+            raise self._classify(exc) from exc
+        rights = ChatAdminRights(
+            change_info=False,
+            post_messages=False,
+            edit_messages=False,
+            delete_messages=False,
+            ban_users=False,
+            invite_users=False,
+            pin_messages=False,
+            add_admins=False,
+            anonymous=False,
+            manage_call=False,
+            other=False,
+            manage_topics=False,
+        )
+        try:
+            await self._client(
+                EditAdminRequest(
+                    channel=channel,
+                    user_id=member,
+                    admin_rights=rights,
+                    rank=rank,
+                )
+            )
+        except Exception as exc:
+            raise self._classify(exc) from exc
+
+    async def demote_member(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        rank: str = "",
+    ) -> None:
+        """Alias for :meth:`demote_admin`."""
+        await self.demote_admin(chat_id=chat_id, user=user, rank=rank)
+
+    async def restrict_member(
+        self,
+        *,
+        chat_id: int,
+        user: str,
+        until_date: datetime | int | None = None,
+        send_messages: bool = True,
+        send_media: bool = True,
+        send_stickers: bool = True,
+        send_gifs: bool = True,
+        send_games: bool = True,
+        send_inline: bool = True,
+        embed_links: bool = True,
+        send_polls: bool = True,
+    ) -> None:
+        """Mute / set read-only restrictions on ``user`` without kicking them."""
+        from telethon.tl.functions.channels import EditBannedRequest
+        from telethon.tl.types import ChatBannedRights
+
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+            member = await self._client.get_input_entity(coerce_user_ref(user))
+        except Exception as exc:
+            raise self._classify(exc) from exc
+        restricted = ChatBannedRights(
+            until_date=until_date,
+            view_messages=False,
+            send_messages=send_messages,
+            send_media=send_media,
+            send_stickers=send_stickers,
+            send_gifs=send_gifs,
+            send_games=send_games,
+            send_inline=send_inline,
+            embed_links=embed_links,
+            send_polls=send_polls,
+        )
+        try:
+            await self._client(
+                EditBannedRequest(
+                    channel=channel,
+                    participant=member,
+                    banned_rights=restricted,
+                )
+            )
+        except Exception as exc:
+            raise self._classify(exc) from exc
 
     async def ban_member(self, *, chat_id: int, user: str) -> None:
         from telethon.tl.functions.channels import EditBannedRequest
@@ -119,7 +299,7 @@ class TelethonMemberBackend:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
         banned = ChatBannedRights(
             until_date=None,
             view_messages=True,
@@ -136,7 +316,7 @@ class TelethonMemberBackend:
                 EditBannedRequest(channel=channel, participant=member, banned_rights=banned)
             )
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
 
     async def unban_member(self, *, chat_id: int, user: str) -> None:
         from telethon.tl.functions.channels import EditBannedRequest
@@ -146,14 +326,29 @@ class TelethonMemberBackend:
             channel = await self._client.get_input_entity(chat_id)
             member = await self._client.get_input_entity(coerce_user_ref(user))
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
         cleared = ChatBannedRights(until_date=None)
         try:
             await self._client(
                 EditBannedRequest(channel=channel, participant=member, banned_rights=cleared)
             )
         except Exception as exc:
-            raise _classify_rpc_error(exc) from exc
+            raise self._classify(exc) from exc
+
+    async def create_invite_link(self, *, chat_id: int) -> str:
+        from telethon.tl.functions.messages import ExportChatInviteRequest
+
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+            result = await self._client(ExportChatInviteRequest(peer=channel))
+        except Exception as exc:
+            raise self._classify(exc) from exc
+        link = getattr(result, "link", None)
+        if not link:
+            raise RuntimeError(
+                f"Telegram did not return an invite link for chat {chat_id}"
+            )
+        return str(link)
 
 
 # ---------------------------------------------------------------------------

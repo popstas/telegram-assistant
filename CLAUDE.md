@@ -35,7 +35,7 @@ All runtime state — `config.yml`, Telethon session, SQLite DB, bearer token �
 - Rich **link-escaping** spike (same preconditions and exit codes, **sends one real article per mode**): `.venv/bin/python scripts/spike_rich_link_escaping.py [--entity me] [--mode escaping|chars]` — it is how the `&`/`'` escaping in link destinations was proven and how the surviving-characters list was drawn; it reads each sent article back through `messages.getRichMessage` (the message's own `rich_message` is a truncated `part=True` preview) and prints the `TextUrl.url` the server stored. `--dry-run` prints the article without sending.
 - Rich **GIF** spike (same preconditions and exit codes, plus a missing `ffmpeg`, **uploads an animated GIF and sends one real article per candidate**): `.venv/bin/python scripts/spike_rich_gif.py --file <animated.gif> [--entity me] [--only gif-stub,gif-probed,mp4-converted]` — it is how the undocumented server-side transcoding size threshold and the ffmpeg-converted-mp4 fallback were proven (see the `.gif` wire facts under "Local media in an article is CLI-only" below); `--dry-run` prints the candidates without uploading.
 
-The Telethon session is created **only** by `telegram-assistant auth` (interactive — prompts for phone, code, optional 2FA). There is no HTTP endpoint for login. Re-running `auth` for an authorized session prints the bound account and exits without re-prompting.
+Sessions are authorized locally with `telegram-assistant auth --account <id>` using code login (phone, code, optional 2FA) or offline `--method auto|session|telethon|pyrogram|tdata|auth-key --source <path>` import. See `docs/accounts.md` for JSON metadata, TData passcodes and source-account selection. Re-running code login for an authorized session prints its identity. Account selection is request-local across CLI `--account`, HTTP `X-Telegram-Account` and MCP `account_id`. Each account owns its client and private caches while operation ownership is retained in the shared database. Multiple accounts execute concurrently in one process. Account configuration changes require restart.
 
 ## Architecture
 
@@ -114,3 +114,19 @@ When you add or change a CLI command, HTTP endpoint, or MCP tool, update `skills
 - The spec at `docs/init-plan.md` is in Russian and is authoritative for behavior — including idempotency, dry-run requirements, and the error taxonomy.
 - Destructive and mutating CLI commands must support `--dry-run`. Never remove `@planfix_bot` or technical accounts without `--force`.
 - Per user global config: use `.venv` for Python virtualenvs.
+
+
+## Managed accounts and watcher
+
+See `docs/accounts.md` for account registration/lifecycle, role pools, immutable
+request assignments, shared HTTP/MCP profile operations and event collection.
+Account configuration updates share a native interprocess lock and atomic
+writer, including access-rule edits. Service configuration changes require
+restart. A standalone watcher stops on config changes. Journal reads validate
+current account enablement and the captured READ policy fingerprint. Retired
+account IDs remain reserved to preserve operation ownership.
+
+Key v0.13.0 additions:
+- **Anti-ban safety & onboarding**: `telegram.invite_only` rejects non-reserve human adds and disables `contacts.ImportContacts`; `reserve_admins` are promoted with `add_admins=True` (`groups backfill-admins` reconciles existing groups); `missing_invitees` surfaces as `MemberPrivacyError`; `AccountSafetyError` (`PEER_FLOOD`, frozen, banned, revoked) quarantines accounts in SQLite and aborts bulk batches; `Pacer` + `RateGateStore` enforce jitter, hourly/daily limits, and delayed Planfix `/task` cleanup; `TelethonSessionManager` acquires `<session>.lock` (`FileLock`) with `flood_sleep_threshold=0`; multi-account `/health` probes passively.
+- **Expanded domains (73 MCP tools)**: `bots` (`add` with `is_bot` verification + `StartBotRequest`/`InviteToChannelRequest` + optional granular admin promotion, `bind` command send + reply inspection + optional cleanup), `groups backfill-bots`, `invites` (`primary|create|list --admin/--all-admins|importers|edit|revoke|delete-revoked|check|join|requests|approve|decline|handle-all-requests`), `contacts` (`list|add|delete` by `@username`/user ID only), `topics` (`list|edit|pin|delete|toggle-general`), `chats` (`edit-about|leave|settings` incl. `participants_hidden`/`antispam`/`join_to_send`/`join_request`/`forum_enabled`|`default-rights`|`archive`|`admin-log`|`set-ttl`), `members` (`promote|demote|restrict|unban` with granular `ChatAdminRights` and protected-account `--force` guard), and `folders unread` across CLI/HTTP/MCP.
+- **Zero-spam watcher & templates**: `mode: failover|multi_active` with cross-account dedup, `events.Raw` zero-RPC pipeline, `silence_probe_seconds`, event-driven `FolderMembershipCache` invalidation, SQLite v2 + optional FTS5 + consumer `ack`, SSE `GET /watcher/stream`, transactional HMAC webhook outbox, offline CLI `watcher events`, and schema-validated templates at `docs/config.safe-2account.example.yml` and `docs/config.safe-multiaccount.example.yml`.

@@ -124,6 +124,8 @@ async def test_downloaded_file_is_not_world_readable(tmp_path: Any) -> None:
         ),
     )
 
+    if os.name == "nt":
+        pytest.skip("POSIX file mode bits are not enforced on Windows")
     mode = stat.S_IMODE(os.stat(dest).st_mode)
     assert mode & (stat.S_IRGRP | stat.S_IROTH) == 0
 
@@ -451,7 +453,8 @@ def test_claim_path_hands_racing_callers_distinct_names(tmp_path: Any) -> None:
     }
     for path in claimed:
         assert os.path.exists(path)
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
 async def test_download_out_path_collision_gets_free_name(tmp_path: Any) -> None:

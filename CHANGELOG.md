@@ -1,11 +1,26 @@
 # Changelog
 
 
-## Unreleased
+## v0.13.0 - 2026-12-02
 
 ### Features
 
-- folders: Add read-only `folders unread` CLI command
+- accounts: Add concurrent multi-account runtime (`--account` / `X-Telegram-Account` / `account_id`), local management (`accounts list|add|enable|disable|remove|set-default|assign-role|unassign-role`), and offline staged imports (`telethon`, `pyrogram`, `tdata`, `auth-key`)
+- roles: Add ordered role pools (`--role` / `X-Telegram-Role` / `role`) with failover, sticky write assignment, and snapshot-hashed bulk idempotency
+- profile: Add `profile get`, `profile set-username`, and `dialogs recent` across CLI, HTTP, and MCP
+- safety: Add `telegram.invite_only`, `add_admins=True` for `reserve_admins`, `groups backfill-admins`, `missing_invitees` detection, jittered pacing and hourly/daily budgets, `AccountSafetyError` quarantine, interprocess `<session>.lock`, passive multi-account `/health`, and delayed Planfix cleanup
+- domains: Add `bots` (`add`, `bind`), `groups backfill-bots`, `members promote` (granular `ChatAdminRights`), `invites` (`primary`, `create`, `list --admin/--all-admins`, `importers`, `edit`, `revoke`, `delete-revoked`, `check`, `join`, `requests`, `approve`/`decline`, `handle-all-requests`), `contacts` (`@username`/user ID only), `topics` (`list|edit|pin|delete|toggle-general`), `chats` (`edit-about|leave|settings` with `participants_hidden`/`antispam`/`join_to_send`/`join_request`/`forum_enabled`|`default-rights`|`archive`|`admin-log`|`set-ttl`), HTTP/MCP `folders unread`, and `members demote|restrict|unban` with protected-account guards (73 MCP tools total)
+- watcher: Add zero-spam continuous event collector (`failover` and `multi_active`), `events.Raw` pipeline, `silence_probe_seconds`, SQLite v2 + FTS5 + `watcher ack`, SSE `/watcher/stream`, transactional HMAC webhook outbox, offline CLI `watcher events`, and MCP watcher tools
+- folders: Add read-only `folders unread` command across CLI, HTTP, and MCP
+
+### Documentation
+
+- Add `docs/accounts.md`, `docs/config.safe-2account.example.yml`, and `docs/config.safe-multiaccount.example.yml`
+- Update `README.md`, `CLAUDE.md`, and `skills/telegram-assistant/SKILL.md`
+
+### Testing & CI
+
+- Expand `.github/workflows/ci.yml` with `ubuntu-latest` + `windows-latest` matrix (`.[dev,tdata]`) and `docker-smoke` job
 
 ## v0.12.1 - 2026-11-25
 

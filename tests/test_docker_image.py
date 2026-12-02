@@ -12,6 +12,7 @@ it needs the Docker daemon. The assertions here keep the Dockerfile and
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
@@ -95,8 +96,9 @@ def test_compose_mounts_data_and_publishes_8085() -> None:
 
 def test_smoke_script_is_present_and_executable() -> None:
     assert SMOKE_SCRIPT.exists(), "smoke script must exist for manual verification"
-    mode = SMOKE_SCRIPT.stat().st_mode
-    assert mode & stat.S_IXUSR, "smoke script must be executable"
+    if os.name != "nt":
+        mode = SMOKE_SCRIPT.stat().st_mode
+        assert mode & stat.S_IXUSR, "smoke script must be executable"
 
 
 def test_smoke_script_checks_ffmpeg_binaries() -> None:
@@ -133,6 +135,11 @@ def test_dockerfile_parses_with_docker_buildx_check() -> None:
         timeout=120,
     )
     if result.returncode != 0:
+        if (
+            "unknown flag: --check" in result.stderr
+            or "is not a docker command" in result.stderr
+        ):
+            pytest.skip("docker CLI on this host does not support 'buildx build --check'")
         pytest.fail(
             "docker buildx build --check failed:\n"
             f"stdout:\n{result.stdout}\n"

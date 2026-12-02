@@ -30,6 +30,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from telegram_assistant.persistence.account_scope import account_cache_path
 from telegram_assistant.persistence.schema import bootstrap, connect
 
 # The map shape the authorizer works with: folder id -> (folder title, bare
@@ -45,8 +46,8 @@ PAYLOAD_VERSION = 2
 class FolderMembershipCache:
     """Thin SQLite-backed store for the folder-membership map."""
 
-    def __init__(self, database_path: Path) -> None:
-        self._database_path = Path(database_path)
+    def __init__(self, database_path: Path, *, account_id: str = 'default') -> None:
+        self._database_path = account_cache_path(database_path, account_id)
         # Belt-and-suspenders in-process lock, mirroring OperationStore: SQLite
         # handles cross-process safety, this keeps test threads from racing.
         self._lock = threading.RLock()
@@ -134,7 +135,7 @@ class FolderMembershipCache:
                 row = conn.execute(
                     "SELECT fetched_at FROM folder_membership_cache WHERE id = 1"
                 ).fetchone()
-                if row is not None and float(row["fetched_at"]) > float(not_after):
+                if row is not None and float(row["fetched_at"]) >= float(not_after):
                     conn.execute("COMMIT")
                     return False
             conn.execute(

@@ -13,15 +13,36 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from pydantic import BaseModel, model_validator
 
 from telegram_assistant.access import AccessDenied
-from telegram_assistant.chats import ChatInspectBackend, inspect_chat
+from telegram_assistant.chats import (
+    ChatInspectBackend,
+    ChatManageBackend,
+    ChatTtlBackend,
+    SetTtlRequest,
+    edit_chat_about,
+    get_admin_log,
+    inspect_chat,
+    leave_chat,
+    parse_ttl,
+    set_chat_archived,
+    set_chat_settings,
+    set_chat_ttl,
+    set_default_banned_rights,
+)
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.http_api.access import build_authorizer, translate_access_error
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.http_api.messages import _translate_flood_wait
 from telegram_assistant.http_api.topics import _resolve_chat_id_generic
+from telegram_assistant.messages.pacing import Pacer
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 #: Why a remote caller may not ask for the serialized Telethon objects. The
@@ -63,6 +84,155 @@ def _folder_backend_optional(request: Request) -> FolderBackend | None:
     if factory is None:
         return None
     return factory(request)
+
+
+def _chat_manage_backend_or_503(request: Request) -> ChatManageBackend:
+    factory = getattr(request.app.state, "chat_manage_backend_factory", None)
+    if factory is not None:
+        backend = factory(request)
+        if backend is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telegram chat-manage backend is not available",
+            )
+        return backend
+    manager = getattr(request.app.state, "session_manager", None)
+    client = getattr(manager, "_client", None) if manager is not None else None
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram chat-manage backend is not configured (session may be unauthorized)",
+        )
+    from telegram_assistant.chats.telethon_backend import TelethonChatManageBackend
+
+    return TelethonChatManageBackend(client)
+
+
+def _chat_ttl_backend_or_503(request: Request) -> ChatTtlBackend:
+    factory = getattr(request.app.state, "chat_ttl_backend_factory", None)
+    if factory is not None:
+        backend = factory(request)
+        if backend is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telegram chat-TTL backend is not available",
+            )
+        return backend
+    manager = getattr(request.app.state, "session_manager", None)
+    client = getattr(manager, "_client", None) if manager is not None else None
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram chat-TTL backend is not configured (session may be unauthorized)",
+        )
+    from telegram_assistant.chats.telethon_backend import TelethonChatTtlBackend
+
+    return TelethonChatTtlBackend(client)
+
+
+def _build_ttl_pacer(request: Request) -> Pacer | None:
+    config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    if tg is None:
+        return None
+    interval = float(getattr(tg, "ttl_min_interval_seconds", 0.0) or 0.0)
+    if interval <= 0.0:
+        return None
+    max_wait = float(getattr(tg, "ttl_max_flood_wait_seconds", 3600.0) or 3600.0)
+    retries = int(getattr(tg, "ttl_max_flood_wait_retries", 5) or 5)
+    jitter_ratio = float(getattr(tg, "pacing_jitter_ratio", 0.0) or 0.0)
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    return Pacer(
+        rate_gate,
+        min_interval_seconds=interval,
+        max_flood_wait_seconds=max_wait,
+        max_flood_wait_retries=retries,
+        jitter_ratio=jitter_ratio,
+    )
+
+
+class _ChatTargetBody(BaseModel):
+    chat_id: int | None = None
+    telegram_chat_id: int | None = None
+    chat_name: str | None = None
+    entity: str | int | None = None
+    folder_name: str | None = None
+    folder_id: int | None = None
+    dry_run: bool = False
+
+    @property
+    def effective_chat_id(self) -> int | None:
+        return self.telegram_chat_id if self.telegram_chat_id is not None else self.chat_id
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> _ChatTargetBody:
+        if (
+            self.chat_id is not None
+            and self.telegram_chat_id is not None
+            and self.chat_id != self.telegram_chat_id
+        ):
+            raise ValueError("provide either chat_id or telegram_chat_id, not both")
+        refs = sum(
+            [
+                self.effective_chat_id is not None,
+                self.chat_name is not None,
+                self.entity is not None,
+            ]
+        )
+        if refs != 1:
+            raise ValueError("provide exactly one of chat_id, chat_name, or entity")
+        if self.chat_name is not None and self.folder_name is None:
+            raise ValueError("chat_name requires folder_name")
+        return self
+
+
+class ChatAboutBody(_ChatTargetBody):
+    about: str = ""
+
+
+class ChatLeaveBody(_ChatTargetBody):
+    pass
+
+
+class ChatSettingsBody(_ChatTargetBody):
+    slowmode_seconds: int | None = None
+    noforwards: bool | None = None
+    hidden_prehistory: bool | None = None
+    participants_hidden: bool | None = None
+    antispam: bool | None = None
+    join_to_send: bool | None = None
+    join_request: bool | None = None
+    forum_enabled: bool | None = None
+
+
+class ChatDefaultRightsBody(_ChatTargetBody):
+    allow_send_messages: bool | None = None
+    allow_send_media: bool | None = None
+    allow_send_stickers: bool | None = None
+    allow_send_gifs: bool | None = None
+    allow_send_games: bool | None = None
+    allow_send_inline: bool | None = None
+    allow_embed_links: bool | None = None
+    allow_send_polls: bool | None = None
+    allow_change_info: bool | None = None
+    allow_invite_users: bool | None = None
+    allow_pin_messages: bool | None = None
+    allow_manage_topics: bool | None = None
+    allow_send_photos: bool | None = None
+    allow_send_videos: bool | None = None
+    allow_send_audios: bool | None = None
+    allow_send_docs: bool | None = None
+    allow_send_voices: bool | None = None
+    allow_send_roundvideos: bool | None = None
+    allow_send_plain: bool | None = None
+
+
+class ChatArchiveBody(_ChatTargetBody):
+    archived: bool = True
+
+
+class ChatTtlBody(_ChatTargetBody):
+    ttl: str | int
 
 
 def validate_chat_inspect_args(
@@ -208,11 +378,343 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
         except FloodWaitError as exc:
             raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
+
+    @router.post("/chats/about")
+    async def chats_about(body: ChatAboutBody, request: Request) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await edit_chat_about(
+                resolved_chat_id,
+                body.about,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/leave")
+    async def chats_leave(body: ChatLeaveBody, request: Request) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await leave_chat(
+                resolved_chat_id,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/settings")
+    async def chats_settings(
+        body: ChatSettingsBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_chat_settings(
+                resolved_chat_id,
+                backend=backend,
+                slowmode_seconds=body.slowmode_seconds,
+                noforwards=body.noforwards,
+                hidden_prehistory=body.hidden_prehistory,
+                participants_hidden=body.participants_hidden,
+                antispam=body.antispam,
+                join_to_send=body.join_to_send,
+                join_request=body.join_request,
+                forum_enabled=body.forum_enabled,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/default-rights")
+    async def chats_default_rights(
+        body: ChatDefaultRightsBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_default_banned_rights(
+                resolved_chat_id,
+                backend=backend,
+                allow_send_messages=body.allow_send_messages,
+                allow_send_media=body.allow_send_media,
+                allow_send_stickers=body.allow_send_stickers,
+                allow_send_gifs=body.allow_send_gifs,
+                allow_send_games=body.allow_send_games,
+                allow_send_inline=body.allow_send_inline,
+                allow_embed_links=body.allow_embed_links,
+                allow_send_polls=body.allow_send_polls,
+                allow_change_info=body.allow_change_info,
+                allow_invite_users=body.allow_invite_users,
+                allow_pin_messages=body.allow_pin_messages,
+                allow_manage_topics=body.allow_manage_topics,
+                allow_send_photos=body.allow_send_photos,
+                allow_send_videos=body.allow_send_videos,
+                allow_send_audios=body.allow_send_audios,
+                allow_send_docs=body.allow_send_docs,
+                allow_send_voices=body.allow_send_voices,
+                allow_send_roundvideos=body.allow_send_roundvideos,
+                allow_send_plain=body.allow_send_plain,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.post("/chats/archive")
+    async def chats_archive(
+        body: ChatArchiveBody, request: Request
+    ) -> dict[str, Any]:
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_chat_archived(
+                resolved_chat_id,
+                backend=backend,
+                archived=body.archived,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result if isinstance(result, dict) else result.to_dict()
+
+    @router.get("/chats/admin-log")
+    async def chats_admin_log(
+        request: Request,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        query: str = "",
+        limit: int = Query(50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        if (
+            chat_id is not None
+            and telegram_chat_id is not None
+            and chat_id != telegram_chat_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="provide either chat_id or telegram_chat_id, not both",
+            )
+        eff_chat_id = telegram_chat_id if telegram_chat_id is not None else chat_id
+        try:
+            validate_chat_inspect_args(
+                chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                raw=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        backend = _chat_manage_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=eff_chat_id,
+            chat_name=chat_name,
+            entity=entity,
+            folder_name=folder_name,
+            folder_id=folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await get_admin_log(
+                resolved_chat_id,
+                backend=backend,
+                query=query,
+                limit=limit,
+                authorizer=authorizer,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result.to_dict()
+
+    @router.post("/chats/ttl")
+    async def chats_ttl(body: ChatTtlBody, request: Request) -> dict[str, Any]:
+        try:
+            period = (
+                int(body.ttl)
+                if isinstance(body.ttl, int) and not isinstance(body.ttl, bool)
+                else parse_ttl(str(body.ttl))
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        backend = _chat_ttl_backend_or_503(request)
+        resolved_chat_id = await _resolve_chat_id_generic(
+            telegram_chat_id=body.effective_chat_id,
+            chat_name=body.chat_name,
+            entity=body.entity,
+            folder_name=body.folder_name,
+            folder_id=body.folder_id,
+            request=request,
+        )
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
+        try:
+            result = await set_chat_ttl(
+                backend=backend,
+                request=SetTtlRequest(
+                    telegram_chat_id=resolved_chat_id,
+                    period=period,
+                    chat_name=body.chat_name or (str(body.entity) if body.entity is not None else None),
+                ),
+                authorizer=authorizer,
+                pacer=_build_ttl_pacer(request),
+                dry_run=body.dry_run,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(_annotate_retry_after(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+        return result.to_dict()
 
     return router

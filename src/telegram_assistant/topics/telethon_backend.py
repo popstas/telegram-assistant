@@ -13,7 +13,7 @@ from typing import Any
 
 from telegram_assistant.telegram_client.errors import (
     is_topic_not_modified,
-    translate_flood_wait,
+    translate_rpc_error,
 )
 from telegram_assistant.topics.service import TopicSummary
 
@@ -86,7 +86,7 @@ class TelethonTopicBackend:
                 kwargs["random_id"] = secrets.randbits(63)
             result = await self._client(request_cls(**kwargs))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return _extract_topic_id(result)
 
     async def send_message(
@@ -98,7 +98,7 @@ class TelethonTopicBackend:
         try:
             sent = await self._client.send_message(chat_id, text, **kwargs)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return int(getattr(sent, "id", 0))
 
     async def get_recent_messages(
@@ -128,7 +128,7 @@ class TelethonTopicBackend:
                     }
                 )
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
         return out
 
     async def delete_messages(
@@ -141,90 +141,170 @@ class TelethonTopicBackend:
             channel = await self._client.get_input_entity(chat_id)
             await self._client.delete_messages(channel, ids)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
+
+    async def _edit_forum_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        fields: dict[str, Any],
+        ignore_not_modified: bool = True,
+    ) -> None:
+        try:
+            request_cls = _import_forum_request("EditForumTopicRequest")
+            peer = await self._client.get_input_entity(chat_id)
+            params = inspect.signature(request_cls).parameters
+            has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            kwargs: dict[str, Any] = {
+                **_peer_kwarg(request_cls, peer),
+                "topic_id": topic_id,
+            }
+            for key, value in fields.items():
+                if has_var_kw or key in params:
+                    kwargs[key] = value
+            await self._client(request_cls(**kwargs))
+        except Exception as exc:
+            if ignore_not_modified and is_topic_not_modified(exc):
+                return
+            raise translate_rpc_error(exc) from exc
 
     async def close_topic(self, *, chat_id: int, topic_id: int) -> None:
-        try:
-            request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
-            kwargs: dict[str, Any] = {
-                **_peer_kwarg(request_cls, peer),
-                "topic_id": topic_id,
-                "closed": True,
-            }
-            await self._client(request_cls(**kwargs))
-        except Exception as exc:
-            if is_topic_not_modified(exc):
-                # Topic is already closed — the desired state holds, so this is
-                # a successful no-op rather than an error.
-                return
-            raise translate_flood_wait(exc) from exc
+        await self._edit_forum_topic(
+            chat_id=chat_id, topic_id=topic_id, fields={"closed": True}
+        )
 
     async def open_topic(self, *, chat_id: int, topic_id: int) -> None:
-        try:
-            request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
-            kwargs: dict[str, Any] = {
-                **_peer_kwarg(request_cls, peer),
-                "topic_id": topic_id,
-                "closed": False,
-            }
-            await self._client(request_cls(**kwargs))
-        except Exception as exc:
-            if is_topic_not_modified(exc):
-                # Topic is already open — the desired state holds, so this is
-                # a successful no-op rather than an error.
-                return
-            raise translate_flood_wait(exc) from exc
+        await self._edit_forum_topic(
+            chat_id=chat_id, topic_id=topic_id, fields={"closed": False}
+        )
 
-    async def rename_topic(self, *, chat_id: int, topic_id: int, title: str) -> None:
-        try:
-            request_cls = _import_forum_request("EditForumTopicRequest")
-            peer = await self._client.get_input_entity(chat_id)
-            kwargs: dict[str, Any] = {
-                **_peer_kwarg(request_cls, peer),
-                "topic_id": topic_id,
-                "title": title,
-            }
-            await self._client(request_cls(**kwargs))
-        except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+    async def rename_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str,
+        icon_emoji_id: int | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"title": title}
+        if icon_emoji_id is not None:
+            fields["icon_emoji_id"] = icon_emoji_id
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=topic_id,
+            fields=fields,
+            ignore_not_modified=False,
+        )
 
-    async def list_topics(self, *, chat_id: int) -> list[TopicSummary]:
+    async def set_general_topic_hidden(self, *, chat_id: int, hidden: bool) -> None:
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=1,
+            fields={"hidden": hidden},
+        )
+
+    async def edit_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str | None = None,
+        icon_emoji_id: int | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {}
+        if title is not None:
+            fields["title"] = title
+        if icon_emoji_id is not None:
+            fields["icon_emoji_id"] = icon_emoji_id
+        if closed is not None:
+            fields["closed"] = closed
+        if hidden is not None:
+            fields["hidden"] = hidden
+        await self._edit_forum_topic(
+            chat_id=chat_id,
+            topic_id=topic_id,
+            fields=fields,
+        )
+
+    async def list_topics(
+        self,
+        *,
+        chat_id: int,
+        query: str | None = None,
+        limit: int | None = None,
+    ) -> list[TopicSummary]:
         try:
             request_cls = _import_forum_request("GetForumTopicsRequest")
             peer = await self._client.get_input_entity(chat_id)
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
+            raise translate_rpc_error(exc) from exc
+        params = inspect.signature(request_cls).parameters
         page_size = 100
         offset_date: Any = None
         offset_id = 0
         offset_topic = 0
         out: list[TopicSummary] = []
-        # Paginate until Telegram returns fewer than ``page_size`` items.
-        # Without this, long-lived Planfix groups with >100 topics would
-        # silently truncate the list and resolve-by-name lookups would
-        # raise spurious TopicNotFoundError.
+        # Paginate until Telegram returns fewer than ``batch_limit`` items or
+        # the caller's ``limit`` is satisfied. Without pagination, long-lived
+        # Planfix groups with >100 topics would silently truncate the list.
         while True:
+            batch_limit = (
+                min(page_size, limit - len(out))
+                if limit is not None
+                else page_size
+            )
+            if batch_limit <= 0:
+                break
             kwargs: dict[str, Any] = {
                 **_peer_kwarg(request_cls, peer),
                 "offset_date": offset_date,
                 "offset_id": offset_id,
                 "offset_topic": offset_topic,
-                "limit": page_size,
+                "limit": batch_limit,
             }
+            if query is not None and "q" in params:
+                kwargs["q"] = query
             try:
                 result = await self._client(request_cls(**kwargs))
             except Exception as exc:
-                raise translate_flood_wait(exc) from exc
+                raise translate_rpc_error(exc) from exc
             page = list(getattr(result, "topics", None) or [])
             for topic in page:
                 topic_id = getattr(topic, "id", None)
                 title = getattr(topic, "title", None)
                 closed = bool(getattr(topic, "closed", False))
+                pinned = bool(getattr(topic, "pinned", False))
+                hidden = bool(getattr(topic, "hidden", False))
+                icon_color = getattr(topic, "icon_color", None)
+                icon_emoji_id = getattr(topic, "icon_emoji_id", None)
+                unread_count = int(getattr(topic, "unread_count", 0) or 0)
                 if isinstance(topic_id, int) and isinstance(title, str):
-                    out.append(TopicSummary(topic_id=topic_id, title=title, closed=closed))
-            if len(page) < page_size:
+                    out.append(
+                        TopicSummary(
+                            topic_id=topic_id,
+                            title=title,
+                            closed=closed,
+                            pinned=pinned,
+                            hidden=hidden,
+                            icon_color=(
+                                int(icon_color) if icon_color is not None else None
+                            ),
+                            icon_emoji_id=(
+                                int(icon_emoji_id)
+                                if icon_emoji_id is not None
+                                else None
+                            ),
+                            unread_count=unread_count,
+                        )
+                    )
+            if limit is not None and len(out) >= limit:
+                return out[:limit]
+            if len(page) < batch_limit:
                 break
             last = page[-1]
             last_id = getattr(last, "id", None)
@@ -237,3 +317,36 @@ class TelethonTopicBackend:
             offset_id = int(top_message) if isinstance(top_message, int) else 0
             offset_date = getattr(last, "date", None)
         return out
+
+    async def pin_topic(self, *, chat_id: int, topic_id: int, pinned: bool) -> None:
+        try:
+            request_cls = _import_forum_request("UpdatePinnedForumTopicRequest")
+            peer = await self._client.get_input_entity(chat_id)
+            kwargs: dict[str, Any] = {
+                **_peer_kwarg(request_cls, peer),
+                "topic_id": topic_id,
+                "pinned": pinned,
+            }
+            await self._client(request_cls(**kwargs))
+        except Exception as exc:
+            if is_topic_not_modified(exc):
+                return
+            raise translate_rpc_error(exc) from exc
+
+    async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
+        try:
+            request_cls = _import_forum_request("DeleteTopicHistoryRequest")
+            peer = await self._client.get_input_entity(chat_id)
+            kwargs: dict[str, Any] = {
+                **_peer_kwarg(request_cls, peer),
+                "top_msg_id": topic_id,
+            }
+            # Telegram returns AffectedHistory with a non-zero offset when more
+            # chunks remain to be purged; loop until offset == 0 (capped).
+            for _ in range(100):
+                result = await self._client(request_cls(**kwargs))
+                offset = int(getattr(result, "offset", 0) or 0)
+                if offset <= 0:
+                    break
+        except Exception as exc:
+            raise translate_rpc_error(exc) from exc

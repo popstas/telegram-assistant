@@ -11,7 +11,9 @@ import contextlib
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+from filelock import FileLock
+
+SCHEMA_VERSION = 4
 
 _OPERATIONS_DDL = """
 CREATE TABLE IF NOT EXISTS operations (
@@ -104,7 +106,6 @@ def connect(database_path: Path) -> sqlite3.Connection:
         timeout=30.0,
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     # 30s busy timeout so CLI runs that briefly contend with the HTTP worker
     # for a write lock wait instead of erroring out with "database is locked".
@@ -116,18 +117,29 @@ def bootstrap(database_path: Path) -> None:
     """Create the persistence schema if it does not already exist."""
     # contextlib.closing ensures the connection is actually closed on exit;
     # sqlite3.Connection's own context manager only manages the transaction.
-    with contextlib.closing(connect(database_path)) as conn:
-        conn.execute("BEGIN")
-        conn.execute(_OPERATIONS_DDL)
-        conn.execute(_OPERATION_ITEMS_DDL)
-        conn.execute(_IDEMPOTENCY_INDEX_DDL)
-        conn.execute(_META_DDL)
-        conn.execute(_FOLDER_MEMBERSHIP_CACHE_DDL)
-        conn.execute(_RATE_GATE_DDL)
-        for stmt in _INDEXES:
-            conn.execute(stmt)
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
-        conn.execute("COMMIT")
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = str(database_path.resolve()) + ".bootstrap.lock"
+    with FileLock(lock_path, timeout=30, preserve_lock_file=True, fallback_to_soft=False):
+        with contextlib.closing(connect(database_path)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _bootstrap_schema(conn)
+
+
+def _bootstrap_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(_OPERATIONS_DDL)
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(operations)')}
+    if 'account_id' not in columns:
+        conn.execute("ALTER TABLE operations ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'")
+    conn.execute(_OPERATION_ITEMS_DDL)
+    conn.execute(_IDEMPOTENCY_INDEX_DDL)
+    conn.execute(_META_DDL)
+    conn.execute(_FOLDER_MEMBERSHIP_CACHE_DDL)
+    conn.execute(_RATE_GATE_DDL)
+    for stmt in _INDEXES:
+        conn.execute(stmt)
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+        ("schema_version", str(SCHEMA_VERSION)),
+    )
+    conn.execute("COMMIT")

@@ -584,7 +584,7 @@ def test_operations_retry_dry_run_pending_no_items_is_noop(
 @pytest.mark.parametrize(
     "command",
     [
-        ("auth",),
+        ("accounts", "list"),
         ("health",),
         ("folders", "inspect"),
         ("operations", "status"),

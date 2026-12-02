@@ -14,7 +14,10 @@ completed call returns the saved result without touching Telegram.
 
 from __future__ import annotations
 
+import inspect
+import json
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -28,7 +31,15 @@ from telegram_assistant.folders.service import (
     resolve_folder,
 )
 from telegram_assistant.groups.answers import answer, normalize_lang
-from telegram_assistant.members.service import looks_like_phone, normalize_phone
+from telegram_assistant.members.listing import NON_MEMBER_ROLES, MemberListBackend
+from telegram_assistant.members.service import (
+    MemberAlreadyPresentError,
+    looks_like_phone,
+    normalize_phone,
+    normalize_user_ref,
+)
+from telegram_assistant.messages.pacing import Pacer, SleepFn, sleep_step
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
     OperationRecord,
@@ -36,6 +47,14 @@ from telegram_assistant.persistence.models import (
 )
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.plugins import PluginRegistry
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    BudgetExceededError,
+    InviteOnlyViolationError,
+    PeerFloodAccountError,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 logger = logging.getLogger(__name__)
@@ -135,6 +154,7 @@ class GroupCreateRequest:
     skip_folder: bool = False
     lang: str | None = None
     telegram_id: int | str | None = None
+    invite_only: bool | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -160,6 +180,7 @@ class GroupCreateRequest:
             "skip_folder": self.skip_folder,
             "lang": self.lang,
             "telegram_id": self.telegram_id,
+            "invite_only": self.invite_only,
         }
 
 
@@ -447,6 +468,168 @@ def _resolve_client_telegram_id(value: int | str | None) -> str | None:
     return str(numeric)
 
 
+def _safe_normalize_user(value: str) -> str | None:
+    try:
+        return normalize_user_ref(value).value
+    except ValueError:
+        return None
+
+
+def _is_invite_only(request: GroupCreateRequest, config: TelegramConfig) -> bool:
+    if request.invite_only is not None:
+        return bool(request.invite_only)
+    return bool(getattr(config, "invite_only", False))
+
+
+def _validate_invite_only(
+    *,
+    request: GroupCreateRequest,
+    config: TelegramConfig,
+    plugins: PluginRegistry,
+) -> bool:
+    """Enforce Handoff §1 ``invite_only`` rules before touching Telegram.
+
+    Returns ``True`` when ``invite_only`` is active and the request passes
+    validation, ``False`` when ``invite_only`` is inactive. Raises
+    :class:`InviteOnlyViolationError` (a ``ValueError`` subclass) when any
+    non-reserve human ``members``, ``managers``, ``admins``, ``contacts``, or
+    ``telegram_id`` is present.
+    """
+    if not _is_invite_only(request, config):
+        return False
+
+    allowed: set[str] = set()
+    allowed_sources: list[str] = [
+        *config.reserve_admins,
+        *config.reserve_members,
+        *plugins.protected_accounts(),
+    ]
+    if request.reserve_admins is not None:
+        allowed_sources.extend(request.reserve_admins)
+    if request.reserve_members is not None:
+        allowed_sources.extend(request.reserve_members)
+    for item in _drop_blank(allowed_sources):
+        norm = _safe_normalize_user(item)
+        if norm is not None:
+            allowed.add(norm)
+
+    violations: list[str] = []
+    if request.contacts:
+        violations.append(
+            f"contacts ({len(request.contacts)} phone contact(s); "
+            "contacts.ImportContacts is disabled in invite_only mode)"
+        )
+    if _resolve_client_telegram_id(request.telegram_id) is not None:
+        violations.append(f"telegram_id={request.telegram_id!r}")
+
+    for field_name, entries in (
+        ("members", request.members),
+        ("managers", request.managers),
+        ("admins", request.admins),
+    ):
+        disallowed: list[str] = []
+        for entry in _drop_blank(entries):
+            norm = _safe_normalize_user(entry)
+            if norm is None or norm not in allowed:
+                disallowed.append(entry)
+        if disallowed:
+            violations.append(f"{field_name}={disallowed!r}")
+
+    if violations:
+        raise InviteOnlyViolationError(
+            "invite_only mode is enabled: refusing to programmatically add human "
+            f"participants ({'; '.join(violations)}). Only configured reserve "
+            "accounts and bots may be added; invite people via the group's invite link."
+        )
+    return True
+
+
+async def _call_promote_admin(
+    backend: Any,
+    *,
+    chat_id: int,
+    user: str,
+    add_admins: bool = False,
+    rank: str = "admin",
+) -> None:
+    """Invoke ``backend.promote_admin``, passing optional kwargs only if supported."""
+    params = inspect.signature(backend.promote_admin).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {"chat_id": chat_id, "user": user}
+    if accepts_varkw or "add_admins" in params:
+        kwargs["add_admins"] = add_admins
+    if accepts_varkw or "rank" in params:
+        kwargs["rank"] = rank
+    await backend.promote_admin(**kwargs)
+
+
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    chat_id: int | None = None,
+    operation_id: str | None = None,
+    operation: str = "groups",
+) -> None:
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine for account=%s reason=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "chat_id": chat_id,
+                    "operation_id": operation_id,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert for account=%s code=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
+
+
 async def _execute_create(
     *,
     backend: GroupBackend,
@@ -454,41 +637,71 @@ async def _execute_create(
     request: GroupCreateRequest,
     config: TelegramConfig,
     plugins: PluginRegistry,
+    pacer: Pacer | None = None,
+    account_id: str | None = None,
+    sleep: SleepFn | None = None,
 ) -> GroupCreateResult:
+    invite_only = _validate_invite_only(
+        request=request, config=config, plugins=plugins
+    )
+
     enable_topics = (
         request.enable_topics
         if request.enable_topics is not None
         else config.defaults.enable_topics
     )
     create_link = (
-        request.create_invite_link
-        if request.create_invite_link is not None
-        else config.defaults.create_invite_link
+        True
+        if invite_only
+        else (
+            request.create_invite_link
+            if request.create_invite_link is not None
+            else config.defaults.create_invite_link
+        )
     )
+
+    step_delay = float(getattr(config, "group_create_step_delay_seconds", 0.0) or 0.0)
+    jitter_ratio = float(getattr(config, "pacing_jitter_ratio", 0.0) or 0.0)
+
+    async def _step_pause() -> None:
+        if step_delay > 0.0:
+            await sleep_step(step_delay, jitter_ratio, sleep=sleep)
 
     # Normalise contact phones up front: a malformed phone is bad input, so it
     # must abort before any supergroup is created (not leave a half-built chat).
-    normalized_contacts: list[tuple[str, str]] = [
-        (normalize_phone(c.phone), c.name) for c in request.contacts
-    ]
+    normalized_contacts: list[tuple[str, str]] = (
+        []
+        if invite_only
+        else [(normalize_phone(c.phone), c.name) for c in request.contacts]
+    )
 
     # A plugin-provided postfix is a presentation concern only: it lands on the
     # Telegram title but never enters the idempotency key (keyed on raw
     # request.title), so replays of the same external_ref still match.
     effective_title = f"{request.title}{plugins.title_postfix()}"
 
-    chat_id = await backend.create_supergroup(
-        title=effective_title,
-        about=request.about,
-        enable_topics=enable_topics,
-    )
+    async def _do_create_supergroup() -> int:
+        return await backend.create_supergroup(
+            title=effective_title,
+            about=request.about,
+            enable_topics=enable_topics,
+        )
+
+    if pacer is not None:
+        chat_id = await pacer.run(
+            f"group_create:{account_id or 'default'}",
+            _do_create_supergroup,
+        )
+    else:
+        chat_id = await _do_create_supergroup()
 
     skipped: list[dict[str, Any]] = []
 
     # Open up default member permissions right after creation so ordinary
     # members can create topics and pin messages. Best-effort: a FLOOD_WAIT
-    # still surfaces as needs_review, but any other failure must not abort the
-    # create (the chat already exists).
+    # or account safety error still surfaces, while any other failure must not
+    # abort the create (the chat already exists).
+    await _step_pause()
     perms = config.defaults.default_member_permissions
     try:
         await backend.set_default_permissions(
@@ -496,7 +709,7 @@ async def _execute_create(
             allow_create_topics=perms.create_topics,
             allow_pin_messages=perms.pin_messages,
         )
-    except FloodWaitError:
+    except (FloodWaitError, AccountSafetyError):
         raise
     except Exception as exc:
         logger.warning(
@@ -509,15 +722,15 @@ async def _execute_create(
         )
 
     if enable_topics:
+        await _step_pause()
         layout = request.topics_layout or config.defaults.topics_layout
         try:
             await backend.set_topics_layout(
                 chat_id=chat_id, tabs=_layout_to_tabs(layout)
             )
-        except FloodWaitError:
-            # FLOOD_WAIT on a soft-preference call still means Telegram is
-            # throttling this account — let the caller promote it to
-            # needs_review like every other in-flight throttle.
+        except (FloodWaitError, AccountSafetyError):
+            # FLOOD_WAIT or account safety error on a soft-preference call must
+            # not be swallowed.
             raise
         except Exception as exc:
             # The chat is already created and the layout default is a soft
@@ -541,43 +754,42 @@ async def _execute_create(
         skip=request.skip_reserve,
     )
 
-    # Import phone+name contacts before population. A successful import caches
-    # the user and yields a numeric id, which is folded into the member list so
-    # the normal add loop adds them. A phone with no Telegram account (or an
-    # import error) is recorded and skipped — the group still gets created.
+    # Import phone+name contacts before population. Disabled in invite_only mode.
     contacts_imported: list[dict[str, Any]] = []
     contact_user_ids: list[str] = []
-    for phone, name in normalized_contacts:
-        record: dict[str, Any] = {"phone": phone, "name": name, "user_id": None}
-        try:
-            user_id = await backend.import_contact(
-                phone=phone, first_name=name, last_name=""
-            )
-        except FloodWaitError:
-            raise
-        except Exception as exc:
-            record["status"] = "error"
-            record["reason"] = str(exc)
+    if not invite_only:
+        for phone, name in normalized_contacts:
+            await _step_pause()
+            record: dict[str, Any] = {"phone": phone, "name": name, "user_id": None}
+            try:
+                user_id = await backend.import_contact(
+                    phone=phone, first_name=name, last_name=""
+                )
+            except (FloodWaitError, AccountSafetyError):
+                raise
+            except Exception as exc:
+                record["status"] = "error"
+                record["reason"] = str(exc)
+                contacts_imported.append(record)
+                skipped.append(
+                    {"step": "import_contact", "phone": phone, "reason": str(exc)}
+                )
+                continue
+            if user_id is None:
+                record["status"] = "no_account"
+                contacts_imported.append(record)
+                skipped.append(
+                    {
+                        "step": "import_contact",
+                        "phone": phone,
+                        "reason": "no_telegram_account",
+                    }
+                )
+                continue
+            record["status"] = "imported"
+            record["user_id"] = user_id
             contacts_imported.append(record)
-            skipped.append(
-                {"step": "import_contact", "phone": phone, "reason": str(exc)}
-            )
-            continue
-        if user_id is None:
-            record["status"] = "no_account"
-            contacts_imported.append(record)
-            skipped.append(
-                {
-                    "step": "import_contact",
-                    "phone": phone,
-                    "reason": "no_telegram_account",
-                }
-            )
-            continue
-        record["status"] = "imported"
-        record["user_id"] = user_id
-        contacts_imported.append(record)
-        contact_user_ids.append(str(user_id))
+            contact_user_ids.append(str(user_id))
 
     # Resolve how the client member (``members[0]``) is connected. When it is a
     # phone-style reference the client cannot be added by phone alone:
@@ -638,13 +850,12 @@ async def _execute_create(
     )
     members_added: list[str] = []
     for user in all_members:
+        await _step_pause()
         try:
             await backend.add_member(chat_id=chat_id, user=user)
-        except FloodWaitError:
-            # FLOOD_WAIT during population must surface as needs_review (via
-            # the caller's broad handler), not get silently dropped into
-            # `skipped`. Recording it as "skipped" hides a transient throttle
-            # behind a successful-looking response.
+        except (FloodWaitError, AccountSafetyError):
+            # FLOOD_WAIT or account safety error during population must surface
+            # immediately rather than getting silently dropped into `skipped`.
             raise
         except Exception as exc:
             skipped.append(
@@ -662,6 +873,15 @@ async def _execute_create(
     ):
         answer_key = "group_created"
 
+    # Handoff §2: pool reserve admins receive ``add_admins=True`` so surviving
+    # pool accounts can appoint replacement admins if the group creator is
+    # frozen/banned. Regular human admins keep ``add_admins=False``.
+    reserve_admin_keys: set[str] = set()
+    for ra in _drop_blank(reserve_admins):
+        norm = _safe_normalize_user(ra)
+        if norm is not None:
+            reserve_admin_keys.add(norm)
+
     admins_promoted: list[str] = []
     for admin in _dedupe(_drop_blank([*request.admins, *reserve_admins])):
         if admin not in members_added:
@@ -671,9 +891,17 @@ async def _execute_create(
                 {"step": "promote_admin", "user": admin, "reason": "not_in_chat"}
             )
             continue
+        await _step_pause()
+        norm_admin = _safe_normalize_user(admin)
+        is_reserve_admin = norm_admin is not None and norm_admin in reserve_admin_keys
         try:
-            await backend.promote_admin(chat_id=chat_id, user=admin)
-        except FloodWaitError:
+            await _call_promote_admin(
+                backend,
+                chat_id=chat_id,
+                user=admin,
+                add_admins=is_reserve_admin,
+            )
+        except (FloodWaitError, AccountSafetyError):
             raise
         except Exception as exc:
             skipped.append(
@@ -684,9 +912,10 @@ async def _execute_create(
 
     invite_link: str | None = None
     if create_link:
+        await _step_pause()
         try:
             invite_link = await backend.create_invite_link(chat_id=chat_id)
-        except FloodWaitError:
+        except (FloodWaitError, AccountSafetyError):
             raise
         except Exception as exc:
             skipped.append(
@@ -696,6 +925,7 @@ async def _execute_create(
     folder_id: int | None = None
     folder_name: str | None = None
     if not request.skip_folder:
+        await _step_pause()
         target_folder_name, target_folder_id = destination_folder(
             config=config, request=request
         )
@@ -715,7 +945,7 @@ async def _execute_create(
                 folder_id=target_folder_id,
             )
             await folder_backend.add_chat_to_folder(snapshot.folder_id, chat_id)
-        except FolderPeerFailureError:
+        except (FolderPeerFailureError, AccountSafetyError):
             raise
         except FolderError as exc:
             raise FolderPeerFailureError(
@@ -771,6 +1001,11 @@ async def create_group(
     request: GroupCreateRequest,
     plugins: PluginRegistry | None = None,
     authorizer: Authorizer | None = None,
+    pacer: Pacer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    sleep: SleepFn | None = None,
 ) -> tuple[GroupCreateResult, OperationRecord]:
     """Create a group, or replay the saved result for the same idempotency key.
 
@@ -788,6 +1023,10 @@ async def create_group(
         plugins = PluginRegistry()
     if not request.title.strip() and request.external_ref is None:
         raise ValueError("group create requires external_ref or non-empty title")
+
+    # Enforce Handoff §1 invite_only rules up front — before opening an
+    # operation row or touching Telegram.
+    _validate_invite_only(request=request, config=config, plugins=plugins)
 
     # Validate contact phones up front: a malformed phone is bad input and must
     # fail before we create an operation row or touch Telegram.
@@ -832,6 +1071,17 @@ async def create_group(
                     saved_chat_id is not None
                     and await backend.chat_exists(chat_id=int(saved_chat_id))
                 )
+            except AccountSafetyError as exc:
+                await _record_safety_incident(
+                    exc,
+                    rate_gate=rate_gate,
+                    alert_sink=alert_sink,
+                    account_id=account_id,
+                    chat_id=int(saved_chat_id) if saved_chat_id is not None else None,
+                    operation_id=op.id,
+                    operation="create_group_replay_check",
+                )
+                raise
             except FloodWaitError as exc:
                 # A throttle during the existence check is ambiguous — we don't
                 # know whether the chat is gone. Surface needs_review rather than
@@ -886,7 +1136,28 @@ async def create_group(
             request=request,
             config=config,
             plugins=plugins,
+            pacer=pacer,
+            account_id=account_id,
+            sleep=sleep,
         )
+    except BudgetExceededError:
+        # Budget check fires before any Telegram RPC — drop the just-opened
+        # pending row so the caller can retry once the quota window opens.
+        store.delete_operation(operation_id)
+        raise
+    except AccountSafetyError as exc:
+        store.mark_needs_review(
+            operation_id, f"account safety error ({exc.code}) during group create: {exc}"
+        )
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            operation_id=operation_id,
+            operation="create_group",
+        )
+        raise
     except FolderPeerFailureError as exc:
         op = store.mark_needs_review(operation_id, str(exc))
         raise GroupCreateNeedsReview(str(exc)) from exc
@@ -987,6 +1258,7 @@ async def set_topics_layout(
     backend: GroupBackend,
     store: OperationStore,
     request: LayoutSetRequest,
+    authorizer: Authorizer | None = None,
 ) -> tuple[LayoutSetResult, OperationRecord]:
     """Set the topics layout for an existing forum chat, idempotently.
 
@@ -1000,6 +1272,9 @@ async def set_topics_layout(
         raise ValueError(
             f"set_topics_layout layout must be 'list' or 'tabs', got {request.layout!r}"
         )
+
+    if authorizer is not None:
+        await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
 
     key = idempotency.group_layout_set_key(
         telegram_chat_id=request.telegram_chat_id,
@@ -1055,11 +1330,14 @@ async def get_topics_layout(
     *,
     backend: GroupBackend,
     telegram_chat_id: int,
+    authorizer: Authorizer | None = None,
 ) -> TopicsLayout:
     """Return the current topics layout for ``telegram_chat_id``.
 
     Pure read — does not touch :class:`OperationStore`.
     """
+    if authorizer is not None:
+        await authorizer.require(telegram_chat_id, AccessLevel.READ)
     tabs = await backend.get_topics_layout(chat_id=telegram_chat_id)
     return _tabs_to_layout(bool(tabs))
 
@@ -1192,3 +1470,693 @@ async def rename_group(
     )
     op = store.complete_operation(operation_id, result.to_dict())
     return result, op
+
+
+# ---------------------------------------------------------------------------
+# Handoff §2: Backfill pool reserve admins across created groups
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BackfillReserveAdminsRequest:
+    """Input for :func:`backfill_reserve_admins`.
+
+    When ``chat_ids`` is ``None``, target chat IDs are read from completed
+    ``group_create`` rows in :class:`OperationStore`. When ``reserve_admins``
+    is ``None``, ``config.reserve_admins`` is used.
+    """
+
+    reserve_admins: Sequence[str] | None = None
+    chat_ids: Sequence[int] | None = None
+    dry_run: bool = False
+    step_delay_seconds: float | None = None
+    group_delay_seconds: float | None = None
+    jitter_ratio: float | None = None
+    rank: str = "admin"
+
+
+@dataclass(frozen=True)
+class BackfillGroupEntry:
+    """Per-(chat, reserve_admin) outcome from :func:`backfill_reserve_admins`."""
+
+    telegram_chat_id: int
+    user: str
+    action: str
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "telegram_chat_id": self.telegram_chat_id,
+            "user": self.user,
+            "action": self.action,
+        }
+        if self.error is not None:
+            payload["error"] = self.error
+        return payload
+
+
+@dataclass(frozen=True)
+class BackfillReserveAdminsResult:
+    """Aggregated outcome of :func:`backfill_reserve_admins`."""
+
+    dry_run: bool
+    chats_checked: int
+    reserve_admins: list[str]
+    added_and_promoted: int
+    promoted: int
+    already_admin: int
+    would_change: int
+    skipped: int
+    failed: int
+    entries: list[BackfillGroupEntry] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "chats_checked": self.chats_checked,
+            "reserve_admins": list(self.reserve_admins),
+            "added_and_promoted": self.added_and_promoted,
+            "promoted": self.promoted,
+            "already_admin": self.already_admin,
+            "would_change": self.would_change,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+def _completed_group_chat_ids_from_store(store: OperationStore) -> list[int]:
+    """Read unique ``telegram_chat_id`` values from completed ``group_create`` ops."""
+    with store._connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT result_payload FROM operations
+             WHERE type = ? AND status = ?
+             ORDER BY created_at ASC
+            """,
+            (idempotency.GROUP_CREATE, OperationStatus.COMPLETED.value),
+        ).fetchall()
+    seen: set[int] = set()
+    chat_ids: list[int] = []
+    for row in rows:
+        raw_payload = row["result_payload"]
+        if not raw_payload:
+            continue
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        chat_id = payload.get("telegram_chat_id")
+        if chat_id is None:
+            continue
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            continue
+        if cid not in seen:
+            seen.add(cid)
+            chat_ids.append(cid)
+    return chat_ids
+
+
+def _resolve_backfill_chat_ids(
+    chat_ids: Sequence[int] | None,
+    store: OperationStore | None,
+    *,
+    caller: str,
+) -> list[int]:
+    if chat_ids is not None:
+        seen_ids: set[int] = set()
+        resolved: list[int] = []
+        for cid in chat_ids:
+            val = int(cid)
+            if val not in seen_ids:
+                seen_ids.add(val)
+                resolved.append(val)
+        return resolved
+    if store is None:
+        raise ValueError(f"{caller} requires either request.chat_ids or store")
+    return _completed_group_chat_ids_from_store(store)
+
+
+def _resolve_backfill_pacing(
+    *,
+    step_delay_seconds: float | None,
+    group_delay_seconds: float | None,
+    jitter_ratio: float | None,
+    config: TelegramConfig,
+) -> tuple[float, float, float]:
+    step_delay = (
+        float(step_delay_seconds)
+        if step_delay_seconds is not None
+        else float(getattr(config, "group_create_step_delay_seconds", 0.0) or 0.0)
+    )
+    group_delay = (
+        float(group_delay_seconds)
+        if group_delay_seconds is not None
+        else float(getattr(config, "group_create_min_interval_seconds", 0.0) or 0.0)
+    )
+    jitter = (
+        float(jitter_ratio)
+        if jitter_ratio is not None
+        else float(getattr(config, "pacing_jitter_ratio", 0.0) or 0.0)
+    )
+    return step_delay, group_delay, jitter
+
+
+async def backfill_reserve_admins(
+    *,
+    backend: GroupBackend,
+    config: TelegramConfig,
+    store: OperationStore | None = None,
+    member_list_backend: MemberListBackend | None = None,
+    request: BackfillReserveAdminsRequest | None = None,
+    authorizer: Authorizer | None = None,
+    pacer: Pacer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    sleep: SleepFn | None = None,
+) -> BackfillReserveAdminsResult:
+    """Backfill missing pool ``reserve_admins`` with ``add_admins=True`` across groups.
+
+    Reads target chat IDs from completed ``group_create`` operations in ``store``
+    (or from explicit ``request.chat_ids``). For each chat and reserve admin:
+
+    * Checks membership/admin status via ``member_list_backend.get_participant``
+      (when provided) so existing admins/creators are untouched.
+    * Adds missing users and promotes them with ``add_admins=True`` (so surviving
+      pool accounts can appoint replacement admins if the group creator is banned).
+    * Supports ``dry_run=True`` to preview planned changes without mutating Telegram.
+    * Applies configurable step/group pacing between groups.
+    * Aborts immediately on :class:`AccountSafetyError` (recording quarantine and
+      emitting an alert if configured).
+    """
+    req = request if request is not None else BackfillReserveAdminsRequest()
+    target_admins = _dedupe(
+        _drop_blank(
+            req.reserve_admins if req.reserve_admins is not None else config.reserve_admins
+        )
+    )
+    chat_ids = _resolve_backfill_chat_ids(
+        req.chat_ids, store, caller="backfill_reserve_admins"
+    )
+
+    if not target_admins or not chat_ids:
+        return BackfillReserveAdminsResult(
+            dry_run=req.dry_run,
+            chats_checked=len(chat_ids),
+            reserve_admins=list(target_admins),
+            added_and_promoted=0,
+            promoted=0,
+            already_admin=0,
+            would_change=0,
+            skipped=0,
+            failed=0,
+            entries=[],
+        )
+
+    step_delay, group_delay, jitter_ratio = _resolve_backfill_pacing(
+        step_delay_seconds=req.step_delay_seconds,
+        group_delay_seconds=req.group_delay_seconds,
+        jitter_ratio=req.jitter_ratio,
+        config=config,
+    )
+    pacing_key = f"backfill_reserve_admins:{account_id or 'default'}"
+
+    list_backend: Any = member_list_backend
+    if list_backend is None and hasattr(backend, "get_participant"):
+        list_backend = backend
+
+    entries: list[BackfillGroupEntry] = []
+    counts = {
+        "added_and_promoted": 0,
+        "promoted": 0,
+        "already_admin": 0,
+        "would_change": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
+
+    async def _run_paced(op: Any) -> Any:
+        if pacer is not None:
+            return await pacer.run(pacing_key, op)
+        return await op()
+
+    try:
+        for group_idx, chat_id in enumerate(chat_ids):
+            if group_idx > 0 and not req.dry_run and group_delay > 0.0:
+                await sleep_step(group_delay, jitter_ratio, sleep=sleep)
+
+            if authorizer is not None:
+                await authorizer.require(chat_id, AccessLevel.WRITE)
+
+            if hasattr(backend, "chat_exists"):
+                exists = await backend.chat_exists(chat_id=chat_id)
+                if not exists:
+                    for admin in target_admins:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=admin,
+                                action="skipped",
+                                error="chat_not_found",
+                            )
+                        )
+                        counts["skipped"] += 1
+                    continue
+
+            for admin in target_admins:
+                participant = None
+                if list_backend is not None:
+                    participant = await list_backend.get_participant(
+                        chat_id=chat_id, user=admin
+                    )
+
+                if participant is not None and participant.role in {"creator", "admin"}:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=admin,
+                            action="already_admin",
+                        )
+                    )
+                    counts["already_admin"] += 1
+                    continue
+
+                in_chat = (
+                    participant is not None
+                    and participant.role not in NON_MEMBER_ROLES
+                )
+
+                if req.dry_run:
+                    action = "would_promote" if in_chat else "would_add_and_promote"
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=admin,
+                            action=action,
+                        )
+                    )
+                    counts["would_change"] += 1
+                    continue
+
+                added_now = False
+                if not in_chat:
+                    try:
+                        await _run_paced(
+                            lambda cid=chat_id, u=admin: backend.add_member(
+                                chat_id=cid, user=u
+                            )
+                        )
+                        added_now = True
+                    except (AccountSafetyError, BudgetExceededError, FloodWaitError):
+                        raise
+                    except MemberAlreadyPresentError:
+                        added_now = False
+                    except Exception as exc:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=admin,
+                                action="failed",
+                                error=f"add_member failed: {exc}",
+                            )
+                        )
+                        counts["failed"] += 1
+                        continue
+                    if step_delay > 0.0:
+                        await sleep_step(step_delay, jitter_ratio, sleep=sleep)
+
+                try:
+                    await _run_paced(
+                        lambda cid=chat_id, u=admin: _call_promote_admin(
+                            backend,
+                            chat_id=cid,
+                            user=u,
+                            add_admins=True,
+                            rank=req.rank,
+                        )
+                    )
+                except (AccountSafetyError, BudgetExceededError, FloodWaitError):
+                    raise
+                except Exception as exc:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=admin,
+                            action="failed",
+                            error=f"promote_admin failed: {exc}",
+                        )
+                    )
+                    counts["failed"] += 1
+                    continue
+
+                if added_now:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=admin,
+                            action="added_and_promoted",
+                        )
+                    )
+                    counts["added_and_promoted"] += 1
+                else:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=admin,
+                            action="promoted",
+                        )
+                    )
+                    counts["promoted"] += 1
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            operation="backfill_reserve_admins",
+        )
+        raise
+
+    return BackfillReserveAdminsResult(
+        dry_run=req.dry_run,
+        chats_checked=len(chat_ids),
+        reserve_admins=list(target_admins),
+        added_and_promoted=counts["added_and_promoted"],
+        promoted=counts["promoted"],
+        already_admin=counts["already_admin"],
+        would_change=counts["would_change"],
+        skipped=counts["skipped"],
+        failed=counts["failed"],
+        entries=entries,
+    )
+
+
+@dataclass(frozen=True)
+class BackfillReserveBotsRequest:
+    """Input for :func:`backfill_reserve_bots`.
+
+    When ``chat_ids`` is ``None``, target chat IDs are read from completed
+    ``group_create`` rows in :class:`OperationStore`. When ``reserve_bots``
+    is ``None``, ``config.reserve_members`` is used.
+    """
+
+    reserve_bots: Sequence[str] | None = None
+    chat_ids: Sequence[int] | None = None
+    dry_run: bool = False
+    step_delay_seconds: float | None = None
+    group_delay_seconds: float | None = None
+    jitter_ratio: float | None = None
+    as_admin: bool = False
+    rank: str = "bot"
+
+
+@dataclass(frozen=True)
+class BackfillReserveBotsResult:
+    """Aggregated outcome of :func:`backfill_reserve_bots`."""
+
+    dry_run: bool
+    chats_checked: int
+    reserve_bots: list[str]
+    added: int
+    already_member: int
+    would_change: int
+    skipped: int
+    failed: int
+    entries: list[BackfillGroupEntry] = field(default_factory=list)
+    promoted: int = 0
+    added_and_promoted: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "chats_checked": self.chats_checked,
+            "reserve_bots": list(self.reserve_bots),
+            "added": self.added,
+            "already_member": self.already_member,
+            "would_change": self.would_change,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "promoted": self.promoted,
+            "added_and_promoted": self.added_and_promoted,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+async def backfill_reserve_bots(
+    *,
+    backend: GroupBackend,
+    config: TelegramConfig,
+    store: OperationStore | None = None,
+    member_list_backend: MemberListBackend | None = None,
+    request: BackfillReserveBotsRequest | None = None,
+    authorizer: Authorizer | None = None,
+    pacer: Pacer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    sleep: SleepFn | None = None,
+) -> BackfillReserveBotsResult:
+    """Backfill missing configured ``reserve_members`` (e.g. ``@planfix_bot``) across groups."""
+    req = request if request is not None else BackfillReserveBotsRequest()
+    target_bots = _dedupe(
+        _drop_blank(
+            req.reserve_bots if req.reserve_bots is not None else config.reserve_members
+        )
+    )
+    chat_ids = _resolve_backfill_chat_ids(
+        req.chat_ids, store, caller="backfill_reserve_bots"
+    )
+
+    if not target_bots or not chat_ids:
+        return BackfillReserveBotsResult(
+            dry_run=req.dry_run,
+            chats_checked=len(chat_ids),
+            reserve_bots=list(target_bots),
+            added=0,
+            already_member=0,
+            would_change=0,
+            skipped=0,
+            failed=0,
+            entries=[],
+            promoted=0,
+            added_and_promoted=0,
+        )
+
+    step_delay, group_delay, jitter_ratio = _resolve_backfill_pacing(
+        step_delay_seconds=req.step_delay_seconds,
+        group_delay_seconds=req.group_delay_seconds,
+        jitter_ratio=req.jitter_ratio,
+        config=config,
+    )
+    pacing_key = f"backfill_reserve_bots:{account_id or 'default'}"
+
+    list_backend: Any = member_list_backend
+    if list_backend is None and hasattr(backend, "get_participant"):
+        list_backend = backend
+
+    entries: list[BackfillGroupEntry] = []
+    counts = {
+        "added": 0,
+        "already_member": 0,
+        "would_change": 0,
+        "skipped": 0,
+        "failed": 0,
+        "promoted": 0,
+        "added_and_promoted": 0,
+    }
+
+    async def _run_paced(op: Any) -> Any:
+        if pacer is not None:
+            return await pacer.run(pacing_key, op)
+        return await op()
+
+    try:
+        for group_idx, chat_id in enumerate(chat_ids):
+            if group_idx > 0 and not req.dry_run and group_delay > 0.0:
+                await sleep_step(group_delay, jitter_ratio, sleep=sleep)
+
+            if authorizer is not None:
+                await authorizer.require(chat_id, AccessLevel.WRITE)
+
+            if hasattr(backend, "chat_exists"):
+                exists = await backend.chat_exists(chat_id=chat_id)
+                if not exists:
+                    for bot in target_bots:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=bot,
+                                action="skipped",
+                                error="chat_not_found",
+                            )
+                        )
+                        counts["skipped"] += 1
+                    continue
+
+            mutated_in_chat = 0
+            for bot in target_bots:
+                participant = None
+                if list_backend is not None:
+                    participant = await list_backend.get_participant(
+                        chat_id=chat_id, user=bot
+                    )
+
+                in_chat = (
+                    participant is not None
+                    and participant.role not in NON_MEMBER_ROLES
+                )
+                is_admin = participant is not None and participant.role in {
+                    "creator",
+                    "admin",
+                }
+
+                if in_chat and (not req.as_admin or is_admin):
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=bot,
+                            action="already_member",
+                        )
+                    )
+                    counts["already_member"] += 1
+                    continue
+
+                if req.dry_run:
+                    if req.as_admin:
+                        action = (
+                            "would_promote" if in_chat else "would_add_and_promote"
+                        )
+                    else:
+                        action = "would_add"
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=bot,
+                            action=action,
+                        )
+                    )
+                    counts["would_change"] += 1
+                    continue
+
+                if mutated_in_chat > 0 and step_delay > 0.0:
+                    await sleep_step(step_delay, jitter_ratio, sleep=sleep)
+
+                added_now = False
+                if not in_chat:
+                    try:
+                        await _run_paced(
+                            lambda cid=chat_id, u=bot: backend.add_member(
+                                chat_id=cid, user=u
+                            )
+                        )
+                        added_now = True
+                        mutated_in_chat += 1
+                    except (AccountSafetyError, BudgetExceededError, FloodWaitError):
+                        raise
+                    except MemberAlreadyPresentError:
+                        added_now = False
+                    except Exception as exc:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=bot,
+                                action="failed",
+                                error=f"add_member failed: {exc}",
+                            )
+                        )
+                        counts["failed"] += 1
+                        continue
+
+                if not req.as_admin:
+                    if added_now:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=bot,
+                                action="added",
+                            )
+                        )
+                        counts["added"] += 1
+                    else:
+                        entries.append(
+                            BackfillGroupEntry(
+                                telegram_chat_id=chat_id,
+                                user=bot,
+                                action="already_member",
+                            )
+                        )
+                        counts["already_member"] += 1
+                    continue
+
+                if added_now and step_delay > 0.0:
+                    await sleep_step(step_delay, jitter_ratio, sleep=sleep)
+
+                try:
+                    await _run_paced(
+                        lambda cid=chat_id, u=bot: _call_promote_admin(
+                            backend,
+                            chat_id=cid,
+                            user=u,
+                            add_admins=False,
+                            rank=req.rank,
+                        )
+                    )
+                    mutated_in_chat += 1
+                except (AccountSafetyError, BudgetExceededError, FloodWaitError):
+                    raise
+                except Exception as exc:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=bot,
+                            action="failed",
+                            error=f"promote_admin failed: {exc}",
+                        )
+                    )
+                    counts["failed"] += 1
+                    continue
+
+                if added_now:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=bot,
+                            action="added_and_promoted",
+                        )
+                    )
+                    counts["added_and_promoted"] += 1
+                else:
+                    entries.append(
+                        BackfillGroupEntry(
+                            telegram_chat_id=chat_id,
+                            user=bot,
+                            action="promoted",
+                        )
+                    )
+                    counts["promoted"] += 1
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            operation="backfill_reserve_bots",
+        )
+        raise
+
+    return BackfillReserveBotsResult(
+        dry_run=req.dry_run,
+        chats_checked=len(chat_ids),
+        reserve_bots=list(target_bots),
+        added=counts["added"],
+        already_member=counts["already_member"],
+        would_change=counts["would_change"],
+        skipped=counts["skipped"],
+        failed=counts["failed"],
+        entries=entries,
+        promoted=counts["promoted"],
+        added_and_promoted=counts["added_and_promoted"],
+    )

@@ -21,7 +21,9 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any
 
+from telegram_assistant.bots.service import detect_bot_reply_error
 from telegram_assistant.config.models import PlanfixPluginConfig
+from telegram_assistant.messages.pacing import SleepFn, sleep_step
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -36,8 +38,14 @@ class PlanfixPlugin:
 
     name = "planfix"
 
-    def __init__(self, config: PlanfixPluginConfig) -> None:
+    def __init__(
+        self,
+        config: PlanfixPluginConfig,
+        *,
+        sleep: SleepFn | None = None,
+    ) -> None:
         self._config = config
+        self._sleep = sleep
 
     def _bot_handle(self) -> str:
         return self._config.bot_username.lstrip("@").lower()
@@ -206,6 +214,7 @@ class PlanfixPlugin:
             get_kwargs["topic_id"] = topic_id
 
         messages: list[dict[str, Any]] = []
+        reply: dict[str, Any] | None = None
         reply_id: int | None = None
         elapsed = 0.0
         while True:
@@ -252,6 +261,14 @@ class PlanfixPlugin:
                 ),
                 None,
             )
+            if reply is None:
+                after = [
+                    m
+                    for m in messages
+                    if _is_bot(m) and int(m.get("id") or 0) > task_message_id
+                ]
+                if after:
+                    reply = min(after, key=lambda m: int(m.get("id") or 0))
             if reply is not None:
                 reply_id = int(reply["id"])
                 break
@@ -267,6 +284,26 @@ class PlanfixPlugin:
                     "reason": "bot reply did not arrive within wait window",
                 }
             )
+        elif reply is not None:
+            reply_text = str(reply.get("text") or "")
+            error_reason = detect_bot_reply_error(reply_text)
+            if error_reason is not None:
+                skipped.append(
+                    {
+                        "step": "bot_reply_warning",
+                        "reason": error_reason,
+                        "reply_text": reply_text,
+                    }
+                )
+                logger.warning(
+                    "planfix bot reply indicates error",
+                    chat_id=chat_id,
+                    topic_id=topic_id,
+                    task_message_id=task_message_id,
+                    reply_id=reply_id,
+                    reason=error_reason,
+                    reply_text=reply_text,
+                )
 
         # The welcome message is any bot message that is not the reply we just
         # matched. Collect those, then the command, then the reply — deduped.
@@ -284,6 +321,18 @@ class PlanfixPlugin:
                 continue
             seen.add(mid)
             unique.append(mid)
+
+        cleanup_delay = float(getattr(self._config, "cleanup_delay_seconds", 0.0) or 0.0)
+        cleanup_jitter = float(getattr(self._config, "cleanup_jitter_ratio", 0.0) or 0.0)
+        if cleanup_delay > 0.0:
+            logger.debug(
+                "planfix cleanup delaying deletion",
+                chat_id=chat_id,
+                topic_id=topic_id,
+                delay_seconds=cleanup_delay,
+                jitter_ratio=cleanup_jitter,
+            )
+            await sleep_step(cleanup_delay, cleanup_jitter, sleep=self._sleep)
 
         logger.debug(
             "planfix cleanup deleting",

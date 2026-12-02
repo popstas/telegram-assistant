@@ -26,12 +26,14 @@ unchanged; surfaces only add the retry-after detail.
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol, TypeVar
 
 from telegram_assistant.entities.service import EntityRef
 from telegram_assistant.observability.logging import get_logger
+from telegram_assistant.telegram_client.errors import BudgetExceededError
 from telegram_assistant.worker.queue import FloodWaitError
 
 _log = get_logger(__name__)
@@ -40,6 +42,7 @@ T = TypeVar("T")
 
 SleepFn = Callable[[float], Awaitable[None]]
 ClockFn = Callable[[], float]
+UniformFn = Callable[[float, float], float]
 
 # Defaults mirror the worker queue so pacing and queued retries behave alike.
 DEFAULT_FLOOD_WAIT_MARGIN_SECONDS = 5.0
@@ -115,21 +118,36 @@ class Pacer:
         flood_wait_safety_margin_seconds: float = DEFAULT_FLOOD_WAIT_MARGIN_SECONDS,
         max_flood_wait_retries: int = DEFAULT_MAX_FLOOD_WAIT_RETRIES,
         max_flood_wait_seconds: float = DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+        jitter_ratio: float = 0.0,
+        hourly_limit: int = 0,
+        daily_limit: int = 0,
         sleep: SleepFn | None = None,
         clock: ClockFn | None = None,
+        rand_uniform: UniformFn | None = None,
     ) -> None:
         if max_flood_wait_retries < 1:
             raise ValueError("max_flood_wait_retries must be >= 1")
+        if not 0.0 <= float(jitter_ratio) <= 0.9:
+            raise ValueError("jitter_ratio must be between 0.0 and 0.9")
+        if int(hourly_limit) < 0 or int(daily_limit) < 0:
+            raise ValueError("hourly_limit and daily_limit must be >= 0")
         self._gate = gate
         self._min_interval = max(float(min_interval_seconds), 0.0)
         self._margin = float(flood_wait_safety_margin_seconds)
         self._max_retries = int(max_flood_wait_retries)
         self._max_wait = float(max_flood_wait_seconds)
+        self._jitter_ratio = float(jitter_ratio)
+        self._hourly_limit = int(hourly_limit)
+        self._daily_limit = int(daily_limit)
         self._sleep: SleepFn = sleep if sleep is not None else asyncio.sleep
         self._clock: ClockFn = clock if clock is not None else time.time
+        self._rand_uniform: UniformFn = (
+            rand_uniform if rand_uniform is not None else random.uniform
+        )
 
     async def run(self, key: str, op: Callable[[], Awaitable[T]]) -> T:
-        """Pace, run ``op``, and retry it through bounded FLOOD_WAIT pauses."""
+        """Pace, enforce budgets, run ``op``, and retry through FLOOD_WAIT pauses."""
+        self._check_budget(key)
         attempts = 0
         while True:
             # Re-taken on *every* attempt, not just the first. The retry sleep
@@ -179,15 +197,40 @@ class Pacer:
                 )
                 await self._sleep(pause)
 
+    def _check_budget(self, key: str) -> None:
+        if self._gate is None or (self._hourly_limit <= 0 and self._daily_limit <= 0):
+            return
+        check_fn = getattr(self._gate, "check_and_consume_budget", None)
+        if check_fn is None:
+            return
+        try:
+            check_fn(
+                key,
+                hourly_limit=self._hourly_limit,
+                daily_limit=self._daily_limit,
+                now=self._clock(),
+            )
+        except BudgetExceededError:
+            raise
+        except Exception as gate_exc:
+            _log.warning("rate_gate_budget_check_failed", key=key, error=str(gate_exc))
+
+    def _effective_interval(self) -> float:
+        if self._min_interval <= 0.0 or self._jitter_ratio <= 0.0:
+            return self._min_interval
+        factor = self._rand_uniform(1.0 - self._jitter_ratio, 1.0 + self._jitter_ratio)
+        return max(self._min_interval * factor, 0.0)
+
     async def _wait_for_slot(self, key: str, *, attempts: int = 0) -> None:
         if self._gate is None or self._min_interval <= 0:
             return
+        interval = self._effective_interval()
         # The cap bounds waits *written into the gate by a FLOOD_WAIT*; it must
         # never reject the operator's own configured interval. With
         # `pin_min_interval_seconds` above `max_flood_wait_seconds` a plain
         # min-interval wait would otherwise exceed the cap, so every paced call
         # would fail with a flood-wait error Telegram never sent.
-        cap = max(self._max_wait, self._min_interval)
+        cap = max(self._max_wait, interval, self._min_interval)
         # `max_wait` keeps the reservation conditional: a call we are about to
         # reject must not book (and thereby advance) the slot, or a client
         # polling a flood-waited chat would push its own retry time further out
@@ -201,7 +244,7 @@ class Pacer:
         # nor `ValueError`, the only errors the pin/unpin routes translate.
         try:
             wait = self._gate.reserve(
-                key, self._min_interval, self._clock(), max_wait=cap
+                key, interval, self._clock(), max_wait=cap
             )
         except Exception as gate_exc:
             _log.warning("rate_gate_reserve_failed", key=key, error=str(gate_exc))
@@ -227,6 +270,35 @@ class Pacer:
                 attempts=attempts,
             )
         await self._sleep(wait)
+
+
+async def sleep_step(
+    base_seconds: float,
+    jitter_ratio: float = 0.0,
+    *,
+    sleep: SleepFn | None = None,
+    rand_uniform: UniformFn | None = None,
+) -> float:
+    """Sleep for ``base_seconds`` with optional ±``jitter_ratio`` jitter.
+
+    Intended for inter-step delays inside multi-RPC workflows (e.g. group
+    creation or Planfix cleanup). A ``base_seconds <= 0`` returns immediately
+    with ``0.0`` so default-zero configs keep unit tests fast.
+    """
+    base = float(base_seconds)
+    if base <= 0.0:
+        return 0.0
+    ratio = max(min(float(jitter_ratio), 0.9), 0.0)
+    if ratio > 0.0:
+        uniform = rand_uniform if rand_uniform is not None else random.uniform
+        delay = max(base * uniform(1.0 - ratio, 1.0 + ratio), 0.0)
+    else:
+        delay = base
+    if delay <= 0.0:
+        return 0.0
+    sleep_fn = sleep if sleep is not None else asyncio.sleep
+    await sleep_fn(delay)
+    return delay
 
 
 def pin_pacing_key(chat_id: int) -> str:
@@ -286,5 +358,6 @@ __all__ = [
     "RateGate",
     "pin_pacing_key",
     "retry_after_details",
+    "sleep_step",
     "ttl_pacing_key",
 ]

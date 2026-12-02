@@ -23,12 +23,14 @@ FolderProbe = Callable[[], Awaitable[str]]
 
 SESSION_AUTHORIZED = "authorized"
 SESSION_UNAUTHORIZED = "unauthorized"
+SESSION_DISCONNECTED = "disconnected"
 DATABASE_OK = "ok"
 DATABASE_ERROR = "error"
 FOLDER_OK = "ok"
 FOLDER_MISSING = "missing"
 FOLDER_NOT_CHECKED = "not_checked"
 DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS = 2.0
+DEFAULT_HEALTH_AUTH_CACHE_TTL_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,9 @@ class HealthReport:
 
 def default_database_path(config: AppConfig) -> Path:
     """Database file path derived from the Telethon session location."""
+    shared_path = getattr(config, '_operation_database_path', None)
+    if shared_path is not None:
+        return Path(shared_path)
     session = Path(config.telegram.session_path).expanduser()
     return session.parent / "state.db"
 
@@ -135,11 +140,50 @@ async def _probe_session_only(
     manager: TelethonSessionManager | None,
     *,
     timeout_seconds: float = DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS,
+    active_probe: bool = True,
+    auth_cache_ttl_seconds: float = DEFAULT_HEALTH_AUTH_CACHE_TTL_SECONDS,
 ) -> tuple[str, str]:
-    """Return Telegram account health without probing folders."""
+    """Return Telegram account health without probing folders.
+
+    When ``active_probe=False``, avoids waking disconnected accounts or calling
+    ``get_me()`` on every probe — reports :data:`SESSION_DISCONNECTED` for
+    sleeping managers and uses TTL-cached authorization for connected ones.
+    """
     if manager is None:
         logger.debug("telegram health probe skipped reason=no_session_manager")
         return SESSION_UNAUTHORIZED, FOLDER_NOT_CHECKED
+    if not active_probe:
+        is_connected = getattr(manager, "is_connected", None)
+        if isinstance(is_connected, bool) and not is_connected:
+            return SESSION_DISCONNECTED, FOLDER_NOT_CHECKED
+        cached_state_fn = getattr(manager, "cached_state", None)
+        if callable(cached_state_fn):
+            try:
+                state = await asyncio.wait_for(
+                    cached_state_fn(
+                        ttl_seconds=auth_cache_ttl_seconds,
+                        active_probe=False,
+                        quiet=True,
+                    ),
+                    timeout=timeout_seconds,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "telegram health cached session state timeout timeout_seconds=%s",
+                    timeout_seconds,
+                )
+                return SESSION_UNAUTHORIZED, FOLDER_NOT_CHECKED
+            except Exception as exc:
+                logger.warning(
+                    "telegram health cached session state failed error_type=%s error=%s",
+                    type(exc).__name__,
+                    exc,
+                )
+                return SESSION_UNAUTHORIZED, FOLDER_NOT_CHECKED
+            session_status = (
+                SESSION_AUTHORIZED if state.authorized else SESSION_UNAUTHORIZED
+            )
+            return session_status, FOLDER_NOT_CHECKED
     logger.debug("telegram health probe start")
     try:
         state = await asyncio.wait_for(
@@ -175,6 +219,8 @@ async def collect_health(
     database_probe: DatabaseProbe | None = None,
     folder_probe: FolderProbe | None = None,
     telegram_probe_timeout_seconds: float = DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS,
+    active_probe: bool = True,
+    auth_cache_ttl_seconds: float = DEFAULT_HEALTH_AUTH_CACHE_TTL_SECONDS,
 ) -> HealthReport:
     """Run the three probes concurrently-safe and bundle their results.
 
@@ -194,6 +240,8 @@ async def collect_health(
             session_status, folder_status = await _probe_session_only(
                 session_manager,
                 timeout_seconds=telegram_probe_timeout_seconds,
+                active_probe=active_probe,
+                auth_cache_ttl_seconds=auth_cache_ttl_seconds,
             )
         except Exception as exc:
             logger.warning(

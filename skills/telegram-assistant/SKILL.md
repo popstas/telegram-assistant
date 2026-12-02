@@ -68,23 +68,27 @@ telegram-assistant health
 
 Commands fall into three buckets:
 
-1. **Read-only** — `health`, `folders inspect`, `folders unread`, `operations status`,
-   `groups get-layout`, `members list`, `chats inspect`. Run them
+1. **Read-only** — `profile get`, `dialogs recent`, `health`, `folders inspect`, `folders unread`, `operations status`,
+   `groups get-layout`, `topics list`, `members list`, `chats inspect`, `chats admin-log`, `invites primary`, `invites list`, `invites check`, `invites requests`, `invites importers`, `contacts list`, `watcher status`, `watcher events`. Run them
    immediately, no confirmation, no `--dry-run`.
-2. **State-changing, single object** — `groups create`, `groups set-layout`,
+2. **State-changing, single object** — `profile set-username`, `groups create`, `groups set-layout`,
    `groups rename`, `topics create`, `topics close`, `topics open`,
-   `topics rename`,
+   `topics rename`, `topics edit`, `topics pin`, `topics delete`, `topics toggle-general`,
+   `members promote`, `members demote`, `members restrict`, `members unban`,
+   `bots add`, `bots bind`,
+   `invites create`, `invites edit`, `invites revoke`, `invites join`, `invites approve`, `invites decline`,
+   `contacts add`, `contacts delete`,
    `messages send` (single chat),
    `messages react`, `messages forward`, `notifications mute`,
    `notifications unmute`, `folders add-chat`, `folders remove-chat`,
-   `chats set-ttl`,
+   `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
    `operations retry`. Always:
    prepare command → run with `--dry-run` →
    show the plan and dry-run output → ask for explicit human confirmation
    **via the `AskUserQuestion` tool** → run the same command without
    `--dry-run`.
-3. **State-changing, bulk or destructive** — `topics bulk-create`,
-   `members bulk-add`, `members bulk-remove`, `messages send` in fan-out mode
+3. **State-changing, bulk or destructive** — `groups backfill-admins`, `groups backfill-bots`, `topics bulk-create`,
+   `members bulk-add`, `members bulk-remove`, `invites delete-revoked`, `invites handle-all-requests`, `messages send` in fan-out mode
    (folder + topic name). Same flow as bucket 2, plus the plan must show how
    many objects are affected, and `members bulk-remove` must explicitly list
    every user it would touch.
@@ -164,12 +168,17 @@ not skip steps, even if the request looks obvious.
    described above.
 7. For state-changing commands that support `--dry-run`, run with
    `--dry-run` first. The supported set is: `groups create`,
-   `groups set-layout`, `groups rename`, `topics create`,
-   `topics bulk-create`, `topics close`, `topics open`, `topics rename`,
-   `members bulk-add`, `members bulk-remove`,
+   `groups set-layout`, `groups rename`, `groups backfill-admins`, `groups backfill-bots`, `topics create`,
+   `topics bulk-create`, `topics close`, `topics open`, `topics rename`, `topics edit`,
+   `topics pin`, `topics delete`, `topics toggle-general`,
+   `members bulk-add`, `members bulk-remove`, `members promote`, `members demote`, `members restrict`, `members unban`,
+   `bots add`, `bots bind`,
+   `invites create`, `invites edit`, `invites revoke`, `invites delete-revoked`, `invites join`, `invites approve`, `invites decline`, `invites handle-all-requests`,
+   `contacts add`, `contacts delete`,
    `messages send`, `messages react`, `messages forward`,
    `notifications mute`, `notifications unmute`, `folders add-chat`,
-   `folders remove-chat`, `chats set-ttl`, `operations retry`.
+   `folders remove-chat`, `chats set-ttl`, `chats edit-about`, `chats leave`, `chats settings`, `chats default-rights`, `chats archive`,
+   `operations retry`.
 8. Present a short plan to the human: what was found (chat id, folder,
    matched users), the full command that would run, and the relevant parts
    of the dry-run output (`status = dry_run`, planned actions, validation
@@ -199,6 +208,44 @@ authorise the agent to:
 When in doubt the agent stops and asks; that is the default, not the
 exception.
 
+## Concurrent accounts and authorization imports
+
+Global `--account <id>` selects a configured account for CLI commands.
+HTTP uses `X-Telegram-Account`; MCP uses `account_id`. Account selection is
+request-local, so independent accounts execute simultaneously. Keep the
+same account for an operation and its retries. Unknown, disabled or
+ambiguous selections fail before connecting. `accounts list` and MCP
+`telegram_accounts_list` list safe metadata offline. Multi-account MCP
+mutations require an explicit account ID. Account configuration changes
+require a restart.
+
+Local `auth --account <id>` supports phone/code/2FA. Existing authorization
+can be imported with `--method session --source <file.session>` and optional
+`--json <profile.json>`, or `--method tdata --source <directory>` with
+optional `--tdata-account <zero-based-index>` and `--tdata-passcode`.
+`--tdata-passcode` prompts privately. Import `--dry-run` validates offline.
+TData requires the optional `tdata` extra. Imports refuse existing
+destinations and retain the validated API/device profile. TData already
+contains its Auth Key. The human completes local credential prompts.
+See `docs/accounts.md` for configuration, migration and parallel requests.
+
+## Profile and recent-dialog commands
+
+Use `profile get` to identify the selected authorized account.
+Use `profile set-username --username <name> --dry-run` to check and preview a
+username change. The matching real command applies the requested username and
+verifies the resulting profile. An already matching username causes no write.
+Apply the existing confirmation policy and honor explicit authorization already
+given by the human for the requested username.
+
+Use `dialogs recent --limit 10 --messages 3` for a general request to check
+messages across recent chats. Results follow Telegram list order, with pinned chats first. `--messages 0` reads dialog metadata only. Access
+rules filter the output. The scan is bounded to the requested recent dialogs,
+so restricted dialogs may reduce the returned count. Reading preserves unread
+state. Service notification content is hidden. Use `messages recent --entity
+<ref>` for a particular chat. Both resource groups accept `--config` and the
+root `--account` selection. They use the saved session and require authorization.
+
 ## Resources & actions
 
 The agent translates every request into exactly one resource/action pair
@@ -207,22 +254,72 @@ agent stops and asks for clarification — it does not invent a new path.
 
 | Resource | Action | When to pick | CLI command |
 |---|---|---|---|
-| `auth` | `login` | The human asks to (re-)log in the technical Telegram account. The agent never runs this itself. | `telegram-assistant auth` |
+| `accounts` | `add` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts add --help` |
+| `accounts` | `enable` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts enable --help` |
+| `accounts` | `disable` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts disable --help` |
+| `accounts` | `remove` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts remove --help` |
+| `accounts` | `set-default` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts set-default --help` |
+| `accounts` | `assign-role` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts assign-role --help` |
+| `accounts` | `unassign-role` | Manage account registration and configuration with a dry-run preview. | `telegram-assistant accounts unassign-role --help` |
+| `watcher` | `run` | Run the configured watcher or read its durable journal. | `telegram-assistant watcher run --help` |
+| `watcher` | `status` | Run the configured watcher or read its durable journal. | `telegram-assistant watcher status --help` |
+| `watcher` | `events` | Run the configured watcher or read its durable journal. | `telegram-assistant watcher events --help` |
+| `watcher` | `ack` | Acknowledge a durable watcher consumer cursor up to an event ID. | `telegram-assistant watcher ack --help` |
+| `accounts` | `list` | List configured account IDs and labels offline | `telegram-assistant accounts list` |
+| `profile` | `get` | Read the selected account's identity and username. | `telegram-assistant --account <id> profile get` |
+| `profile` | `set-username` | Set the selected account's username after an availability preview. | `telegram-assistant --account <id> profile set-username --username <name> --dry-run` |
+| `dialogs` | `recent` | Check recent chats and message previews while preserving unread state. | `telegram-assistant --account <id> dialogs recent --limit 10 --messages 3` |
+| `auth` | `login` | Authorize the selected account locally by code or import authorized session files. | `telegram-assistant auth` |
 | `health` | `check` | Pre-flight before any change; or the human asks "is everything alive?". | `telegram-assistant health` |
-| `groups` | `create` | Create a new supergroup (title or `external_ref`, alias `planfix_task_id`), optionally with members/admins and folder placement. | `telegram-assistant groups create ...` |
+| `groups` | `create` | Create a new supergroup (title or `external_ref`, alias `planfix_task_id`), optionally with members/admins and folder placement (`--invite-only`). | `telegram-assistant groups create ...` |
 | `groups` | `set-layout` | Change the topics layout (list ↔ tabs) on an existing forum supergroup. | `telegram-assistant groups set-layout ...` |
 | `groups` | `get-layout` | Read the current topics layout (`list` or `tabs`) for a forum supergroup. | `telegram-assistant groups get-layout ...` |
 | `groups` | `rename` | Rename an existing supergroup (change its title). | `telegram-assistant groups rename ...` |
+| `groups` | `backfill-admins` | Ensure configured reserve pool admins are present and promoted with `add_admins=True` across groups. | `telegram-assistant groups backfill-admins ...` |
+| `groups` | `backfill-bots` | Ensure configured reserve bots/members (e.g. `@planfix_bot`) are present across stored or named groups (`--dry-run`). | `telegram-assistant groups backfill-bots ...` |
+| `bots` | `add` | Verify `is_bot` and add a Telegram bot to a chat (`--start-param`, optional `--as-admin` with granular rights, `--dry-run`). | `telegram-assistant bots add ...` |
+| `bots` | `bind` | Send a bot slash command in a chat/topic, inspect the reply for errors, and optionally clean up (`--dry-run`). | `telegram-assistant bots bind ...` |
+| `topics` | `list` | Read-only: list forum topics in a supergroup (READ-gated). | `telegram-assistant topics list ...` |
 | `topics` | `create` | Add one forum topic to an existing supergroup. | `telegram-assistant topics create ...` |
 | `topics` | `bulk-create` | Add several topics to one chat from a CSV/JSON list. | `telegram-assistant topics bulk-create ...` |
 | `topics` | `close` | Close (but not delete) an existing topic. | `telegram-assistant topics close ...` |
 | `topics` | `open` | Reopen a previously closed topic. | `telegram-assistant topics open ...` |
 | `topics` | `rename` | Rename an existing forum topic (change its title). | `telegram-assistant topics rename ...` |
+| `topics` | `edit` | Edit a forum topic's title, custom emoji icon (`--icon-emoji-id`), closed, or hidden state (WRITE-gated; `--dry-run`). | `telegram-assistant topics edit ...` |
+| `topics` | `pin` | Pin or unpin an existing forum topic (WRITE-gated; `--dry-run`). | `telegram-assistant topics pin ...` |
+| `topics` | `delete` | Delete a forum topic and its history (DELETE-gated; `--dry-run`). | `telegram-assistant topics delete ...` |
+| `topics` | `toggle-general` | Hide (`--hidden`) or show (`--show`) the General forum topic (`topic_id=1`, WRITE-gated; `--dry-run`). | `telegram-assistant topics toggle-general ...` |
 | `members` | `bulk-add` | Add one or many users to a chat, optionally as admin. | `telegram-assistant members bulk-add ...` |
 | `members` | `bulk-remove` | Remove one or many users from a chat (kick or permanent ban). | `telegram-assistant members bulk-remove ...` |
+| `members` | `promote` | Promote a member to admin with granular `ChatAdminRights` flags and custom `--rank` (WRITE-gated; `--dry-run`). | `telegram-assistant members promote ...` |
+| `members` | `demote` | Revoke admin privileges from a member without kicking (WRITE-gated; `--dry-run`). | `telegram-assistant members demote ...` |
+| `members` | `restrict` | Restrict/mute a member without kicking (WRITE-gated; `--dry-run`). | `telegram-assistant members restrict ...` |
+| `members` | `unban` | Lift ban or restrictions for a user in a chat (WRITE-gated; `--dry-run`). | `telegram-assistant members unban ...` |
 | `members` | `list` | Read-only: list a chat's participants (`--query`, `--filter all\|admins\|bots`, `--limit`, default 200), or check one user's membership with `--user` (READ-gated, never writes). | `telegram-assistant members list ...` |
+| `invites` | `primary` | Read-only: fetch the active primary permanent invite link for a chat (READ-gated). | `telegram-assistant invites primary ...` |
+| `invites` | `create` | Create a chat invite link with optional title, expiry, usage limit, or join-request approval (`--dry-run`). | `telegram-assistant invites create ...` |
+| `invites` | `list` | Read-only: list active or revoked exported invite links for a chat (`--admin`, `--all-admins`, READ-gated). | `telegram-assistant invites list ...` |
+| `invites` | `importers` | Read-only: list users who joined a chat via invite links (`--link`, `--limit`, READ-gated). | `telegram-assistant invites importers ...` |
+| `invites` | `edit` | Edit an existing chat invite link (`--dry-run`). | `telegram-assistant invites edit ...` |
+| `invites` | `revoke` | Revoke (and optionally delete) a chat invite link (`--dry-run`). | `telegram-assistant invites revoke ...` |
+| `invites` | `delete-revoked` | Bulk-delete all revoked invite links for a chat/admin (`--admin`, WRITE-gated; `--dry-run`). | `telegram-assistant invites delete-revoked ...` |
+| `invites` | `check` | Read-only: inspect a Telegram invite link or hash before joining. | `telegram-assistant invites check ...` |
+| `invites` | `join` | Join a chat using an invite link or hash (`--dry-run`). | `telegram-assistant invites join ...` |
+| `invites` | `requests` | Read-only: list pending join requests for a chat (READ-gated). | `telegram-assistant invites requests ...` |
+| `invites` | `approve` | Approve a pending join request for a user (`--dry-run`). | `telegram-assistant invites approve ...` |
+| `invites` | `decline` | Decline a pending join request for a user (`--dry-run`). | `telegram-assistant invites decline ...` |
+| `invites` | `handle-all-requests` | Bulk-approve (`--approve`) or bulk-decline (`--decline`) all pending join requests (`--link`, WRITE-gated; `--dry-run`). | `telegram-assistant invites handle-all-requests ...` |
+| `contacts` | `list` | Read-only: list safe contact metadata (omitting raw phone numbers). | `telegram-assistant contacts list` |
+| `contacts` | `add` | Add an existing Telegram user to contacts by `@username` or `user_id` (`--dry-run`). | `telegram-assistant contacts add ...` |
+| `contacts` | `delete` | Remove one or more contacts by `@username` or `user_id` (`--dry-run`). | `telegram-assistant contacts delete ...` |
 | `chats` | `inspect` | Read-only: report one chat's metadata — auto-delete TTL, description, member counts, slow mode, restrictions, our own rights (READ-gated, no `--dry-run`). `--raw` adds the serialized entity/Full objects. | `telegram-assistant chats inspect ...` |
 | `chats` | `set-ttl` | Change a chat's auto-delete period (`--ttl off\|1d\|93d`, WRITE-gated; `--dry-run`). Setting the period the chat already has writes nothing. | `telegram-assistant chats set-ttl ...` |
+| `chats` | `edit-about` | Update a chat's description/about text (WRITE-gated; `--dry-run`). | `telegram-assistant chats edit-about ...` |
+| `chats` | `leave` | Leave a supergroup/channel (WRITE-gated; `--dry-run`). | `telegram-assistant chats leave ...` |
+| `chats` | `settings` | Configure chat slowmode, noforwards, hidden prehistory, participants hidden, antispam, join-to-send, join-request, or forum mode (WRITE-gated; `--dry-run`). | `telegram-assistant chats settings ...` |
+| `chats` | `default-rights` | Update default member permissions (`--allow-*`/`--block-*`, preserves unspecified rights; WRITE-gated, `--dry-run`). | `telegram-assistant chats default-rights ...` |
+| `chats` | `archive` | Archive (`--archive`) or unarchive (`--unarchive`) a chat (WRITE-gated; `--dry-run`). | `telegram-assistant chats archive ...` |
+| `chats` | `admin-log` | Read-only: fetch recent supergroup/channel admin-log audit events (`--query`, `--limit`, READ-gated). | `telegram-assistant chats admin-log ...` |
 | `messages` | `send` | Send a message or service command to one chat/topic, or fan it out across a folder. `--rich-markdown <file.md>` sends a Telegram rich message (article) instead of plain text, with paragraph spacing, line splitting and `<tg-collage>` grouping on by default (`--no-spaced-paragraphs`, `--no-line-breaks`, `--media-group`) and local media resolved from the article's directory (`--rich-file`, `--vault-dir`). | `telegram-assistant messages send ...` |
 | `messages` | `recent` | Read-only: return the most recent messages from a chat (READ-gated; default limit 5). | `telegram-assistant messages recent ...` |
 | `messages` | `react` | Set (`--emoji`) or clear (`--clear`) an emoji reaction on a message (`--message-id`, WRITE-gated). | `telegram-assistant messages react ...` |
@@ -297,15 +394,15 @@ command rather than after `folder_cache_ttl` seconds.
 
 #### `auth` / `login`
 
-- Extract: nothing.
-- Required flags: none.
-- From config: none.
-- Temp file: no.
-- Automation: none — this is interactive and prompts for phone, code,
-  and optional 2FA password in a terminal. The agent never invokes it
-  and never collects credentials in chat.
-- Confirmation: the human runs it themselves.
-- Typical errors: `Auth failed: ...` (surface as-is and stop).
+- Extract: authorization method and source path for saved sessions.
+- Required flags: --source for imports.
+- From config: selected account session and API profile.
+- Temp file: local session staging only.
+- Automation: authorized saved-session imports use telegram-assistant auth.
+  The human enters login codes and 2FA themselves in a local terminal.
+  Never request login codes or passwords in chat.
+- Confirmation: honor explicit authorization for the selected account.
+
 
 #### `health` / `check`
 
@@ -1852,15 +1949,14 @@ Request: «Повтори операцию op_2026_05_19_abcd.»
 
 ### `auth`
 
-Request: «Перелогинь технический аккаунт.»
-
-1. Resource/action: `auth` / `login`. The agent does not run this.
-2. Tell the human to run `telegram-assistant auth` themselves
-   in a terminal where they can enter the phone, the code, and the
-   optional 2FA password. The agent never asks for these values in
-   chat and never relays them.
-3. Once the human confirms the relogin is done, the agent re-runs
-   `health` before any further state-changing command.
+Code login uses `telegram-assistant auth` in a local terminal. The human enters phone, login code and 2FA themselves. Never request login codes or passwords in chat.
+An explicitly authorized import can be run by the agent using `auth --method
+<format> --source <path> --config <path>` after its validated `--dry-run`.
+Supported formats are `auto`, `session`, `telethon`, `pyrogram`, `tdata` and
+`auth-key`. TData accepts a folder or ZIP. Auth Keys are read from files.
+Use `accounts add` to create the account profile and import together.
+Verify the imported account using `profile get`. Keep secret values in local
+files and terminal prompts. Honor explicit user authorization for the request.
 
 ## When the agent must stop and ask
 
@@ -1891,8 +1987,7 @@ Reuse the short templates from "Clarification templates" below.
   table (writing a new bot, calling Telethon directly, hand-editing
   `data/config.yml` outside the `access add` command, etc.). Decline and
   ask whether the CLI flow covers what they need.
-- The request implies the agent should run `auth` itself, or collect
-  a phone, code or 2FA password from the chat.
+- The request requires an interactive login code or 2FA password that the human must enter in a local terminal. Authorized saved-session imports use the CLI directly.
 
 ## Clarification templates
 
@@ -1949,3 +2044,17 @@ authorise the agent to:
 - use real client names, real usernames, or real invite links in any
   example, plan, or log line — only the anonymized identifiers
   documented under "Scenarios".
+
+
+## Account lifecycle, role selection and watcher
+
+See `docs/accounts.md` for current CLI/HTTP/MCP contracts. `accounts add` performs
+local registration and session conversion from a bundle. Lifecycle actions use
+--id and support --dry-run. Session formats include Pyrogram, TData ZIP and
+Auth Key files. Select an account explicitly or select a role. Role mutations
+require a stable request ID as well as the domain operation ID for retries.
+Role fallback happens during selection. Bound requests preserve their executor.
+An enabled watcher records READ-authorized events while the service runs.
+`watcher run` starts a foreground collector. `watcher events` reads the journal with current-policy checks. Restricted policies require a live READ check, while unrestricted profiles can read offline. Changes to service configuration require
+restart. Foreground collection stops on configuration change. Removal preserves
+files and retires account IDs. Honor the human's authorization for each action.
