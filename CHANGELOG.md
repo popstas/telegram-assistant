@@ -7,6 +7,10 @@
 
 - folders: Add read-only `folders unread` CLI command
 
+### Bug Fixes
+
+- messages: Send audio --file as a playable track with ffprobe duration
+
 ## v0.12.1 - 2026-11-25
 
 ### Features

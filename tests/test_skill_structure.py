@@ -62,7 +62,7 @@ def test_config_location_documented(skill_text: str) -> None:
 
 def test_health_check_required_before_changes(skill_text: str) -> None:
     assert "telegram-assistant health" in skill_text
-    # The skeleton must say health is a pre-flight check.
+    # The skeleton must say when health runs relative to changes.
     lowered = skill_text.lower()
     assert "health" in lowered
     assert "before" in lowered or "перед" in lowered

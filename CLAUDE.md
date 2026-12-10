@@ -98,7 +98,7 @@ Operation states are `pending | completed | failed | needs_review`. `needs_revie
 
 ## Updating CLI/HTTP
 
-When you add or change a CLI command, HTTP endpoint, or MCP tool, update `skills/telegram-assistant/SKILL.md` and re-sync it to `~/.claude/skills/telegram-assistant/SKILL.md` in the same change. Update the Commands/usage sections in `README.md` too. When adding/renaming MCP tools, update README's MCP tool catalog and `EXPECTED_TOOL_NAMES` in `tests/test_mcp_mount.py`. The `tests/test_skill_inventory.py` guard will fail when the CLI catalog drifts from the skill.
+When you add or change a CLI command, HTTP endpoint, or MCP tool, update the skill in `skills/telegram-assistant/` — the catalog row in `SKILL.md`, the per-command rules and scenarios in `references/<resource>.md` — and re-sync the **whole directory** to `~/.claude/skills/telegram-assistant/` in the same change (`SKILL.md` alone leaves its `references/` links dangling). Update the Commands/usage sections in `README.md` too. When adding/renaming MCP tools, update README's MCP tool catalog and `EXPECTED_TOOL_NAMES` in `tests/test_mcp_mount.py`. The `tests/test_skill_inventory.py` guard will fail when the CLI catalog drifts from the skill.
 
 ## Tests
 

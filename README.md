@@ -226,7 +226,7 @@ Config edits are hot-reloaded: a `watchdog` observer on `data/config.yml` re-run
 - `operations status` — show the status of an operation, including per-item summary.
 - `operations retry` — reset a failed/`needs_review` operation (and its items) back to pending.
 
-Updating this list: descriptions are sourced from each Typer command's docstring in `src/telegram_assistant/cli/main.py`. When you add or rename a command, update this section, `skills/telegram-assistant/SKILL.md`, and re-run `pytest tests/test_skill_inventory.py` — the inventory guard fails if the README/skill catalog drifts from the CLI.
+Updating this list: descriptions are sourced from each Typer command's docstring in `src/telegram_assistant/cli/main.py`. When you add or rename a command, update this section, `skills/telegram-assistant/SKILL.md` (catalog) and its `references/<resource>.md` (per-command rules), and re-run `pytest tests/test_skill_inventory.py` — the inventory guard fails if the README/skill catalog drifts from the CLI.
 
 ## HTTP API
 
