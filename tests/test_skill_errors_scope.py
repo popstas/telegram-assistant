@@ -26,7 +26,9 @@ SKILL_PATH = (
 @pytest.fixture(scope="module")
 def skill_text() -> str:
     assert SKILL_PATH.exists(), f"SKILL.md missing at {SKILL_PATH}"
-    return SKILL_PATH.read_text(encoding="utf-8")
+    # SKILL.md plus its references/ — the scenarios and per-pair rules live there.
+    refs = sorted((SKILL_PATH.parent / "references").glob("*.md"))
+    return "\n".join(p.read_text(encoding="utf-8") for p in (SKILL_PATH, *refs))
 
 
 def _section(text: str, header: str) -> str:

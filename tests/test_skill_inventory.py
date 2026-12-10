@@ -98,6 +98,13 @@ def skill_text() -> str:
 
 
 @pytest.fixture(scope="module")
+def skill_bundle_text(skill_text: str) -> str:
+    """SKILL.md plus its ``references/*.md`` — everything the agent can read."""
+    refs = sorted((SKILL_PATH.parent / "references").glob("*.md"))
+    return "\n".join([skill_text, *(p.read_text(encoding="utf-8") for p in refs)])
+
+
+@pytest.fixture(scope="module")
 def readme_text() -> str:
     assert README_PATH.exists(), f"README.md missing at {README_PATH}"
     return README_PATH.read_text(encoding="utf-8")
@@ -215,8 +222,8 @@ def test_rich_send_flags_exist_in_cli() -> None:
     )
 
 
-def test_rich_send_flags_documented_in_skill(skill_text: str) -> None:
-    missing = [flag for flag in RICH_SEND_FLAGS if flag not in skill_text]
+def test_rich_send_flags_documented_in_skill(skill_bundle_text: str) -> None:
+    missing = [flag for flag in RICH_SEND_FLAGS if flag not in skill_bundle_text]
     assert not missing, (
         "rich-send flags missing from SKILL.md — the agent cannot use a flag "
         f"it has never read about: {missing}"
@@ -228,11 +235,11 @@ def test_rich_send_flags_documented_in_readme(readme_text: str) -> None:
     assert not missing, f"rich-send flags missing from README.md: {missing}"
 
 
-def test_skill_documents_the_media_grouping_dialogue(skill_text: str) -> None:
+def test_skill_documents_the_media_grouping_dialogue(skill_bundle_text: str) -> None:
     # The dry-run reports the runs; the skill is what turns that list into
     # a question for the human instead of a silent default.
     for marker in ("rich_markdown_groups", "AskUserQuestion", "Slideshow"):
-        assert marker in skill_text, (
+        assert marker in skill_bundle_text, (
             f"SKILL.md no longer documents the media-grouping dialogue ({marker!r} "
             "missing) — a rich send with media runs would be grouped without asking"
         )
