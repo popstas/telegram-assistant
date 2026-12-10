@@ -11,6 +11,10 @@
 
 - messages: Send audio --file as a playable track with ffprobe duration
 
+### Documentation
+
+- skill: Split SKILL.md into references/
+
 ## v0.12.1 - 2026-11-25
 
 ### Features
