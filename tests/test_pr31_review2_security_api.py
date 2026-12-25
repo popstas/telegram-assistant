@@ -21,6 +21,8 @@ from telegram_assistant.http_api.app import create_app
 from telegram_assistant.messages import TelethonMessageExtrasBackend
 from telegram_assistant.messages.downloads import (
     DownloadError,
+    _make_pinned_transport,
+    _normalize_host_key,
     download_url_to_temp,
     validate_download_url,
 )
@@ -529,6 +531,58 @@ async def test_ssrf_blocks_redirects_to_internal_targets_and_allows_public(
             assert fh.read() == b"\xff\xd8\xffPUBLIC_OK"
     finally:
         os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_ssrf_rejects_explicit_port_zero_and_normalizes_idna_pinned_ips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpcore
+
+    # Explicit port 0 must be rejected (not coerced to default port 80/443)
+    for bad_url in (
+        "http://93.184.216.34:0/a.png",
+        "https://public.example:0/a.png",
+    ):
+        with pytest.raises(DownloadError, match="invalid URL port"):
+            await download_url_to_temp(
+                bad_url,
+                transport=httpx.MockTransport(
+                    lambda _req: (_ for _ in ()).throw(AssertionError("must not connect"))
+                ),
+            )
+
+    # Unicode IDN host and its ASCII punycode form normalize to the same pinned_ips key
+    assert _normalize_host_key("bücher.example") == "xn--bcher-kva.example"
+    assert _normalize_host_key("XN--BCHER-KVA.EXAMPLE.") == "xn--bcher-kva.example"
+
+    pinned_ips: dict[str, list[str]] = {
+        _normalize_host_key("bücher.example"): ["93.184.216.34"]
+    }
+    transport = _make_pinned_transport(pinned_ips)
+    backend = transport._pool._network_backend
+
+    dialed: list[tuple[str, int]] = []
+
+    async def _fake_connect_tcp(
+        self: Any,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        dialed.append((host, port))
+        return SimpleNamespace()
+
+    def _forbid_dns(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("socket.getaddrinfo must not be called for pinned IDN host")
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", _fake_connect_tcp)
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid_dns)
+
+    await backend.connect_tcp("xn--bcher-kva.example", 443)
+    assert dialed == [("93.184.216.34", 443)]
 
 
 def test_http_stories_and_stickers_return_400_on_ssrf_file_url(tmp_path: Path) -> None:

@@ -82,6 +82,17 @@ def _try_parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
         return None
 
 
+def _normalize_host_key(host: str) -> str:
+    """Normalize a hostname (including Unicode IDNs) to ASCII punycode for pin lookup."""
+    cleaned = host.strip().rstrip(".").lower()
+    if not cleaned or _try_parse_ip(cleaned) is not None:
+        return cleaned
+    try:
+        return cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return cleaned
+
+
 def _parse_and_validate_url_static(url: str) -> tuple[str, int]:
     """Validate URL scheme, hostname, port, and literal IP/localhost rules without DNS."""
     if not isinstance(url, str) or not url.strip():
@@ -94,9 +105,10 @@ def _parse_and_validate_url_static(url: str) -> tuple[str, int]:
     if not hostname or not hostname.strip():
         raise DownloadError("file URL must include a valid hostname")
     try:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        raw_port = parsed.port
     except ValueError as exc:
         raise DownloadError(f"invalid URL port in {url!r}") from exc
+    port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
     if port <= 0 or port > 65535:
         raise DownloadError(f"invalid URL port {port} in {url!r}")
 
@@ -178,7 +190,7 @@ def _make_pinned_transport(pinned_ips: dict[str, list[str]]) -> Any:
             local_address: str | None = None,
             socket_options: Iterable[Any] | None = None,
         ) -> httpcore.AsyncNetworkStream:
-            candidates = pinned_ips.get(host.lower())
+            candidates = pinned_ips.get(_normalize_host_key(host))
             if not candidates:
                 host_for_url = (
                     f"[{host}]" if ":" in host and not host.startswith("[") else host
@@ -231,7 +243,7 @@ async def _httpx_fetcher(
             ips = await validate_download_url(current_url)
             parsed = urlparse(current_url)
             assert parsed.hostname is not None
-            pinned_ips[parsed.hostname.lower()] = ips
+            pinned_ips[_normalize_host_key(parsed.hostname)] = ips
 
             async with client.stream("GET", current_url) as response:
                 if response.status_code in _REDIRECT_STATUSES:
