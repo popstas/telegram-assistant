@@ -129,6 +129,7 @@ async def test_supervisor_records_allowed_events_and_replaces_account(
         await handler(SimpleNamespace(chat_id=10, message=message))
         await handler(SimpleNamespace(chat_id=99, message=message))
         await handler(SimpleNamespace(chat_id=777000, message=message))
+        await watcher.drain()
         recorded = watcher.store.events()["events"]
         assert [row["chat_id"] for row in recorded] == [10, 777000]
         assert recorded[1]["payload"]["text"] is None

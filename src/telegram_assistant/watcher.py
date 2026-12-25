@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac
 import json
@@ -11,7 +12,8 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +64,8 @@ _WEBHOOK_BACKOFF_SECONDS = (2.0, 10.0, 30.0, 120.0, 600.0)
 _DEFAULT_DEDUP_WINDOW_SECONDS = 60.0
 _DEFAULT_MSG_INDEX_LIMIT = 50_000
 _DEFAULT_PRUNE_INTERVAL_SECONDS = 300.0
+_DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 10.0
+_QUEUE_DRAIN_SENTINEL = object()
 _MESSAGE_UPDATE_TYPES = frozenset(
     {
         "UpdateNewMessage",
@@ -2528,6 +2532,7 @@ class WatcherSupervisor:
         config_path: Path | None = None,
         alert_emitter: AlertEmitter | None = None,
         webhook_http_client: Any | None = None,
+        shutdown_drain_timeout_seconds: float | None = None,
     ):
         self.config = config
         self.config_path = config_path
@@ -2536,6 +2541,24 @@ class WatcherSupervisor:
         self._task: asyncio.Task | None = None
         self._worker_tasks: dict[str, asyncio.Task] = {}
         self._stop = asyncio.Event()
+        self._stopping = False
+        self._drain_timed_out = False
+        if shutdown_drain_timeout_seconds is not None:
+            self._shutdown_drain_timeout_seconds = max(0.0, float(shutdown_drain_timeout_seconds))
+        else:
+            self._shutdown_drain_timeout_seconds = max(
+                0.0,
+                float(
+                    getattr(
+                        getattr(config, "watcher", None),
+                        "shutdown_drain_timeout_seconds",
+                        _DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+                    )
+                ),
+            )
+        self._db_executor: ThreadPoolExecutor | None = None
+        self._account_queues: dict[str, asyncio.Queue[Any]] = {}
+        self._account_consumers: dict[str, asyncio.Task[None]] = {}
         self._client = None
         self._handlers: list[tuple[Any, Any]] = []
         self._account: str | None = None
@@ -2571,11 +2594,157 @@ class WatcherSupervisor:
 
     @property
     def is_running(self) -> bool:
-        if self._stop.is_set():
+        if self._stopping or self._stop.is_set():
             return False
         if self._task is not None and not self._task.done():
             return True
         return any(not t.done() for t in self._worker_tasks.values())
+
+    def _ensure_db_executor(self) -> ThreadPoolExecutor:
+        if self._db_executor is None:
+            self._db_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="watcher-db",
+            )
+        return self._db_executor
+
+    def _shutdown_db_executor(
+        self, *, wait: bool = True, cancel_futures: bool = False
+    ) -> None:
+        executor = self._db_executor
+        self._db_executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    async def _run_db(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        executor = self._ensure_db_executor()
+        if kwargs:
+            call: Callable[[], Any] = functools.partial(func, *args, **kwargs)
+        elif args:
+            call = functools.partial(func, *args)
+        else:
+            call = func
+        return await loop.run_in_executor(executor, call)
+
+    def _ensure_account_consumer(self, account_id: str) -> asyncio.Queue[Any]:
+        queue = self._account_queues.get(account_id)
+        consumer = self._account_consumers.get(account_id)
+        if queue is None or consumer is None or consumer.done():
+            queue = asyncio.Queue()
+            self._account_queues[account_id] = queue
+            self._account_consumers[account_id] = asyncio.create_task(
+                self._consume_account_queue(account_id, queue),
+                name=f"watcher-consumer-{account_id}",
+            )
+        return queue
+
+    async def _consume_account_queue(
+        self, account_id: str, queue: asyncio.Queue[Any]
+    ) -> None:
+        while True:
+            item = await queue.get()
+            try:
+                if item is _QUEUE_DRAIN_SENTINEL:
+                    return
+                await item()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Guarded per-item callback already logged and recorded error status.
+                pass
+            finally:
+                queue.task_done()
+
+    async def _join_account_queue(self, account_id: str) -> None:
+        queue = self._account_queues.get(account_id)
+        consumer = self._account_consumers.get(account_id)
+        if queue is None or consumer is None or consumer.done():
+            return
+        join_task = asyncio.create_task(queue.join())
+        try:
+            done, _pending = await asyncio.wait(
+                {join_task, consumer},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if join_task in done:
+                await join_task
+        finally:
+            if not join_task.done():
+                join_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await join_task
+
+    async def drain(
+        self, account_id: str | None = None, *, timeout: float | None = None
+    ) -> bool:
+        """Wait until all currently enqueued updates for one or all accounts are processed."""
+        await asyncio.sleep(0)
+        targets = (
+            [account_id]
+            if account_id is not None
+            else list(self._account_queues.keys())
+        )
+        coros = [self._join_account_queue(acc) for acc in targets]
+        if not coros:
+            return True
+        gather_coro = asyncio.gather(*coros)
+        if timeout is None:
+            await gather_coro
+            return True
+        try:
+            await asyncio.wait_for(gather_coro, timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
+
+    async def _drain_and_close_consumers(self, *, timeout: float) -> bool:
+        """Drain all per-account queues and stop their consumer tasks within ``timeout``."""
+        if not self._account_consumers:
+            self._account_queues.clear()
+            return True
+
+        active_consumers: list[asyncio.Task[None]] = []
+        for account_id, consumer in list(self._account_consumers.items()):
+            if consumer.done():
+                continue
+            queue = self._account_queues.get(account_id)
+            if queue is not None:
+                queue.put_nowait(_QUEUE_DRAIN_SENTINEL)
+            active_consumers.append(consumer)
+
+        if not active_consumers:
+            self._account_consumers.clear()
+            self._account_queues.clear()
+            return True
+
+        timed_out = False
+        try:
+            done, pending = await asyncio.wait(
+                active_consumers, timeout=max(0.0, timeout)
+            )
+            timed_out = bool(pending)
+            if timed_out:
+                remaining_queued = sum(
+                    q.qsize() for q in self._account_queues.values()
+                )
+                logger.warning(
+                    "watcher_shutdown_drain_timeout",
+                    timeout_seconds=timeout,
+                    pending_consumers=len(pending),
+                    remaining_queued=remaining_queued,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+        finally:
+            self._account_consumers.clear()
+            self._account_queues.clear()
+
+        return not timed_out
 
     def _folder_cache(self, account_id: str) -> FolderMembershipCache:
         if self.store is not None:
@@ -2640,7 +2809,9 @@ class WatcherSupervisor:
         settings = getattr(self.config, "watcher", None)
         if settings is None or not settings.enabled or self._task is not None or self._worker_tasks:
             return
-        self.store = await asyncio.to_thread(
+        self._stopping = False
+        self._drain_timed_out = False
+        self.store = await self._run_db(
             WatcherStore,
             self.database_path,
             retain=settings.retain_event_count,
@@ -2671,7 +2842,7 @@ class WatcherSupervisor:
                         continue
 
                     async def before_connect(client, selected=account_id):
-                        if not self._stop.is_set():
+                        if not self._stopping and not self._stop.is_set():
                             await self._attach_worker(selected, client, recover=False)
 
                     manager.configure_watcher(before_connect)
@@ -2706,7 +2877,7 @@ class WatcherSupervisor:
                         continue
 
                     async def before_connect(client, selected=selected):
-                        if self._stop.is_set():
+                        if self._stopping or self._stop.is_set():
                             return
                         if selected == self._failover_target or (
                             self._failover_electing and self._account is None
@@ -2742,7 +2913,7 @@ class WatcherSupervisor:
             except TimeoutError:
                 if self.store is not None:
                     try:
-                        await asyncio.to_thread(self.store.prune)
+                        await self._run_db(self.store.prune)
                     except Exception as exc:
                         logger.warning("watcher_prune_failed", error_type=type(exc).__name__)
 
@@ -2782,9 +2953,64 @@ class WatcherSupervisor:
         self._config_stat_key = stat_key
         return True
 
+    def _remove_registered_handlers(self) -> list[Any]:
+        """Detach event handlers from attached clients without bumping generation yet."""
+        clients: list[Any] = []
+        if self._client is not None:
+            for callback, builder in self._handlers:
+                self._client.remove_event_handler(callback, builder)
+            self._handlers.clear()
+            clients.append(self._client)
+        for account_id, client in list(self._worker_clients.items()):
+            handlers = self._worker_handlers.pop(account_id, [])
+            if client is not None:
+                for callback, builder in handlers:
+                    client.remove_event_handler(callback, builder)
+                clients.append(client)
+        return clients
+
     async def stop(self) -> None:
-        self._stop.set()
+        self._stopping = True
+        drain_timed_out = False
+        deadline = time.monotonic() + self._shutdown_drain_timeout_seconds
         try:
+            # 1. Stop accepting new Telethon updates immediately while allowing
+            #    any already-scheduled Telethon dispatch tasks to finish enqueueing.
+            attached_clients = self._remove_registered_handlers()
+            await asyncio.sleep(0)
+
+            in_flight_tasks: set[asyncio.Task[Any]] = set()
+            for client in attached_clients:
+                tasks_attr = getattr(client, "_event_handler_tasks", None)
+                if tasks_attr:
+                    for task in list(tasks_attr):
+                        if isinstance(task, asyncio.Task) and not task.done():
+                            in_flight_tasks.add(task)
+            if in_flight_tasks:
+                remaining = max(0.0, deadline - time.monotonic())
+                _done, pending_client_tasks = await asyncio.wait(
+                    in_flight_tasks, timeout=remaining
+                )
+                if pending_client_tasks:
+                    drain_timed_out = True
+
+            # 2. Bump generations and clear client references so stale handlers
+            #    cannot enqueue anything later.
+            self._detach()
+            for acc in list(self._worker_clients):
+                self._detach_worker(acc)
+
+            # 3. Drain all per-account queues and stop consumer tasks BEFORE
+            #    disconnecting Telethon clients (bounded by shutdown_drain_timeout_seconds).
+            remaining = max(0.0, deadline - time.monotonic())
+            if not await self._drain_and_close_consumers(timeout=remaining):
+                drain_timed_out = True
+            self._drain_timed_out = drain_timed_out
+            if drain_timed_out:
+                self._shutdown_db_executor(wait=False, cancel_futures=True)
+
+            # 4. Signal supervisor/worker loops and auxiliary tasks to stop.
+            self._stop.set()
             if self._webhook_dispatcher is not None:
                 await self._webhook_dispatcher.stop()
                 self._webhook_dispatcher = None
@@ -2812,10 +3038,20 @@ class WatcherSupervisor:
                 await asyncio.gather(*self._worker_tasks.values(), return_exceptions=True)
                 self._worker_tasks.clear()
         finally:
+            self._stop.set()
             self._task = None
             self._detach()
             for acc in list(self._worker_clients):
                 self._detach_worker(acc)
+            if self._account_consumers:
+                for task in list(self._account_consumers.values()):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(
+                    *list(self._account_consumers.values()), return_exceptions=True
+                )
+                self._account_consumers.clear()
+                self._account_queues.clear()
             try:
                 for manager in self._configured_managers:
                     manager.configure_watcher(None)
@@ -2828,6 +3064,10 @@ class WatcherSupervisor:
                     raise BaseExceptionGroup("Watcher connections failed to close", errors)
             finally:
                 self._configured_managers.clear()
+                self._shutdown_db_executor(
+                    wait=not drain_timed_out, cancel_futures=drain_timed_out
+                )
+                self._stopping = False
                 if self._lease is not None:
                     self._lease.release()
                     self._lease = None
@@ -2876,12 +3116,12 @@ class WatcherSupervisor:
             return None
         get_q = getattr(registry, "get_quarantine", None)
         if callable(get_q):
-            return await asyncio.to_thread(
+            return await self._run_db(
                 get_q, account_id, database_path=self.database_path
             )
         is_q = getattr(registry, "is_quarantined", None)
         if callable(is_q):
-            quarantined = await asyncio.to_thread(
+            quarantined = await self._run_db(
                 is_q, account_id, database_path=self.database_path
             )
             if quarantined:
@@ -2921,7 +3161,7 @@ class WatcherSupervisor:
         registry = getattr(self.runtime, "registry", None)
         if registry is not None and hasattr(registry, "record_quarantine"):
             try:
-                await asyncio.to_thread(
+                await self._run_db(
                     registry.record_quarantine,
                     account_id,
                     safety.code,
@@ -2932,7 +3172,7 @@ class WatcherSupervisor:
                 logger.warning("watcher_quarantine_record_failed", error=str(q_exc))
         else:
             try:
-                await asyncio.to_thread(
+                await self._run_db(
                     lambda: RateGateStore(
                         self.database_path, account_id="default"
                     ).record_quarantine(account_id, safety.code, until_ts)
@@ -2941,7 +3181,7 @@ class WatcherSupervisor:
                 logger.warning("watcher_quarantine_record_failed", error=str(q_exc))
 
         if self.store is not None:
-            await asyncio.to_thread(
+            await self._run_db(
                 self.store.set_status,
                 status_key,
                 account_id,
@@ -2951,7 +3191,7 @@ class WatcherSupervisor:
                 last_rx_at=self._last_rx_iso.get(account_id),
                 mode=mode,
             )
-            _eid, _dup, persisted = await asyncio.to_thread(
+            _eid, _dup, persisted = await self._run_db(
                 self.store.append_event,
                 account_id,
                 self.config.watcher.role,
@@ -3009,7 +3249,7 @@ class WatcherSupervisor:
         )
         for effect_kind, data in side_effects:
             if effect_kind == "dialog_filter":
-                await asyncio.to_thread(
+                await self._run_db(
                     lambda d=data: _apply_dialog_filter_to_cache(
                         self._folder_cache(account_id),
                         d,
@@ -3018,7 +3258,7 @@ class WatcherSupervisor:
                 )
                 self._reset_authorizer_memberships(account_id)
             elif effect_kind == "dialog_filters_invalidate":
-                await asyncio.to_thread(lambda: self._folder_cache(account_id).clear())
+                await self._run_db(lambda: self._folder_cache(account_id).clear())
                 self._reset_authorizer_memberships(account_id)
             elif effect_kind == "channel_gap":
                 channel_id, pts = data
@@ -3152,17 +3392,15 @@ class WatcherSupervisor:
         webhooks = list(getattr(self.config.watcher, "webhooks", None) or ())
         webhooks_need_folders = any(getattr(wh, "folders", None) for wh in webhooks)
         allow_unresolved = _policy_allows_unresolved_deletes(effective.telegram.access)
+        queue = self._ensure_account_consumer(selected)
 
         async def handle_raw(event: Any) -> None:
             if not self._check_config():
                 return
             self.runtime._check_available()
-            if not is_current():
-                return
-            self._record_rx(selected)
             assert self.store is not None
             self_user_id = self._get_self_user_id(selected, client)
-            extracted, side_effects = await asyncio.to_thread(
+            extracted, side_effects = await self._run_db(
                 _extract_raw_events,
                 event,
                 account_id=selected,
@@ -3180,7 +3418,7 @@ class WatcherSupervisor:
                 )
 
             folder_by_name = (
-                await asyncio.to_thread(
+                await self._run_db(
                     lambda: _folder_map_by_name(self._folder_cache(selected))
                 )
                 if extracted and webhooks_need_folders
@@ -3196,9 +3434,7 @@ class WatcherSupervisor:
                 if not self._check_config():
                     return
                 self.runtime._check_available()
-                if not is_current():
-                    return
-                _eid, is_dup, persisted = await asyncio.to_thread(
+                _eid, is_dup, persisted = await self._run_db(
                     self.store.append_event,
                     selected,
                     self.config.watcher.role,
@@ -3220,9 +3456,6 @@ class WatcherSupervisor:
             if not self._check_config():
                 return
             self.runtime._check_available()
-            if not is_current():
-                return
-            self._record_rx(selected)
             chat_id = getattr(event, "chat_id", None)
             if chat_id is None:
                 return
@@ -3270,11 +3503,9 @@ class WatcherSupervisor:
             if not self._check_config():
                 return
             self.runtime._check_available()
-            if not is_current():
-                return
             assert self.store is not None
             folder_by_name = (
-                await asyncio.to_thread(
+                await self._run_db(
                     lambda: _folder_map_by_name(self._folder_cache(selected))
                 )
                 if ids and webhooks_need_folders
@@ -3282,10 +3513,10 @@ class WatcherSupervisor:
             )
             for message_id in ids:
                 if kind == "message.new" and not _is_channel_chat_id(chat_id):
-                    await asyncio.to_thread(
+                    await self._run_db(
                         self.store.index_message, selected, message_id, chat_id, topic_id
                     )
-                _eid, is_dup, persisted = await asyncio.to_thread(
+                _eid, is_dup, persisted = await self._run_db(
                     self.store.append_event,
                     selected,
                     self.config.watcher.role,
@@ -3303,33 +3534,43 @@ class WatcherSupervisor:
                 if not is_dup and persisted is not None:
                     self.event_bus.publish(persisted)
 
+        async def run_guarded(
+            fn: Callable[[Any], Awaitable[None]], event: Any
+        ) -> None:
+            try:
+                await fn(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                handled = await self._handle_safety_incident(
+                    selected, effective, exc, status_key=status_key, mode=mode
+                )
+                if not handled and self.store is not None:
+                    await self._run_db(
+                        self.store.set_status,
+                        status_key,
+                        selected,
+                        "recording_error",
+                        type(exc).__name__,
+                        health_state=self._health_states.get(selected, "healthy"),
+                        last_rx_at=self._last_rx_iso.get(selected),
+                        mode=mode,
+                    )
+                logger.error(
+                    "watcher_recording_failed",
+                    account_id=selected,
+                    error_type=type(exc).__name__,
+                )
+
         def wrap(fn: Callable[[Any], Awaitable[None]]) -> Callable[[Any], Awaitable[None]]:
             async def callback(event: Any) -> None:
-                try:
-                    await fn(event)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    handled = await self._handle_safety_incident(
-                        selected, effective, exc, status_key=status_key, mode=mode
-                    )
-                    if not handled and self.store is not None:
-                        await asyncio.to_thread(
-                            self.store.set_status,
-                            status_key,
-                            selected,
-                            "recording_error",
-                            type(exc).__name__,
-                            health_state=self._health_states.get(selected, "healthy"),
-                            last_rx_at=self._last_rx_iso.get(selected),
-                            mode=mode,
-                        )
-                    logger.error(
-                        "watcher_recording_failed",
-                        account_id=selected,
-                        error_type=type(exc).__name__,
-                    )
-                    raise
+                if not self._check_config():
+                    return
+                self.runtime._check_available()
+                if not is_current():
+                    return
+                self._record_rx(selected)
+                queue.put_nowait(functools.partial(run_guarded, fn, event))
 
             return callback
 
@@ -3439,7 +3680,20 @@ class WatcherSupervisor:
     async def _set_status_final(self, *args: Any, **kwargs: Any) -> None:
         if self.store is None:
             return
-        task = asyncio.ensure_future(asyncio.to_thread(self.store.set_status, *args, **kwargs))
+        task = asyncio.ensure_future(
+            self._run_db(self.store.set_status, *args, **kwargs)
+        )
+        if self._drain_timed_out:
+            bound = min(1.0, max(0.05, self._shutdown_drain_timeout_seconds))
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=bound)
+            except TimeoutError:
+                logger.warning("watcher_final_status_timeout")
+            except asyncio.CancelledError:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(task, timeout=bound)
+                raise
+            return
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -3450,7 +3704,7 @@ class WatcherSupervisor:
         settings = self.config.watcher
         assert self.store is not None
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._stopping:
                 if not self._check_config():
                     return
                 selected_for_err = self._account
@@ -3480,9 +3734,11 @@ class WatcherSupervisor:
                             client = await self.runtime.get_manager(selected).get_client(quiet=True)
                         finally:
                             self._failover_electing = False
+                    if self._stopping or self._stop.is_set():
+                        break
                     if client is not self._client or selected != self._account:
                         await asyncio.wait_for(self._attach(selected, client), timeout=15)
-                    await asyncio.to_thread(
+                    await self._run_db(
                         self.store.set_status,
                         settings.role,
                         selected,
@@ -3509,7 +3765,7 @@ class WatcherSupervisor:
                             handled = False
                     self._detach()
                     if not handled:
-                        await asyncio.to_thread(
+                        await self._run_db(
                             self.store.set_status,
                             settings.role,
                             None,
@@ -3534,7 +3790,7 @@ class WatcherSupervisor:
         assert self.store is not None
         exited_on_quarantine = False
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._stopping:
                 if not self._check_config():
                     return
                 if self._health_states.get(account_id) in {"frozen", "banned", "revoked"}:
@@ -3550,7 +3806,7 @@ class WatcherSupervisor:
                         if health_state not in {"frozen", "banned", "revoked"}:
                             health_state = "degraded"
                             self._health_states[account_id] = health_state
-                        await asyncio.to_thread(
+                        await self._run_db(
                             self.store.set_status,
                             status_key,
                             account_id,
@@ -3579,12 +3835,14 @@ class WatcherSupervisor:
                             client = None
                     if client is None:
                         client = await manager.get_client(quiet=True)
+                        if self._stopping or self._stop.is_set():
+                            break
                         await asyncio.wait_for(
                             self._attach_worker(account_id, client), timeout=15
                         )
                     if self._health_states.get(account_id) == "degraded":
                         self._health_states[account_id] = "healthy"
-                    await asyncio.to_thread(
+                    await self._run_db(
                         self.store.set_status,
                         status_key,
                         account_id,
@@ -3619,7 +3877,7 @@ class WatcherSupervisor:
                             exited_on_quarantine = True
                             return
                         continue
-                    await asyncio.to_thread(
+                    await self._run_db(
                         self.store.set_status,
                         status_key,
                         account_id,

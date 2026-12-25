@@ -293,6 +293,7 @@ async def test_event_driven_folder_cache_update_and_invalidation(tmp_path, minim
         )
         await raw_handler(msg_1001)
         await raw_handler(msg_2002)
+        await supervisor.drain()
         evts = supervisor.store.events(kinds=["message.new"])["events"]
         assert [e["chat_id"] for e in evts] == [-1001001]
 
@@ -324,6 +325,7 @@ async def test_event_driven_folder_cache_update_and_invalidation(tmp_path, minim
             pts_count=1,
         )
         await raw_handler(msg_2002_after)
+        await supervisor.drain()
         evts2 = supervisor.store.events(kinds=["message.new"])["events"]
         assert [e["chat_id"] for e in evts2] == [-1001001, -1002002]
 
@@ -341,6 +343,7 @@ async def test_event_driven_folder_cache_update_and_invalidation(tmp_path, minim
         ):
             cache.save({2: ("Clients", {1001})}, time.time())
             await raw_handler(inv_update)
+            await supervisor.drain()
             assert cache.load() is None
     finally:
         await supervisor.stop()
@@ -505,6 +508,7 @@ async def test_raw_pipeline_rich_message_metadata_and_topic_id(tmp_path, minimal
             ],
         )
         await raw_handler(types.UpdateNewChannelMessage(message=msg, pts=1, pts_count=1))
+        await supervisor.drain()
 
         evts = supervisor.store.events()["events"]
         assert len(evts) == 1
@@ -554,6 +558,7 @@ async def test_local_dm_delete_index_resolves_and_records_unresolved(tmp_path, m
         # Delete known message 101 AND unknown message 999 -> 0 RPC!
         del_update = types.UpdateDeleteMessages(messages=[101, 999], pts=2, pts_count=2)
         await raw_handler(del_update)
+        await supervisor.drain()
 
         deletes = supervisor.store.events(kinds=["message.deleted"])["events"]
         assert len(deletes) == 2
@@ -602,6 +607,7 @@ async def test_raw_message_service_events(tmp_path, minimal_config_yaml):
                 reply_to=types.MessageReplyHeader(reply_to_msg_id=100, forum_topic=True),
             )
             await raw_handler(types.UpdateNewChannelMessage(message=svc, pts=idx, pts_count=1))
+        await supervisor.drain()
 
         evts = supervisor.store.events()["events"]
         kinds = [e["kind"] for e in evts]
@@ -675,6 +681,7 @@ async def test_participant_updated_invite_attribution_and_self_admin_rights_chan
             new_participant=types.ChannelParticipant(user_id=9001, date=now),
         )
         await raw_handler(demote_self)
+        await supervisor.drain()
 
         evts = supervisor.store.events()["events"]
         assert [e["kind"] for e in evts] == [
@@ -735,6 +742,7 @@ async def test_join_requests_pins_reactions_read_state_notify_and_channel_gap(
         ]
         for upd in updates:
             await raw_handler(upd)
+        await supervisor.drain()
 
         evts = supervisor.store.events()["events"]
         assert [e["kind"] for e in evts] == [
@@ -794,6 +802,7 @@ async def test_service_notices_777000_and_spambot_never_expose_codes(tmp_path, m
         )
         await raw_handler(login_code_msg)
         await raw_handler(spambot_msg)
+        await supervisor.drain()
 
         evts = supervisor.store.events()["events"]
         svc_ev = next(e for e in evts if e["chat_id"] == TELEGRAM_SERVICE_CHAT_ID)
@@ -1173,7 +1182,9 @@ async def test_multi_active_mode_and_cross_account_dedup(tmp_path, minimal_confi
             pts_count=1,
         )
         await raw1(channel_upd)
+        await supervisor.drain("acc1")
         await raw2(channel_upd)
+        await supervisor.drain("acc2")
 
         # Default events() returns ONLY 1 primary event with seen_by_accounts == ["acc1", "acc2"]!
         primary_evts = supervisor.store.events(chat_id=-100999888)["events"]
@@ -1203,6 +1214,7 @@ async def test_multi_active_mode_and_cross_account_dedup(tmp_path, minimal_confi
         )
         await raw1(dm_upd)
         await raw2(dm_upd)
+        await supervisor.drain()
         dm_evts = supervisor.store.events(chat_id=555)["events"]
         assert len(dm_evts) == 2
         assert {e["account_id"] for e in dm_evts} == {"acc1", "acc2"}
