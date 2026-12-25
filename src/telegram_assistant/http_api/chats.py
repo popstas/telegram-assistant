@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import BaseModel, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 
 from telegram_assistant.access import AccessDenied
 from telegram_assistant.chats import (
@@ -227,6 +227,7 @@ class ChatSettingsBody(_ChatTargetBody):
 
 
 class ChatTransferOwnershipBody(_ChatTargetBody):
+    model_config = ConfigDict(hide_input_in_errors=True)
     user: str | int
     password: SecretStr | None = None
     force: bool = False

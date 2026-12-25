@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from telegram_assistant.access import AccessDenied, AccessLevel
+from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
 from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import TelethonFolderBackend
 from telegram_assistant.http_api.access import (
@@ -42,6 +42,11 @@ _STORY_LOCAL_FILE_ERROR = (
     "HTTP server-local file paths are not supported; pass file_base64 with "
     "filename or file_url"
 )
+_ACTION_ACCESS_LEVEL: dict[str, AccessLevel] = {
+    "list": AccessLevel.READ,
+    "send": AccessLevel.WRITE,
+    "delete": AccessLevel.DELETE,
+}
 
 
 class StorySendBody(BaseModel):
@@ -85,6 +90,81 @@ async def _get_stories_backends(request: Request):
     return TelethonStoriesBackend(client), TelethonFolderBackend(client)
 
 
+async def _resolve_self_user_id(request: Request, backend: Any) -> int | None:
+    cfg = getattr(request.app.state, "config", None)
+    tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
+    cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
+    if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
+        return int(cfg_uid)
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    account_id = getattr(cfg, "account_id", None) if cfg is not None else None
+    target_account = account_id or "default"
+    if rate_gate is not None and hasattr(rate_gate, "list_account_identities"):
+        try:
+            for row in rate_gate.list_account_identities():
+                if row.get("account_id") == target_account:
+                    uid = row.get("user_id")
+                    if isinstance(uid, int) and not isinstance(uid, bool):
+                        return int(uid)
+        except Exception:
+            pass
+    client = getattr(backend, "_client", None)
+    if client is None:
+        manager = getattr(request.app.state, "session_manager", None)
+        if manager is not None and callable(getattr(manager, "get_client", None)):
+            try:
+                client = await manager.get_client()
+            except Exception:
+                client = None
+    get_me = getattr(client, "get_me", None) if client is not None else None
+    if callable(get_me):
+        try:
+            me = await get_me()
+            me_id = getattr(me, "id", None)
+            if isinstance(me_id, int) and not isinstance(me_id, bool):
+                return int(me_id)
+        except Exception:
+            pass
+    return None
+
+
+async def _require_story_access(
+    request: Request,
+    *,
+    authorizer: Authorizer,
+    backend: Any,
+    peer_id: int | None,
+    level: AccessLevel,
+) -> None:
+    if not authorizer.enabled:
+        return
+    if peer_id is not None:
+        await authorizer.require(peer_id, level)
+        return
+    self_uid = await _resolve_self_user_id(request, backend)
+    if self_uid is not None:
+        await authorizer.require(self_uid, level)
+        return
+    # Self user ID could not be determined; under an active deny-by-default
+    # access policy, only an explicit wildcard `all: true` rule granting
+    # `level` can authorize account-level stories.
+    cfg = getattr(request.app.state, "config", None)
+    access = getattr(getattr(cfg, "telegram", None), "access", None)
+    default_caps: set[AccessLevel] = set()
+    if access is not None:
+        for rule in access.rules:
+            if rule.all:
+                for perm in rule.effective_permissions:
+                    default_caps.add(AccessLevel[perm.upper()])
+    if level not in default_caps:
+        raise AccessDenied(
+            chat_ref="self",
+            required_level=level,
+            granted_caps=default_caps,
+            matched_rule="all" if default_caps else None,
+        )
+
+
 async def _resolve_peer(
     request: Request,
     *,
@@ -97,6 +177,8 @@ async def _resolve_peer(
             detail="Provide at most one of telegram_chat_id or entity",
         )
     if entity is not None:
+        if isinstance(entity, str) and not entity.strip():
+            return None
         return await resolve_entity_chat_id(request, entity)
     return telegram_chat_id
 
@@ -109,6 +191,9 @@ async def run_stories_action(
     before_mutate: Callable[[int | None, Any], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
     try:
+        required_level = _ACTION_ACCESS_LEVEL.get(action)
+        if required_level is None:
+            raise ValueError(f"Unknown stories action: {action}")
         if action == "send" and payload.get("file") is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -125,6 +210,13 @@ async def run_stories_action(
             if inspect.isawaitable(hook_res):
                 await hook_res
         authorizer = build_authorizer(request, folder_backend=folder_backend)
+        await _require_story_access(
+            request,
+            authorizer=authorizer,
+            backend=backend,
+            peer_id=peer_id,
+            level=required_level,
+        )
 
         if action == "list":
             res = await list_stories(
@@ -165,8 +257,6 @@ async def run_stories_action(
                 return res.to_dict()
             url_str = str(file_url)
             validate_file_urls([url_str])
-            if peer_id is not None:
-                await authorizer.require(peer_id, AccessLevel.WRITE)
             downloader = make_url_downloader(
                 fetcher=getattr(request.app.state, "attachment_fetcher", None)
             )

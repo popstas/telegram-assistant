@@ -17,7 +17,7 @@ from fastapi import HTTPException, status
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from telegram_assistant import __version__
 from telegram_assistant.access import AccessDenied, AccessLevel
@@ -512,11 +512,17 @@ def _raise_from_exception(exc: Exception) -> NoReturn:
     if isinstance(exc, HTTPException):
         _raise_from_http(exc)
     if isinstance(exc, ValidationError):
+        from telegram_assistant.http_api.app import (
+            format_validation_error_message,
+            redact_validation_errors,
+        )
+
+        redacted_errors = redact_validation_errors(exc.errors())
         _raise_tool_error(
             code="invalid_request",
             status_code=status.HTTP_400_BAD_REQUEST,
-            message=str(exc),
-            detail=exc.errors(),
+            message=format_validation_error_message(redacted_errors),
+            detail=redacted_errors,
         )
     translated = translate_access_error(exc)
     if translated is not None:
@@ -1251,6 +1257,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
     """Register all telegram_-prefixed tools on ``server``."""
 
     def account_tool(**options):
+        extra_args: Literal["forbid", "ignore"] | None = options.pop("extra_args", None)
+        hide_input_in_errors: bool | None = options.pop("hide_input_in_errors", None)
+
         def decorate(function):
             signature = inspect.signature(function, eval_str=True)
             parameters = [
@@ -1439,7 +1448,33 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                         ) from exc
 
             selected_call.__signature__ = signature.replace(parameters=parameters)
-            return server.tool(**options)(selected_call)
+            registered = server.tool(**options)(selected_call)
+
+            from telegram_assistant.http_api.app import is_secret_field_name
+
+            should_hide_input = (
+                bool(hide_input_in_errors)
+                if hide_input_in_errors is not None
+                else any(is_secret_field_name(p) for p in signature.parameters)
+            )
+            if extra_args is not None or should_hide_input:
+                tool_obj = server._tool_manager.get_tool(name)
+                if tool_obj is not None:
+                    cfg_kwargs: dict[str, Any] = {"arbitrary_types_allowed": True}
+                    if extra_args is not None:
+                        cfg_kwargs["extra"] = extra_args
+                    if should_hide_input:
+                        cfg_kwargs["hide_input_in_errors"] = True
+                    old_model = tool_obj.fn_metadata.arg_model
+                    new_model = type(
+                        old_model.__name__,
+                        (old_model,),
+                        {"model_config": ConfigDict(**cfg_kwargs)},
+                    )
+                    tool_obj.fn_metadata.arg_model = new_model
+                    tool_obj.parameters = new_model.model_json_schema(by_alias=True)
+
+            return registered
 
         return decorate
 
@@ -3572,6 +3607,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_members_restrict",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_members_restrict(
         user: str,
@@ -4885,6 +4921,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_chats_transfer_ownership",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
+        hide_input_in_errors=True,
     )
     async def telegram_chats_transfer_ownership(
         user: str | int,

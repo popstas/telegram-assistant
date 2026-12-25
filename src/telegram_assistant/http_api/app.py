@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from filelock import Timeout as FileLockTimeout
+from pydantic import SecretStr, ValidationError
 from starlette.responses import JSONResponse
 
 from telegram_assistant import __version__
@@ -94,6 +99,131 @@ from telegram_assistant.topics import TopicBackend
 from telegram_assistant.watcher import WatcherSupervisor
 
 _log = get_logger(__name__)
+
+_REDACTED_VALUE = "[REDACTED]"
+_SECRET_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "password",
+        "passcode",
+        "passwd",
+        "pwd",
+        "token",
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "id_token",
+        "secret",
+        "client_secret",
+        "signing_secret",
+        "api_hash",
+        "auth_key",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "session_string",
+        "private_key",
+    }
+)
+_SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passcode",
+    "secret",
+    "api_hash",
+    "auth_key",
+    "bearer_token",
+    "access_token",
+    "refresh_token",
+    "private_key",
+)
+_SECRET_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"""(["'](?:[^"']*?(?:password|passcode|passwd|secret|api_hash|auth_key|authorization|token|private_key)[^"']*?)["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s\}\]]+)""",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"""(\b(?:password|passcode|passwd|secret|api_hash|auth_key|authorization|token|private_key)\b\s*=\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;\}]+)""",
+        re.IGNORECASE,
+    ),
+)
+
+
+def is_secret_field_name(name: Any) -> bool:
+    """Return True when ``name`` identifies a sensitive/secret field."""
+    if not isinstance(name, str):
+        return False
+    lower = name.strip().lower()
+    if lower in _SECRET_KEY_EXACT:
+        return True
+    return any(sub in lower for sub in _SECRET_KEY_SUBSTRINGS)
+
+
+def _scrub_text_secrets(text: str) -> str:
+    redacted = text
+    for pattern in _SECRET_TEXT_PATTERNS:
+        redacted = pattern.sub(rf'\1"{_REDACTED_VALUE}"', redacted)
+    return redacted
+
+
+def _scrub_secret_values(value: Any, *, key_is_secret: bool = False) -> Any:
+    if key_is_secret:
+        return None if value is None else _REDACTED_VALUE
+    if isinstance(value, SecretStr):
+        return _REDACTED_VALUE
+    if isinstance(value, dict):
+        return {
+            k: _scrub_secret_values(v, key_is_secret=is_secret_field_name(k))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_secret_values(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_secret_values(item) for item in value)
+    if isinstance(value, bytes):
+        decoded = value.decode("utf-8", errors="replace")
+        return _scrub_text_secrets(decoded)
+    if isinstance(value, str):
+        return _scrub_text_secrets(value)
+    if isinstance(value, BaseException):
+        return _scrub_text_secrets(str(value))
+    return value
+
+
+def redact_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
+    """Return a copy of Pydantic/FastAPI error dicts with secret inputs redacted."""
+    sanitized: list[dict[str, Any]] = []
+    for raw_err in errors:
+        if not isinstance(raw_err, dict):
+            sanitized.append(_scrub_secret_values(raw_err))
+            continue
+        err = dict(raw_err)
+        loc = err.get("loc")
+        loc_has_secret = isinstance(loc, (list, tuple)) and any(
+            is_secret_field_name(part) for part in loc
+        )
+        if "input" in err:
+            err["input"] = _scrub_secret_values(
+                err["input"], key_is_secret=loc_has_secret
+            )
+        if "ctx" in err:
+            err["ctx"] = _scrub_secret_values(err["ctx"])
+        if "msg" in err and isinstance(err["msg"], str):
+            err["msg"] = _scrub_text_secrets(err["msg"])
+        sanitized.append(err)
+    return sanitized
+
+
+def format_validation_error_message(errors: Sequence[dict[str, Any]]) -> str:
+    """Build a concise, secret-free error summary from redacted validation errors."""
+    parts: list[str] = []
+    for err in errors:
+        loc = err.get("loc")
+        msg = str(err.get("msg") or "validation error")
+        if isinstance(loc, (list, tuple)) and loc:
+            loc_text = ".".join(str(part) for part in loc)
+            parts.append(f"{loc_text}: {msg}")
+        else:
+            parts.append(msg)
+    return "; ".join(parts) if parts else "validation error"
 
 BotBackendFactory = Callable[[Request], BotBackend | None]
 ChatInspectBackendFactory = Callable[[Request], ChatInspectBackend | None]
@@ -1026,6 +1156,24 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(redact_validation_errors(exc.errors()))},
+        )
+
+    @app.exception_handler(ValidationError)
+    async def pydantic_validation_error_handler(
+        request: Request, exc: ValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(redact_validation_errors(exc.errors()))},
+        )
+
     @app.exception_handler(IdempotencyConflictError)
     async def operation_conflict(request: Request, exc: IdempotencyConflictError):
         return JSONResponse(
