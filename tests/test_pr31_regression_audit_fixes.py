@@ -766,6 +766,7 @@ def test_http_max_inline_wait_seconds_configurable_across_all_http_pacers(
     from telegram_assistant.http_api.groups import _build_group_pacer
     from telegram_assistant.http_api.invites import _build_invite_pacer
     from telegram_assistant.http_api.members import _build_member_pacer
+    from telegram_assistant.http_api.messages import _build_pin_pacer
 
     for target_wait in (2.5, 0.0):
         raw = yaml.safe_load(minimal_config_yaml)
@@ -791,6 +792,7 @@ def test_http_max_inline_wait_seconds_configurable_across_all_http_pacers(
             _build_member_pacer,
             _build_invite_pacer,
             _build_ttl_pacer,
+            _build_pin_pacer,
         ):
             pacer = builder(req)  # type: ignore[arg-type]
             assert pacer is not None

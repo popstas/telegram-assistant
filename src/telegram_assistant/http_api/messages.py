@@ -111,13 +111,24 @@ def _build_pin_pacer(request: Request) -> Pacer:
     retries apply, just without cross-process spacing.
     """
     config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
     interval = (
-        float(getattr(config.telegram, "pin_min_interval_seconds", 0.0))
-        if config is not None
+        float(getattr(tg, "pin_min_interval_seconds", 0.0) or 0.0)
+        if tg is not None
         else 0.0
     )
+    raw_inline = (
+        getattr(tg, "http_max_inline_wait_seconds", 10.0)
+        if tg is not None
+        else 10.0
+    )
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     gate = getattr(request.app.state, "rate_gate_store", None)
-    return Pacer(gate, min_interval_seconds=interval)
+    return Pacer(
+        gate,
+        min_interval_seconds=interval,
+        max_inline_wait_seconds=max_inline_wait,
+    )
 
 
 class Base64AttachmentBody(BaseModel):

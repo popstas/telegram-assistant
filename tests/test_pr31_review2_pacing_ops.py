@@ -466,6 +466,42 @@ def test_safe_config_templates_valid_and_document_step_delay_multiplication() ->
     assert "90" in readme
 
 
+@pytest.mark.asyncio
+async def test_http_pin_pacer_enforces_http_max_inline_wait_seconds(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+) -> None:
+    cfg = load_config_from_text(minimal_config_yaml)
+    cfg.telegram.http_max_inline_wait_seconds = 10.0
+    db_path = tmp_path / "pin_http.db"
+
+    class _FloodPinBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def pin_message(self, **_kw: Any) -> None:
+            self.calls += 1
+            raise FloodWaitError(25.0)
+
+    backend = _FloodPinBackend()
+    app = create_app(cfg, database_path=db_path)
+    app.state.pin_backend_factory = lambda _r: backend
+    headers = {"Authorization": f"Bearer {cfg.http.bearer_token}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/telegram/messages/pin",
+            headers=headers,
+            json={"telegram_chat_id": -1001, "message_id": 42},
+        )
+        assert resp.status_code == 429, resp.text
+        # 25s + 5s margin = 30s > 10s inline cap -> rejected after 1 attempt without sleeping
+        assert backend.calls == 1
+        assert int(resp.headers["Retry-After"]) >= 30
+
+
 # ---------------------------------------------------------------------------
 # Item 3: Bare positive ID resolution does not blindly misclassify as PeerChat
 # ---------------------------------------------------------------------------
@@ -543,6 +579,25 @@ async def test_resolve_chat_input_entity_rejects_unknown_bare_id_and_verifies_ba
     assert isinstance(peer, types.InputPeerChat)
     assert peer.chat_id == 4242
     assert basic_client.full_chat_calls == [4242]
+
+
+@pytest.mark.asyncio
+async def test_resolve_chat_input_entity_skips_dialogs_with_none_entity_id() -> None:
+    target_id = 3456789012
+    good_entity = SimpleNamespace(id=target_id, title="Target Supergroup")
+    expected_peer = types.InputPeerChannel(channel_id=target_id, access_hash=55)
+
+    class _NoneIdDialogClient:
+        async def get_input_entity(self, ref: Any) -> Any:
+            if ref is good_entity:
+                return expected_peer
+            raise ValueError(f"Could not find the input entity for {ref!r}")
+
+        async def iter_dialogs(self):
+            yield SimpleNamespace(entity=SimpleNamespace(id=None, title="Broken"))
+            yield SimpleNamespace(entity=good_entity)
+
+    assert await resolve_chat_input_entity(_NoneIdDialogClient(), target_id) == expected_peer
 
 
 # ---------------------------------------------------------------------------

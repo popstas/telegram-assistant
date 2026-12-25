@@ -53,7 +53,8 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
                     entity = getattr(dialog, "entity", None)
                     if entity is None:
                         continue
-                    if int(getattr(entity, "id", 0)) == chat_id:
+                    raw_id = getattr(entity, "id", None)
+                    if raw_id is not None and int(raw_id) == chat_id:
                         if type(entity).__name__ == "User":
                             user_fallback = entity
                             continue
