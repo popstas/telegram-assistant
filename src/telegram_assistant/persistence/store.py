@@ -265,22 +265,80 @@ class OperationStore:
                 ).fetchone()
                 return self._row_to_operation(existing)
 
+            if result is not None:
+                conn.execute(
+                    """
+                    UPDATE operations
+                       SET status = ?,
+                           result_payload = ?,
+                           error = ?,
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        new_status.value,
+                        _dumps(result),
+                        error,
+                        _iso(now),
+                        operation_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE operations
+                       SET status = ?,
+                           error = ?,
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        new_status.value,
+                        error,
+                        _iso(now),
+                        operation_id,
+                    ),
+                )
+            conn.execute("COMMIT")
+            updated = conn.execute(
+                "SELECT * FROM operations WHERE id = ?", (operation_id,)
+            ).fetchone()
+        return self._row_to_operation(updated)
+
+    def update_operation_result(
+        self, operation_id: str, result: dict[str, Any]
+    ) -> OperationRecord:
+        """Persist partial result metadata on a still-pending operation.
+
+        Used immediately after an irreversible creating RPC (such as
+        ``CreateChannelRequest``) succeeds so that any crash or subsequent
+        ``needs_review`` transition still exposes which Telegram object was
+        created and left partially configured.
+        """
+        self.get_operation(operation_id)
+        now = _utcnow()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM operations WHERE id = ?", (operation_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise OperationNotFoundError(operation_id)
+            if OperationStatus(row["status"]) != OperationStatus.PENDING:
+                conn.execute("ROLLBACK")
+                existing = conn.execute(
+                    "SELECT * FROM operations WHERE id = ?", (operation_id,)
+                ).fetchone()
+                return self._row_to_operation(existing)
             conn.execute(
                 """
                 UPDATE operations
-                   SET status = ?,
-                       result_payload = ?,
-                       error = ?,
+                   SET result_payload = ?,
                        updated_at = ?
                  WHERE id = ?
                 """,
-                (
-                    new_status.value,
-                    _dumps(result) if result is not None else None,
-                    error,
-                    _iso(now),
-                    operation_id,
-                ),
+                (_dumps(result), _iso(now), operation_id),
             )
             conn.execute("COMMIT")
             updated = conn.execute(
@@ -298,9 +356,15 @@ class OperationStore:
     def fail_operation(self, operation_id: str, error: str) -> OperationRecord:
         return self._transition(operation_id, OperationStatus.FAILED, error=error)
 
-    def mark_needs_review(self, operation_id: str, error: str) -> OperationRecord:
+    def mark_needs_review(
+        self,
+        operation_id: str,
+        error: str,
+        *,
+        result: dict[str, Any] | None = None,
+    ) -> OperationRecord:
         return self._transition(
-            operation_id, OperationStatus.NEEDS_REVIEW, error=error
+            operation_id, OperationStatus.NEEDS_REVIEW, result=result, error=error
         )
 
     def delete_operation(self, operation_id: str) -> bool:

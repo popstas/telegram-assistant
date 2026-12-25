@@ -18,7 +18,7 @@ import inspect
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -641,7 +641,8 @@ async def _execute_create(
     pacer: Pacer | None = None,
     account_id: str | None = None,
     sleep: SleepFn | None = None,
-    _side_effect_state: dict[str, bool] | None = None,
+    _side_effect_state: dict[str, Any] | None = None,
+    on_group_created: Callable[[int], None] | None = None,
 ) -> GroupCreateResult:
     invite_only = _validate_invite_only(
         request=request, config=config, plugins=plugins
@@ -685,8 +686,6 @@ async def _execute_create(
     has_enable_forum = hasattr(backend, "enable_forum")
 
     async def _do_create_supergroup() -> int:
-        if _side_effect_state is not None:
-            _side_effect_state["started"] = True
         return await backend.create_supergroup(
             title=effective_title,
             about=request.about,
@@ -700,6 +699,17 @@ async def _execute_create(
         )
     else:
         chat_id = await _do_create_supergroup()
+
+    # Only mark side effects started AFTER CreateChannel succeeds: a
+    # FloodWaitError from the creating RPC itself means Telegram rejected the
+    # call without creating a group, so the caller can safely retry after 429.
+    # Persist the newly created chat_id immediately so any subsequent failure
+    # exposes which chat was left partially configured.
+    if _side_effect_state is not None:
+        _side_effect_state["started"] = True
+        _side_effect_state["chat_id"] = chat_id
+    if on_group_created is not None:
+        on_group_created(chat_id)
 
     if enable_topics and has_enable_forum:
         await _step_pause()
@@ -1148,7 +1158,15 @@ async def create_group(
             )
 
     operation_id = begin.operation.id
-    side_effect_state: dict[str, bool] = {"started": False}
+    side_effect_state: dict[str, Any] = {"started": False, "chat_id": None}
+
+    def _on_group_created(created_chat_id: int) -> None:
+        if hasattr(store, "update_operation_result"):
+            store.update_operation_result(
+                operation_id,
+                {"telegram_chat_id": created_chat_id, "partial": True},
+            )
+
     try:
         result = await _execute_create(
             backend=backend,
@@ -1160,6 +1178,7 @@ async def create_group(
             account_id=account_id,
             sleep=sleep,
             _side_effect_state=side_effect_state,
+            on_group_created=_on_group_created,
         )
     except BudgetExceededError:
         # Budget check fires before any Telegram RPC — drop the just-opened
@@ -1167,14 +1186,22 @@ async def create_group(
         store.delete_operation(operation_id)
         raise
     except AccountSafetyError as exc:
+        created_chat_id = side_effect_state.get("chat_id")
+        chat_suffix = (
+            f" (chat_id={created_chat_id})"
+            if created_chat_id is not None
+            else ""
+        )
         store.mark_needs_review(
-            operation_id, f"account safety error ({exc.code}) during group create: {exc}"
+            operation_id,
+            f"account safety error ({exc.code}) during group create{chat_suffix}: {exc}",
         )
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,
             alert_sink=alert_sink,
             account_id=account_id,
+            chat_id=created_chat_id,
             operation_id=operation_id,
             operation="create_group",
         )
@@ -1186,11 +1213,20 @@ async def create_group(
         if not side_effect_state["started"]:
             store.delete_operation(operation_id)
             raise
-        # The supergroup is already live on Telegram by the time member
-        # population hits FLOOD_WAIT. Marking the operation `failed` would
-        # leave a half-populated chat with no clear path forward; promote it
-        # to `needs_review` so the operator can finish placement by hand.
-        op = store.mark_needs_review(operation_id, f"FLOOD_WAIT during group population: {exc}")
+        created_chat_id = side_effect_state.get("chat_id")
+        chat_suffix = (
+            f" (chat_id={created_chat_id})"
+            if created_chat_id is not None
+            else ""
+        )
+        # The supergroup is already live on Telegram by the time post-create
+        # setup hits FLOOD_WAIT. Marking the operation `failed` would leave a
+        # half-configured chat with no clear path forward; promote it to
+        # `needs_review` while preserving the persisted `telegram_chat_id`.
+        op = store.mark_needs_review(
+            operation_id,
+            f"FLOOD_WAIT during group population{chat_suffix}: {exc}",
+        )
         raise GroupCreateNeedsReview(str(exc)) from exc
     except GroupError:
         raise

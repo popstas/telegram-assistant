@@ -163,14 +163,28 @@ class Pacer:
             rand_uniform if rand_uniform is not None else random.uniform
         )
 
-    async def run(self, key: str, op: Callable[[], Awaitable[T]]) -> T:
-        """Pace, enforce budgets, run ``op``, and retry through FLOOD_WAIT pauses."""
+    async def run(
+        self,
+        key: str,
+        op: Callable[[], Awaitable[T]],
+        *,
+        consume_budget: bool = True,
+    ) -> T:
+        """Pace, enforce budgets, run ``op``, and retry through FLOOD_WAIT pauses.
+
+        Pass ``consume_budget=False`` for paired follow-up actions (such as the
+        unban half of a ``ban_unban`` removal) that must still respect slot
+        pacing and FLOOD_WAIT handling without being blocked by or consuming
+        hourly/daily quota.
+        """
         # Non-consuming pre-check prevents advancing the pacing gate when the
         # quota is already exhausted, while waiting for the slot BEFORE
         # consuming ensures an inline-wait 429 rejection never burns quota.
-        self._check_budget_available(key)
+        if consume_budget:
+            self._check_budget_available(key)
         attempts = 0
         budget_consumed = False
+        inline_waited = 0.0
         while True:
             # Re-taken on *every* attempt, not just the first. The retry sleep
             # below backs this caller off, and `block_until` tells the others to
@@ -180,8 +194,18 @@ class Pacer:
             # together at the retry boundary — the burst the gate exists to
             # prevent, on the one chat Telegram just flood-waited. Reserving
             # again makes the retry queue behind whoever booked in the meantime.
-            await self._wait_for_slot(key, attempts=attempts)
-            if not budget_consumed:
+            remaining_inline = (
+                max(self._max_inline_wait - inline_waited, 0.0)
+                if self._max_inline_wait is not None
+                else None
+            )
+            slot_wait = await self._wait_for_slot(
+                key,
+                attempts=attempts,
+                remaining_inline_wait=remaining_inline,
+            )
+            inline_waited += slot_wait
+            if consume_budget and not budget_consumed:
                 self._check_budget(key)
                 budget_consumed = True
             try:
@@ -206,7 +230,16 @@ class Pacer:
                         _log.warning(
                             "rate_gate_block_until_failed", key=key, error=str(gate_exc)
                         )
-                if attempts >= self._max_retries or pause > self._max_wait:
+                exceeds_inline = False
+                if self._max_inline_wait is not None:
+                    remaining_budget = max(self._max_inline_wait - inline_waited, 0.0)
+                    if pause > self._max_inline_wait + 1e-9 or pause > remaining_budget + 1e-9:
+                        exceeds_inline = True
+                if (
+                    attempts >= self._max_retries
+                    or pause > self._max_wait
+                    or exceeds_inline
+                ):
                     raise PacedFloodWaitError(
                         getattr(exc, "seconds", 0.0),
                         retry_after_seconds=pause,
@@ -221,6 +254,7 @@ class Pacer:
                     "flood_wait_pause", key=key, seconds=pause, attempt=attempts
                 )
                 await self._sleep(pause)
+                inline_waited += pause
 
     def _call_budget_fn(self, key: str, method_name: str) -> None:
         if self._gate is None or (self._hourly_limit <= 0 and self._daily_limit <= 0):
@@ -252,9 +286,15 @@ class Pacer:
         factor = self._rand_uniform(1.0 - self._jitter_ratio, 1.0 + self._jitter_ratio)
         return max(self._min_interval * factor, 0.0)
 
-    async def _wait_for_slot(self, key: str, *, attempts: int = 0) -> None:
+    async def _wait_for_slot(
+        self,
+        key: str,
+        *,
+        attempts: int = 0,
+        remaining_inline_wait: float | None = None,
+    ) -> float:
         if self._gate is None or self._min_interval <= 0:
-            return
+            return 0.0
         interval = self._effective_interval()
         # The cap bounds waits *written into the gate by a FLOOD_WAIT*; it must
         # never reject the operator's own configured interval. With
@@ -262,9 +302,14 @@ class Pacer:
         # min-interval wait would otherwise exceed the cap, so every paced call
         # would fail with a flood-wait error Telegram never sent.
         cap = max(self._max_wait, interval, self._min_interval)
+        effective_inline_cap = (
+            remaining_inline_wait
+            if remaining_inline_wait is not None
+            else self._max_inline_wait
+        )
         reserve_cap = (
-            min(cap, self._max_inline_wait)
-            if self._max_inline_wait is not None
+            min(cap, effective_inline_cap)
+            if effective_inline_cap is not None
             else cap
         )
         # `max_wait` keeps the reservation conditional: a call we are about to
@@ -284,10 +329,15 @@ class Pacer:
             )
         except Exception as gate_exc:
             _log.warning("rate_gate_reserve_failed", key=key, error=str(gate_exc))
-            return
+            return 0.0
         if wait <= 0:
-            return
-        if self._max_inline_wait is not None and wait > self._max_inline_wait:
+            return 0.0
+        if effective_inline_cap is not None and wait > effective_inline_cap + 1e-9:
+            cap_label = (
+                self._max_inline_wait
+                if self._max_inline_wait is not None
+                else effective_inline_cap
+            )
             raise PacedFloodWaitError(
                 wait,
                 retry_after_seconds=wait,
@@ -296,7 +346,7 @@ class Pacer:
                 scope=key,
                 reason=(
                     f"pacing gate cooldown exceeds max inline wait "
-                    f"({self._max_inline_wait:.0f}s)"
+                    f"({cap_label:.0f}s)"
                 ),
             )
         if wait > cap:
@@ -319,6 +369,7 @@ class Pacer:
                 scope=key,
             )
         await self._sleep(wait)
+        return float(wait)
 
 
 async def sleep_step(

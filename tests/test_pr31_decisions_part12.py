@@ -53,8 +53,14 @@ class _FakeFolderBackend:
 
 
 class _FakeGroupBackend:
-    def __init__(self, *, create_error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        create_error: BaseException | None = None,
+        post_create_error: BaseException | None = None,
+    ) -> None:
         self._create_error = create_error
+        self._post_create_error = post_create_error
         self.created: list[str] = []
 
     async def create_supergroup(
@@ -97,6 +103,8 @@ class _FakeGroupBackend:
     async def set_default_permissions(
         self, *, chat_id: int, allow_create_topics: bool, allow_pin_messages: bool
     ) -> None:
+        if self._post_create_error is not None:
+            raise self._post_create_error
         return None
 
     async def get_recent_messages(
@@ -323,9 +331,9 @@ async def test_create_group_pre_vs_post_side_effect_flood_wait(
     assert store.find_by_idempotency_key("group_create:external_ref=2001") is None
     assert backend.created == []
 
-    # Post-side-effect FloodWaitError (during create_supergroup RPC itself) -> marks needs_review
+    # FloodWaitError from create_supergroup itself (nothing created) deletes op & raises FloodWaitError
     flood_backend = _FakeGroupBackend(create_error=FloodWaitError(25.0))
-    with pytest.raises(GroupCreateNeedsReview):
+    with pytest.raises(FloodWaitError):
         await create_group(
             backend=flood_backend,
             folder_backend=_FakeFolderBackend(),
@@ -334,9 +342,23 @@ async def test_create_group_pre_vs_post_side_effect_flood_wait(
             plugins=PluginRegistry(),
             request=GroupCreateRequest(title="RpcFlood", external_ref=2002),
         )
-    op = store.find_by_idempotency_key("group_create:external_ref=2002")
+    assert store.find_by_idempotency_key("group_create:external_ref=2002") is None
+
+    # Post-create FloodWaitError (after CreateChannel succeeded) -> marks needs_review with chat_id saved
+    post_flood_backend = _FakeGroupBackend(post_create_error=FloodWaitError(25.0))
+    with pytest.raises(GroupCreateNeedsReview):
+        await create_group(
+            backend=post_flood_backend,
+            folder_backend=_FakeFolderBackend(),
+            store=store,
+            config=cfg.telegram,
+            plugins=PluginRegistry(),
+            request=GroupCreateRequest(title="PostRpcFlood", external_ref=2003),
+        )
+    op = store.find_by_idempotency_key("group_create:external_ref=2003")
     assert op is not None
     assert op.status is OperationStatus.NEEDS_REVIEW
+    assert op.result_payload == {"telegram_chat_id": -100777, "partial": True}
 
 
 @pytest.mark.asyncio
@@ -404,14 +426,36 @@ async def test_send_message_pre_side_effect_flood_wait_deletes_row_and_returns_4
             is None
         )
 
-    # Post-side-effect FloodWaitError inside backend.send_message still marks needs_review
-    class _PostRpcFloodBackend:
+    # FloodWaitError on backend.send_message itself (nothing sent) deletes op & re-raises FloodWaitError
+    class _SendRpcFloodBackend:
         async def send_message(self, **_kw: Any) -> int:
             raise FloodWaitError(9.0)
 
+    with pytest.raises(FloodWaitError):
+        await send_message(
+            backend=_SendRpcFloodBackend(),
+            store=store,
+            request=SendMessageRequest(
+                telegram_chat_id=-1001,
+                text="hello",
+                operation_id="op-rpc-fw",
+            ),
+        )
+    assert (
+        store.find_by_idempotency_key("message_send:chat=-1001:topic=-:id=op-rpc-fw")
+        is None
+    )
+
+    # Partial multi-chunk FloodWaitError (after earlier chunk sent) still marks needs_review
+    class _PartialPostRpcFloodBackend:
+        async def send_message(self, **_kw: Any) -> int:
+            err = FloodWaitError(9.0)
+            err.partial_sent_ids = [401, 402]  # type: ignore[attr-defined]
+            raise err
+
     with pytest.raises(MessageSendNeedsReview):
         await send_message(
-            backend=_PostRpcFloodBackend(),
+            backend=_PartialPostRpcFloodBackend(),
             store=store,
             request=SendMessageRequest(
                 telegram_chat_id=-1001,

@@ -40,7 +40,10 @@ telegram: &base_telegram
   # --- Anti-ban & onboarding safety knobs ---
   invite_only: true                              # Reject non-reserve human adds & disable contacts.ImportContacts
   pacing_jitter_ratio: 0.3                       # +/-30% jitter on pacing delays and scheduled waits
-  group_create_step_delay_seconds: 1.0           # Pause between create -> topics -> admin -> invite steps
+  # Applied before EACH post-create step (multiplies by step count: e.g. at 10s,
+  # creating a forum with 3 reserve accounts takes ~90s). Keep small (e.g. 1.0s)
+  # when serving synchronous HTTP requests with ~60s client timeouts.
+  group_create_step_delay_seconds: 1.0           # Per-step pause between create -> forum -> perms -> layout -> adds -> admins -> invite -> folder
   group_create_min_interval_seconds: 60.0        # Minimum 1 minute between group creations per account
   group_create_hourly_limit: 5                   # Hard hourly cap per account
   group_create_daily_limit: 20                   # Hard daily cap per account

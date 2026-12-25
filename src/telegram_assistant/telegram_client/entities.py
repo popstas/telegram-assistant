@@ -5,17 +5,23 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from telegram_assistant.telegram_client.errors import translate_flood_wait
+from telegram_assistant.telegram_client.errors import translate_rpc_error
 
 
 async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
-    """Resolve *chat_id* to a Telethon input peer, probing channel/chat on bare IDs.
+    """Resolve *chat_id* to a Telethon input peer, probing channel/dialogs/chat on bare IDs.
 
     When a fresh ``.session`` has not cached a supergroup/basic-group yet and the
     caller supplies its bare positive ``chat_id`` (without ``-100``), Telethon's
     ``get_input_entity(chat_id)`` assumes ``PeerUser`` and raises ``ValueError``.
-    On that cache miss, probe ``PeerChannel(chat_id)`` and ``PeerChat(chat_id)``
-    first, then fall back to ``iter_dialogs()``.
+
+    On that cache miss, we probe ``PeerChannel(chat_id)`` first, then scan
+    ``iter_dialogs()`` BEFORE considering ``PeerChat(chat_id)``: in Telethon,
+    ``get_input_entity(PeerChat(x))`` locally fabricates ``InputPeerChat(x)``
+    without any cache or network check, so probing ``PeerChat`` before dialogs
+    would misclassify an uncached supergroup as a basic group. When dialogs do
+    not contain *chat_id* and *client* can execute RPCs, ``PeerChat(chat_id)``
+    is verified via ``GetFullChatRequest`` before returning an ``InputPeerChat``.
     """
     try:
         return await client.get_input_entity(chat_id)
@@ -27,30 +33,62 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
         ):
             raise
         try:
+            from telethon.tl.functions.messages import GetFullChatRequest
             from telethon.tl.types import PeerChannel, PeerChat
         except ImportError:  # pragma: no cover - Telethon absent in minimal env
             raise original_exc from None
 
-        for peer_cls in (PeerChannel, PeerChat):
-            try:
-                return await client.get_input_entity(peer_cls(chat_id))
-            except Exception as exc:
-                translated = translate_flood_wait(exc)
-                if translated is not exc:
-                    raise translated from exc
-                continue
+        try:
+            return await client.get_input_entity(PeerChannel(chat_id))
+        except Exception as exc:
+            translated = translate_rpc_error(exc)
+            if translated is not exc:
+                raise translated from exc
 
         iter_dialogs = getattr(client, "iter_dialogs", None)
         if callable(iter_dialogs):
             try:
+                user_fallback: Any = None
                 async for dialog in iter_dialogs():
                     entity = getattr(dialog, "entity", None)
                     if entity is None:
                         continue
                     if int(getattr(entity, "id", 0)) == chat_id:
+                        if type(entity).__name__ == "User":
+                            user_fallback = entity
+                            continue
                         return await client.get_input_entity(entity)
+                if user_fallback is not None:
+                    return await client.get_input_entity(user_fallback)
             except Exception as exc:
-                translated = translate_flood_wait(exc)
+                translated = translate_rpc_error(exc)
+                if translated is not exc:
+                    raise translated from exc
+
+        # Only accept PeerChat when either verified on Telegram via
+        # GetFullChatRequest (real/callable client) or in minimal non-callable
+        # test doubles that lack iter_dialogs. Never fabricate an unverified
+        # InputPeerChat for an unknown bare positive ID.
+        if callable(client):
+            try:
+                await client(GetFullChatRequest(chat_id=chat_id))
+            except Exception as exc:
+                translated = translate_rpc_error(exc)
+                if translated is not exc:
+                    raise translated from exc
+                raise original_exc from None
+            try:
+                return await client.get_input_entity(PeerChat(chat_id))
+            except Exception as exc:
+                translated = translate_rpc_error(exc)
+                if translated is not exc:
+                    raise translated from exc
+                raise original_exc from None
+        elif not callable(iter_dialogs):
+            try:
+                return await client.get_input_entity(PeerChat(chat_id))
+            except Exception as exc:
+                translated = translate_rpc_error(exc)
                 if translated is not exc:
                     raise translated from exc
 

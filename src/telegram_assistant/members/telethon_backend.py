@@ -28,7 +28,6 @@ from telegram_assistant.members.service import (
 )
 from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import (
-    AccountSafetyError,
     classify_account_safety_error,
     translate_rpc_error,
 )
@@ -138,7 +137,12 @@ class TelethonMemberBackend:
         )
 
     async def resolve_user_id(self, user: str) -> int | None:
-        """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id."""
+        """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id.
+
+        Propagates resolution errors instead of caching or returning ``None`` so
+        fail-closed safety checks (such as protected-member verification) can
+        refuse actions when an identity cannot be confirmed.
+        """
         key = normalize_user_ref(user).value
         if key in self._resolved_user_ids:
             return self._resolved_user_ids[key]
@@ -150,12 +154,11 @@ class TelethonMemberBackend:
             entity = await self._client.get_entity(coerced)
         except Exception as exc:
             mapped = self._classify(exc)
-            if isinstance(mapped, (AccountSafetyError, FloodWaitError)):
-                raise mapped from exc
-            self._resolved_user_ids[key] = None
-            return None
+            raise mapped from exc
         raw_id = getattr(entity, "id", None)
-        uid = int(raw_id) if raw_id is not None else None
+        if raw_id is None:
+            raise ValueError(f"resolved entity for {user!r} has no numeric id")
+        uid = int(raw_id)
         self._resolved_user_ids[key] = uid
         return uid
 

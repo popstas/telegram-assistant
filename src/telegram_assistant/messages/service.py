@@ -1066,13 +1066,13 @@ async def send_message(
                 extra["spoiler"] = True
             if request.invert_media:
                 extra["invert_media"] = True
-            side_effect_started = True
             raw_id = await backend.send_message(
                 chat_id=request.telegram_chat_id,
                 text=request.text,
                 topic_id=request.telegram_topic_id,
                 **extra,
             )
+            side_effect_started = True
             primary_id, all_ids = _normalize_message_ids(raw_id)
         except AccountSafetyError as exc:
             store.mark_needs_review(
@@ -1090,13 +1090,30 @@ async def send_message(
             )
             raise
         except FloodWaitError as exc:
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"FLOOD_WAIT after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+                raise MessageSendNeedsReview(str(exc)) from exc
             if not side_effect_started:
+                # FloodWaitError from the send RPC itself means Telegram
+                # rejected the send without delivering a message — delete the
+                # pending row so the caller receives 429 + Retry-After and can
+                # retry cleanly with the same operation_id.
                 store.delete_operation(operation_id)
                 raise
-            # FLOOD_WAIT is transient — marking the op `failed` would lock the
-            # idempotency key on a terminal state and the retry would surface
-            # MessageSendFailed forever. Mark needs_review so an operator can
-            # `operations retry` to reopen the slot.
             store.mark_needs_review(
                 operation_id, f"FLOOD_WAIT during message send: {exc}"
             )

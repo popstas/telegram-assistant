@@ -31,6 +31,7 @@ from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
 )
+from telegram_assistant.worker.queue import FloodWaitError
 
 _log = get_logger(__name__)
 
@@ -889,45 +890,93 @@ class TelethonMessageBackend:
                 result, random_id=getattr(send_req, "random_id", None)
             )
 
-        items: list[Any] = []
-        random_ids: list[int] = []
-        for idx, path in enumerate(files):
-            uploaded_media = await self._build_uploaded_media(
-                path,
-                spoiler=spoiler,
-                force_document=force_document,
-                voice_note=False,
-                video_note=False,
-                temp_paths=temp_paths,
-            )
-            uploaded_res = await self._client(
-                functions.messages.UploadMediaRequest(
-                    peer=peer, media=uploaded_media
-                )
-            )
-            fm = utils.get_input_media(uploaded_res)
-            if spoiler:
-                fm.spoiler = True
-            single = types.InputSingleMedia(
-                media=fm,
-                message=caption_text if idx == 0 else "",
-                entities=msg_entities if idx == 0 else None,
-            )
-            items.append(single)
-            rid = getattr(single, "random_id", None)
-            if rid is not None:
-                random_ids.append(int(rid))
+        # Telegram's SendMultiMediaRequest caps each album at 10 items. Split
+        # larger batches into chunks of at most 10 (matching standard Telegram /
+        # Telethon album splitting), placing the caption only on the first item
+        # of the first chunk and sending any trailing 1-item chunk via
+        # SendMediaRequest.
+        max_album_items = 10
+        all_sent_ids: list[int] = []
+        try:
+            for chunk_start in range(0, len(files), max_album_items):
+                chunk = files[chunk_start : chunk_start + max_album_items]
+                is_first_chunk = chunk_start == 0
+                if len(chunk) == 1:
+                    media = await self._build_uploaded_media(
+                        chunk[0],
+                        spoiler=spoiler,
+                        force_document=force_document,
+                        voice_note=False,
+                        video_note=False,
+                        temp_paths=temp_paths,
+                    )
+                    send_req = functions.messages.SendMediaRequest(
+                        peer=peer,
+                        media=media,
+                        message=caption_text if is_first_chunk else "",
+                        entities=msg_entities if is_first_chunk else None,
+                        silent=silent or None,
+                        invert_media=invert_media or None,
+                        reply_to=reply_to_obj,
+                        schedule_date=schedule_at,
+                    )
+                    result = await self._client(send_req)
+                    all_sent_ids.append(
+                        _extract_sent_media_id(
+                            result, random_id=getattr(send_req, "random_id", None)
+                        )
+                    )
+                    continue
 
-        multi_req = functions.messages.SendMultiMediaRequest(
-            peer=peer,
-            multi_media=items,
-            silent=silent or None,
-            invert_media=invert_media or None,
-            reply_to=reply_to_obj,
-            schedule_date=schedule_at,
-        )
-        result = await self._client(multi_req)
-        return _extract_multi_media_ids(result, random_ids=random_ids)
+                items: list[Any] = []
+                random_ids: list[int] = []
+                for idx, path in enumerate(chunk):
+                    uploaded_media = await self._build_uploaded_media(
+                        path,
+                        spoiler=spoiler,
+                        force_document=force_document,
+                        voice_note=False,
+                        video_note=False,
+                        temp_paths=temp_paths,
+                    )
+                    uploaded_res = await self._client(
+                        functions.messages.UploadMediaRequest(
+                            peer=peer, media=uploaded_media
+                        )
+                    )
+                    fm = utils.get_input_media(uploaded_res)
+                    if spoiler:
+                        fm.spoiler = True
+                    single = types.InputSingleMedia(
+                        media=fm,
+                        message=caption_text if (is_first_chunk and idx == 0) else "",
+                        entities=msg_entities if (is_first_chunk and idx == 0) else None,
+                    )
+                    items.append(single)
+                    rid = getattr(single, "random_id", None)
+                    if rid is not None:
+                        random_ids.append(int(rid))
+
+                multi_req = functions.messages.SendMultiMediaRequest(
+                    peer=peer,
+                    multi_media=items,
+                    silent=silent or None,
+                    invert_media=invert_media or None,
+                    reply_to=reply_to_obj,
+                    schedule_date=schedule_at,
+                )
+                result = await self._client(multi_req)
+                all_sent_ids.extend(
+                    _extract_multi_media_ids(result, random_ids=random_ids)
+                )
+        except Exception as exc:
+            translated = translate_rpc_error(exc)
+            if all_sent_ids and isinstance(translated, FloodWaitError):
+                translated.partial_sent_ids = list(all_sent_ids)  # type: ignore[attr-defined]
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return all_sent_ids
 
     async def _prepare_voice_note(
         self, path: str, *, temp_paths: list[Path]

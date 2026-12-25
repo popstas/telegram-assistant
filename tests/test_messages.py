@@ -282,9 +282,9 @@ async def test_send_message_failure_marks_failed(store: OperationStore) -> None:
 async def test_send_message_flood_wait_marks_needs_review_not_failed(
     store: OperationStore,
 ) -> None:
-    """FLOOD_WAIT on a single-shot send must be retryable. Marking the row
-    ``failed`` would burn the idempotency key on a transient signal — every
-    subsequent replay would surface ``MessageSendFailed`` forever.
+    """FLOOD_WAIT on a single-shot send leaves the idempotency key free to retry
+    (deleting the pending row instead of burning it on ``failed`` or sticking in
+    ``needs_review``), while partial multi-chunk delivery marks ``needs_review``.
     """
 
     class FloodingBackend:
@@ -296,13 +296,33 @@ async def test_send_message_flood_wait_marks_needs_review_not_failed(
     req = SendMessageRequest(
         telegram_chat_id=-100, text="hi", operation_id="op-fw"
     )
-    with pytest.raises(MessageSendNeedsReview):
+    with pytest.raises(FloodWaitError):
         await send_message(backend=FloodingBackend(), store=store, request=req)
+    assert (
+        store.find_by_idempotency_key("message_send:chat=-100:topic=-:id=op-fw")
+        is None
+    )
 
-    # Replay must NOT raise MessageSendFailed — the row is needs_review, not
-    # terminal-failed.
+    # Partial delivery (e.g. chunk 1 sent, chunk 2 hit FLOOD_WAIT) marks needs_review.
+    class PartialFloodBackend:
+        async def send_message(
+            self, *, chat_id: int, text: str, topic_id: int | None = None
+        ) -> int:
+            err = FloodWaitError(5.0)
+            err.partial_sent_ids = [101, 102]  # type: ignore[attr-defined]
+            raise err
+
+    req_partial = SendMessageRequest(
+        telegram_chat_id=-100, text="hi", operation_id="op-fw-partial"
+    )
     with pytest.raises(MessageSendNeedsReview):
-        await send_message(backend=FloodingBackend(), store=store, request=req)
+        await send_message(
+            backend=PartialFloodBackend(), store=store, request=req_partial
+        )
+    with pytest.raises(MessageSendNeedsReview):
+        await send_message(
+            backend=PartialFloodBackend(), store=store, request=req_partial
+        )
 
 
 async def test_send_message_unconfirmed_marks_needs_review_not_failed(

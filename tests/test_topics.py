@@ -284,13 +284,11 @@ async def test_create_topic_first_message_failure_is_non_fatal(
 async def test_create_topic_flood_wait_marks_needs_review_not_failed(
     store: OperationStore,
 ) -> None:
-    """FLOOD_WAIT on the single-shot create_topic must NOT burn the
-    idempotency key on a terminal ``failed`` state. The op is transient and
-    must be retryable once the FLOOD_WAIT window expires; marking it
-    ``needs_review`` keeps the row recoverable via ``operations retry``.
+    """FLOOD_WAIT on the creating RPC leaves the idempotency key free to retry;
+    FLOOD_WAIT on a post-create RPC marks ``needs_review`` (never terminal ``failed``).
     """
 
-    class FloodingBackend:
+    class PreCreateFloodingBackend:
         async def create_topic(self, *, chat_id: int, name: str) -> int:
             raise FloodWaitError(7.0)
 
@@ -299,20 +297,42 @@ async def test_create_topic_flood_wait_marks_needs_review_not_failed(
         ) -> int:
             raise AssertionError("send_message should not run after FLOOD_WAIT")
 
-    backend = FloodingBackend()
-    request = TopicCreateRequest(
+    req_pre = TopicCreateRequest(
         telegram_chat_id=-100,
         topic_name="FloodWaiting",
         external_ref=77,
     )
+    with pytest.raises(FloodWaitError):
+        await create_topic(
+            backend=PreCreateFloodingBackend(), store=store, request=req_pre
+        )
+    assert store.find_by_idempotency_key("topic_create:external_ref=77") is None
 
-    with pytest.raises(TopicCreateNeedsReview):
-        await create_topic(backend=backend, store=store, request=request)
+    class PostCreateFloodingBackend:
+        async def create_topic(self, *, chat_id: int, name: str) -> int:
+            return 55
 
-    # Replay must NOT raise TopicCreateFailed — that would mean the op was
-    # locked into a terminal failure on a transient signal.
+        async def send_message(
+            self, *, chat_id: int, text: str, topic_id: int | None = None
+        ) -> int:
+            raise FloodWaitError(7.0)
+
+    req_post = TopicCreateRequest(
+        telegram_chat_id=-100,
+        topic_name="FloodAfterCreate",
+        external_ref=78,
+    )
     with pytest.raises(TopicCreateNeedsReview):
-        await create_topic(backend=backend, store=store, request=request)
+        await create_topic(
+            backend=PostCreateFloodingBackend(), store=store, request=req_post
+        )
+
+    # Replay must NOT raise TopicCreateFailed — the post-create row is
+    # needs_review, not terminal-failed.
+    with pytest.raises(TopicCreateNeedsReview):
+        await create_topic(
+            backend=PostCreateFloodingBackend(), store=store, request=req_post
+        )
 
 
 async def test_create_topic_rejects_empty_name(store: OperationStore) -> None:

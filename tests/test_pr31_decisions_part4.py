@@ -548,6 +548,7 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
             self.deleted: list[tuple[int, int]] = []
             self.created: list[str] = []
             self.raise_on_create: Exception | None = None
+            self.raise_on_send: Exception | None = None
 
         async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
             self.deleted.append((chat_id, topic_id))
@@ -561,6 +562,8 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
         async def send_message(
             self, *, chat_id: int, text: str, topic_id: int | None = None
         ) -> int:
+            if self.raise_on_send is not None:
+                raise self.raise_on_send
             return 202
 
     be = _TopicBackend()
@@ -674,8 +677,27 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
     assert r_ok.status_code == 200
     assert r_ok.json()["telegram_topic_id"] == 101
 
-    # Whereas any FloodWaitError (even attempts==0) after side_effect_started=True marks needs_review
+    # PacedFloodWaitError on create_topic itself deletes op & re-raises so caller gets 429
     be.raise_on_create = PacedFloodWaitError(
+        9.0, retry_after_seconds=14.0, retry_at=time.time() + 14.0, attempts=0
+    )
+
+    async def _run_pre_create_fw() -> None:
+        with pytest.raises(PacedFloodWaitError):
+            await create_topic(
+                backend=be,  # type: ignore[arg-type]
+                store=store,
+                request=TopicCreateRequest(
+                    telegram_chat_id=-1001, topic_name="PreCreate", external_ref="ext-3"
+                ),
+            )
+
+    asyncio.run(_run_pre_create_fw())
+    assert store.find_by_idempotency_key("topic_create:external_ref=ext-3") is None
+
+    # Whereas any FloodWaitError (even attempts==0) AFTER create_topic succeeds marks needs_review
+    be.raise_on_create = None
+    be.raise_on_send = PacedFloodWaitError(
         9.0, retry_after_seconds=14.0, retry_at=time.time() + 14.0, attempts=0
     )
 
@@ -685,12 +707,12 @@ def test_decision9_topics_delete_force_and_decision2_create_topic_flood_wait(
                 backend=be,  # type: ignore[arg-type]
                 store=store,
                 request=TopicCreateRequest(
-                    telegram_chat_id=-1001, topic_name="AfterStart", external_ref="ext-3"
+                    telegram_chat_id=-1001, topic_name="AfterCreate", external_ref="ext-4"
                 ),
             )
 
     asyncio.run(_run_needs_review())
-    op_after = store.find_by_idempotency_key("topic_create:external_ref=ext-3")
+    op_after = store.find_by_idempotency_key("topic_create:external_ref=ext-4")
     assert op_after is not None
     assert op_after.status.value == "needs_review"
 

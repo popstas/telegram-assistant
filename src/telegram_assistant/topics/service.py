@@ -417,12 +417,18 @@ async def _execute_create(
     request: TopicCreateRequest,
     plugins: PluginRegistry,
     on_side_effect_start: Callable[[], None] | None = None,
+    on_topic_created: Callable[[int], None] | None = None,
 ) -> TopicCreateResult:
-    if on_side_effect_start is not None:
-        on_side_effect_start()
     topic_id = await backend.create_topic(
         chat_id=request.telegram_chat_id, name=request.topic_name
     )
+    # Mark side effects started AFTER create_topic succeeds: a FloodWaitError
+    # from CreateForumTopicRequest means Telegram rejected the call without
+    # creating a topic, so the pending op can be deleted and retried after 429.
+    if on_side_effect_start is not None:
+        on_side_effect_start()
+    if on_topic_created is not None:
+        on_topic_created(topic_id)
 
     kind, text, task_pending = _first_message(request=request, plugins=plugins)
     message_id: int | None = None
@@ -536,10 +542,24 @@ async def create_topic(
 
     operation_id = begin.operation.id
     side_effect_started = False
+    created_topic_id: int | None = None
 
     def _mark_side_effect_started() -> None:
         nonlocal side_effect_started
         side_effect_started = True
+
+    def _on_topic_created(topic_id: int) -> None:
+        nonlocal created_topic_id
+        created_topic_id = topic_id
+        if hasattr(store, "update_operation_result"):
+            store.update_operation_result(
+                operation_id,
+                {
+                    "telegram_chat_id": request.telegram_chat_id,
+                    "telegram_topic_id": topic_id,
+                    "partial": True,
+                },
+            )
 
     try:
         result = await _execute_create(
@@ -547,11 +567,17 @@ async def create_topic(
             request=request,
             plugins=plugins,
             on_side_effect_start=_mark_side_effect_started,
+            on_topic_created=_on_topic_created,
         )
     except AccountSafetyError as exc:
+        topic_suffix = (
+            f" (topic_id={created_topic_id})"
+            if created_topic_id is not None
+            else ""
+        )
         store.mark_needs_review(
             operation_id,
-            f"account safety error ({exc.code}) during topic create: {exc}",
+            f"account safety error ({exc.code}) during topic create{topic_suffix}: {exc}",
         )
         await _record_safety_incident(
             exc,
@@ -568,11 +594,15 @@ async def create_topic(
             if hasattr(store, "delete_operation"):
                 store.delete_operation(operation_id)
             raise
-        # FLOOD_WAIT is transient — don't burn the idempotency key on `failed`
-        # (terminal) because the next caller would be stuck. Marking
-        # needs_review lets an operator `operations retry` after the window.
+        topic_suffix = (
+            f" (topic_id={created_topic_id})"
+            if created_topic_id is not None
+            else ""
+        )
+        # The topic itself was already created before a post-create RPC hit
+        # FLOOD_WAIT — mark needs_review so an operator can inspect it.
         store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic create: {exc}"
+            operation_id, f"FLOOD_WAIT during topic create{topic_suffix}: {exc}"
         )
         raise TopicCreateNeedsReview(str(exc)) from exc
     except TopicError:

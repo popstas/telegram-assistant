@@ -334,6 +334,27 @@ async def _call_restrict_member(
     await backend.restrict_member(**kwargs)
 
 
+async def _run_paced(
+    pacer: Pacer | None,
+    key: str,
+    op: Callable[[], Awaitable[Any]],
+    *,
+    consume_budget: bool = True,
+) -> Any:
+    """Run ``op`` through ``pacer`` when present, supporting legacy fakes."""
+    if pacer is None:
+        return await op()
+    if consume_budget:
+        return await pacer.run(key, op)
+    params = inspect.signature(pacer.run).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_varkw or "consume_budget" in params:
+        return await pacer.run(key, op, consume_budget=False)
+    return await pacer.run(key, op)
+
+
 def _mark_aborted_item_needs_review(
     store: OperationStore,
     operation_id: str,
@@ -1497,10 +1518,12 @@ async def bulk_remove_members(
                 await backend.unban_member(chat_id=chat_id, user=user_ref)
 
             try:
-                if pacer is not None:
-                    await pacer.run(unban_pacing_key, _do_unban)
-                else:
-                    await _do_unban()
+                await _run_paced(
+                    pacer,
+                    unban_pacing_key,
+                    _do_unban,
+                    consume_budget=False,
+                )
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
             except BudgetExceededError as exc:
@@ -1993,30 +2016,74 @@ async def check_protected_member(
         return []
 
     matched = normalized.value in protected_values
+    target_unverified_reason: str | None = None
+    unverified_entries: list[tuple[str, str]] = []
     if (
         not matched
         and backend is not None
         and callable(getattr(backend, "resolve_user_id", None))
     ):
-        target_uid = await _resolve_uid_for_protection(normalized, backend)
+        target_uid: int | None = None
+        try:
+            target_uid = await _resolve_uid_for_protection(normalized, backend)
+            if target_uid is None:
+                target_unverified_reason = "could not resolve numeric user id"
+        except (AccountSafetyError, FloodWaitError):
+            raise
+        except Exception as exc:
+            target_unverified_reason = str(exc) or type(exc).__name__
+
         if target_uid is not None:
             protected_uids: set[int] = set()
             for norm_entry in protected_norm:
-                uid = await _resolve_uid_for_protection(norm_entry, backend)
-                if uid is not None:
-                    protected_uids.add(uid)
+                try:
+                    uid = await _resolve_uid_for_protection(norm_entry, backend)
+                except (AccountSafetyError, FloodWaitError):
+                    raise
+                except Exception as exc:
+                    unverified_entries.append(
+                        (norm_entry.value, str(exc) or type(exc).__name__)
+                    )
+                    continue
+                if uid is None:
+                    unverified_entries.append(
+                        (norm_entry.value, "could not resolve numeric user id")
+                    )
+                    continue
+                protected_uids.add(uid)
             if target_uid in protected_uids:
                 matched = True
 
-    if not matched:
-        return []
-    if dry_run:
-        return [
-            f"{normalized.value} is a protected account; force=True is required to {action}"
-        ]
-    raise ProtectedAccountError(
-        f"refusing to {action} protected account {normalized.value} without force=True"
-    )
+    if matched:
+        if dry_run:
+            return [
+                f"{normalized.value} is a protected account; force=True is required to {action}"
+            ]
+        raise ProtectedAccountError(
+            f"refusing to {action} protected account {normalized.value} without force=True"
+        )
+
+    if target_unverified_reason is not None:
+        msg = (
+            f"cannot verify whether {normalized.value} is a protected account "
+            f"(failed to resolve target: {target_unverified_reason}); "
+            f"refusing to {action} without force=True"
+        )
+        if dry_run:
+            return [msg]
+        raise ProtectedAccountError(msg)
+
+    if unverified_entries:
+        details = ", ".join(f"{ref} ({err})" for ref, err in unverified_entries)
+        msg = (
+            f"cannot verify {normalized.value} against protected account(s) "
+            f"[{details}]; refusing to {action} without force=True"
+        )
+        if dry_run:
+            return [msg]
+        raise ProtectedAccountError(msg)
+
+    return []
 
 
 async def _check_protected_member(

@@ -514,6 +514,8 @@ telegram:
   pin_min_interval_seconds: 2.0   # default; 0 disables pacing
 ```
 
+For group creation pacing, `telegram.http_max_inline_wait_seconds` (default `10.0` in the safe templates) caps both pacing-slot waits and inline `FLOOD_WAIT` retry sleeps on HTTP requests — longer waits return HTTP `429` with `Retry-After` immediately instead of holding the request open. Note that `telegram.group_create_step_delay_seconds` is applied before **each** post-create step (enabling forum mode, permissions, layout, adding members/reserves, promoting admins, minting an invite link, folder placement), so its total duration multiplies by the number of steps: for example, at `10.0` seconds, creating a forum with three reserve accounts takes roughly `90` seconds. Keep it low (such as `1.0` second) when callers enforce ~60-second HTTP timeouts.
+
 Defaults applied to new supergroups — and to rich-message normalization — live under `telegram.defaults`:
 
 ```yaml

@@ -25,7 +25,6 @@ from telegram_assistant.http_api.app import create_app
 from telegram_assistant.http_api.groups import translate_safety_or_budget_error
 from telegram_assistant.http_api.members import MemberRestrictBody
 from telegram_assistant.messages import (
-    MessageSendNeedsReview,
     PacedFloodWaitError,
     Pacer,
     SendMessageRequest,
@@ -424,41 +423,64 @@ async def test_backfill_uses_member_pacer_and_surfaces_429_ceil_and_side_effect_
         assert r_st.headers["Retry-After"] == "13"
         assert r_st.json()["detail"]["retry_after_seconds"] == pytest.approx(12.2)
 
-    # side_effect_state: attempts=0 AFTER side_effect started marks needs_review (never deletes op)
+    # side_effect_state: creating RPC FloodWaitError deletes op (429 retryable),
+    # while post-creation PacedFloodWaitError(attempts=0) marks needs_review with chat_id
     store = OperationStore(tmp_path / "se.db")
 
-    class _PostRpcPacedFloodGroupBackend:
+    class _PreCreatePacedFloodGroupBackend:
         async def create_supergroup(self, **kwargs: Any) -> int:
             raise PacedFloodWaitError(10.0, retry_after_seconds=15.0, attempts=0)
 
-    with pytest.raises(GroupCreateNeedsReview):
+    with pytest.raises(PacedFloodWaitError):
         await create_group(
-            backend=_PostRpcPacedFloodGroupBackend(),  # type: ignore[arg-type]
+            backend=_PreCreatePacedFloodGroupBackend(),  # type: ignore[arg-type]
             folder_backend=None,
             store=store,
             config=cfg.telegram,
             plugins=PluginRegistry(),
             request=GroupCreateRequest(title="SE", external_ref=9001, skip_folder=True),
         )
-    op = store.find_by_idempotency_key("group_create:external_ref=9001")
+    assert store.find_by_idempotency_key("group_create:external_ref=9001") is None
+
+    class _PostCreatePacedFloodGroupBackend:
+        async def create_supergroup(self, **kwargs: Any) -> int:
+            return -1009002
+
+        async def enable_forum(self, *, chat_id: int) -> None:
+            raise PacedFloodWaitError(10.0, retry_after_seconds=15.0, attempts=0)
+
+    with pytest.raises(GroupCreateNeedsReview):
+        await create_group(
+            backend=_PostCreatePacedFloodGroupBackend(),  # type: ignore[arg-type]
+            folder_backend=None,
+            store=store,
+            config=cfg.telegram,
+            plugins=PluginRegistry(),
+            request=GroupCreateRequest(
+                title="SE2", external_ref=9002, enable_topics=True, skip_folder=True
+            ),
+        )
+    op = store.find_by_idempotency_key("group_create:external_ref=9002")
     assert op is not None
     assert op.status is OperationStatus.NEEDS_REVIEW
+    assert op.result_payload == {"telegram_chat_id": -1009002, "partial": True}
 
-    class _PostRpcPacedFloodMsgBackend:
+    class _SendRpcPacedFloodMsgBackend:
         async def send_message(self, **kwargs: Any) -> int:
             raise PacedFloodWaitError(10.0, retry_after_seconds=15.0, attempts=0)
 
-    with pytest.raises(MessageSendNeedsReview):
+    with pytest.raises(PacedFloodWaitError):
         await send_message(
-            backend=_PostRpcPacedFloodMsgBackend(),  # type: ignore[arg-type]
+            backend=_SendRpcPacedFloodMsgBackend(),  # type: ignore[arg-type]
             store=store,
             request=SendMessageRequest(
                 telegram_chat_id=-1001, text="hi", operation_id="op-se-msg"
             ),
         )
-    op_msg = store.find_by_idempotency_key("message_send:chat=-1001:topic=-:id=op-se-msg")
-    assert op_msg is not None
-    assert op_msg.status is OperationStatus.NEEDS_REVIEW
+    assert (
+        store.find_by_idempotency_key("message_send:chat=-1001:topic=-:id=op-se-msg")
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
