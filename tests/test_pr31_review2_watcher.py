@@ -386,12 +386,14 @@ async def test_graceful_shutdown_drains_300_updates_before_disconnect(
     config = _make_config(minimal_config_yaml, tmp_path, account_names=["acc1"])
     client = _FakeTelethonClient()
     events_at_disconnect: list[int] = []
+    executor_at_disconnect: list[Any] = []
     supervisor_ref: list[WatcherSupervisor] = []
 
     def _on_disconnect(_acc: str, _c: _FakeTelethonClient) -> None:
         sup = supervisor_ref[0]
         assert sup.store is not None
         events_at_disconnect.append(len(sup.store.events(limit=500)["events"]))
+        executor_at_disconnect.append(sup._db_executor)
 
     runtime = _FakeRuntime(config, {"acc1": client}, on_disconnect=_on_disconnect)
     supervisor = WatcherSupervisor(
@@ -424,6 +426,7 @@ async def test_graceful_shutdown_drains_300_updates_before_disconnect(
     assert client.disconnected is True
     assert client.cancelled_on_disconnect == 0
     assert events_at_disconnect == [300]
+    assert executor_at_disconnect == [None]
     assert supervisor.store is not None
     persisted = supervisor.store.events(limit=500)["events"]
     assert len(persisted) == 300
@@ -714,4 +717,115 @@ async def test_consumer_survives_single_update_error_and_processes_subsequent_ev
         persisted = supervisor.store.events(kinds=["message.new"])["events"]
         assert [e["message_id"] for e in persisted] == [2, 3]
     finally:
+        await supervisor.stop()
+
+
+# =============================================================================
+# Failover switch race — outgoing account errors must not clobber active status
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_failover_outgoing_account_queued_errors_do_not_clobber_active_status(
+    tmp_path: Path, minimal_config_yaml: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from telegram_assistant.observability.alerts import AlertEmitter
+    from telegram_assistant.persistence.rate_gate import RateGateStore
+
+    class _FrozenRpcError(RuntimeError):
+        message = "FROZEN_METHOD_INVALID"
+
+    alerts: list[Any] = []
+
+    class _Sink:
+        async def emit(self, event: Any) -> None:
+            alerts.append(event)
+
+    db_path = tmp_path / "failover_status_race.db"
+    config = _make_config(
+        minimal_config_yaml,
+        tmp_path,
+        account_names=["acc1", "acc2"],
+        watcher_overrides={"mode": "failover", "poll_interval_seconds": 0.02},
+    )
+    clients = {
+        "acc1": _FakeTelethonClient(self_id=9101),
+        "acc2": _FakeTelethonClient(self_id=9102),
+    }
+    runtime = _FakeRuntime(config, clients)
+    supervisor = WatcherSupervisor(
+        config,
+        runtime,
+        db_path,
+        alert_emitter=AlertEmitter([_Sink()]),
+    )
+    await supervisor.start()
+    try:
+        await _wait_until(
+            lambda: supervisor._account == "acc1" and len(clients["acc1"].handlers) >= 1
+        )
+        assert supervisor.store is not None
+
+        # Pause acc1's queued processing in async authorizer.allows() so acc1 fails over
+        # to acc2 while 2 events remain in acc1's queue: one triggers a regular recording
+        # error, and one triggers a safety incident (frozen account).
+        release_acc1 = asyncio.Event()
+        acc1_entered_first = asyncio.Event()
+        acc1_auth_calls = 0
+
+        acc1_authorizer = next(
+            auth for key, auth in supervisor._authorizers.items() if key[0] == "acc1"
+        )
+
+        async def _gated_allows(_chat_id: int, _level: Any) -> bool:
+            nonlocal acc1_auth_calls
+            acc1_auth_calls += 1
+            if acc1_auth_calls == 1:
+                acc1_entered_first.set()
+                await release_acc1.wait()
+                raise RuntimeError("stale client1 recording error")
+            if acc1_auth_calls == 2:
+                raise _FrozenRpcError("420 FROZEN_METHOD_INVALID")
+            return True
+
+        monkeypatch.setattr(acc1_authorizer, "allows", _gated_allows)
+
+        clients["acc1"].dispatch_raw_concurrent(_dm_new(1, 8100, "err-normal"))
+        clients["acc1"].dispatch_raw_concurrent(_dm_new(2, 8100, "err-frozen"))
+        await asyncio.wait_for(acc1_entered_first.wait(), timeout=2.0)
+
+        # Drop acc1 -> failover attaches acc2 and marks shared status_key running for acc2.
+        clients["acc1"].connected = False
+        await _wait_until(
+            lambda: (
+                supervisor._account == "acc2"
+                and len(clients["acc2"].handlers) >= 1
+                and any(
+                    w["account_id"] == "acc2" and w["status"] == "running"
+                    for w in supervisor.store.status()["watchers"]
+                )
+            ),
+            timeout=3.0,
+        )
+
+        # Now let acc1's queued failing events complete.
+        release_acc1.set()
+        assert await supervisor.drain("acc1", timeout=5.0) is True
+
+        # Shared failover watcher_status row MUST still belong to active healthy acc2!
+        watchers = supervisor.store.status()["watchers"]
+        assert len(watchers) == 1
+        assert watchers[0]["account_id"] == "acc2"
+        assert watchers[0]["status"] == "running"
+        assert watchers[0]["health_state"] == "healthy"
+
+        # Meanwhile, acc1's quarantine, account.health event, and alert were still recorded!
+        assert RateGateStore(db_path, account_id="default").is_quarantined("acc1")
+        health_events = supervisor.store.events(kinds=["account.health"])["events"]
+        assert len(health_events) == 1
+        assert health_events[0]["account_id"] == "acc1"
+        assert health_events[0]["payload"]["health_state"] == "frozen"
+        assert any(a.type.value == "account_frozen" for a in alerts)
+    finally:
+        release_acc1.set()
         await supervisor.stop()

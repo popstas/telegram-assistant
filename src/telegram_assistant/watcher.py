@@ -3037,6 +3037,12 @@ class WatcherSupervisor:
             if self._worker_tasks:
                 await asyncio.gather(*self._worker_tasks.values(), return_exceptions=True)
                 self._worker_tasks.clear()
+
+            # 5. Shut down the dedicated DB executor cleanly before disconnecting
+            #    Telethon clients (finally keeps an idempotent fallback).
+            self._shutdown_db_executor(
+                wait=not drain_timed_out, cancel_futures=drain_timed_out
+            )
         finally:
             self._stop.set()
             self._task = None
@@ -3140,6 +3146,7 @@ class WatcherSupervisor:
         *,
         status_key: str,
         mode: str,
+        write_status: bool | Callable[[], bool] = True,
     ) -> bool:
         """Detect fatal/safety errors; quarantine, alert, record health event, and return True."""
         quarantine_seconds = int(
@@ -3181,16 +3188,20 @@ class WatcherSupervisor:
                 logger.warning("watcher_quarantine_record_failed", error=str(q_exc))
 
         if self.store is not None:
-            await self._run_db(
-                self.store.set_status,
-                status_key,
-                account_id,
-                "quarantined",
-                type(exc).__name__,
-                health_state=health_state,
-                last_rx_at=self._last_rx_iso.get(account_id),
-                mode=mode,
+            should_write_status = (
+                write_status() if callable(write_status) else bool(write_status)
             )
+            if should_write_status:
+                await self._run_db(
+                    self.store.set_status,
+                    status_key,
+                    account_id,
+                    "quarantined",
+                    type(exc).__name__,
+                    health_state=health_state,
+                    last_rx_at=self._last_rx_iso.get(account_id),
+                    mode=mode,
+                )
             _eid, _dup, persisted = await self._run_db(
                 self.store.append_event,
                 account_id,
@@ -3542,10 +3553,18 @@ class WatcherSupervisor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                handled = await self._handle_safety_incident(
-                    selected, effective, exc, status_key=status_key, mode=mode
+                should_write_status: Callable[[], bool] = (
+                    is_current if mode == "failover" else (lambda: True)
                 )
-                if not handled and self.store is not None:
+                handled = await self._handle_safety_incident(
+                    selected,
+                    effective,
+                    exc,
+                    status_key=status_key,
+                    mode=mode,
+                    write_status=should_write_status,
+                )
+                if not handled and should_write_status() and self.store is not None:
                     await self._run_db(
                         self.store.set_status,
                         status_key,
