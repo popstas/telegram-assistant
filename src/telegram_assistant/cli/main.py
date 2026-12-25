@@ -30,6 +30,7 @@ from telegram_assistant.persistence import (
     OperationStore,
 )
 from telegram_assistant.telegram_client.accounts import (
+    AUTO_CLEAR_QUARANTINE_REASONS,
     AccountRegistry,
     AccountSelectionError,
     RoleAssignmentNotFound,
@@ -38,6 +39,7 @@ from telegram_assistant.telegram_client.accounts import (
 )
 from telegram_assistant.telegram_client.roles import request_fingerprint
 from telegram_assistant.telegram_client.session import (
+    DEFAULT_CLI_SESSION_LOCK_TIMEOUT_SECONDS,
     TelethonSessionManager,
 )
 from telegram_assistant.worker.queue import FloodWaitError
@@ -414,7 +416,18 @@ def _build_session_manager(
         if auto_post_login
         else _disable_auto_post_login(config.telegram)
     )
-    return TelethonSessionManager(telegram_cfg)
+    cfg_lock_timeout = getattr(telegram_cfg, "session_lock_timeout_seconds", None)
+    cli_lock_timeout = (
+        float(cfg_lock_timeout)
+        if cfg_lock_timeout is not None
+        else DEFAULT_CLI_SESSION_LOCK_TIMEOUT_SECONDS
+    )
+    return TelethonSessionManager(
+        telegram_cfg,
+        lock_timeout_seconds=cli_lock_timeout,
+        account_id=getattr(config, "account_id", None) or "default",
+        database_path=default_database_path(config),
+    )
 
 
 @app.command("auth")
@@ -473,18 +486,30 @@ def auth_cmd(
 
         config = _load_config_or_exit(config_path)
         destination = Path(config.telegram.session_path).expanduser()
+        db_path = default_database_path(config)
         try:
             passcode = typer.prompt("Local TData passcode", hide_input=True) if tdata_passcode else None
-            result = asyncio.run(import_session(source, destination, format=method,
-                metadata_path=metadata_path, account_index=tdata_account,
-                passcode=passcode, dry_run=dry_run))
+            result = asyncio.run(
+                import_session(
+                    source,
+                    destination,
+                    format=method,
+                    metadata_path=metadata_path,
+                    account_index=tdata_account,
+                    passcode=passcode,
+                    dry_run=dry_run,
+                    account_id=config.account_id,
+                    database_path=db_path,
+                )
+            )
         except (ValueError, OSError) as exc:
             typer.echo(f"Import failed: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         if not dry_run:
             AccountRegistry(config).clear_quarantine(
                 config.account_id,
-                database_path=default_database_path(config),
+                database_path=db_path,
+                only_reasons=AUTO_CLEAR_QUARANTINE_REASONS,
             )
         payload = {
             "status": "dry_run" if dry_run else "imported",
@@ -514,6 +539,7 @@ def auth_cmd(
             AccountRegistry(auth_cfg).clear_quarantine(
                 auth_cfg.account_id,
                 database_path=default_database_path(auth_cfg),
+                only_reasons=AUTO_CLEAR_QUARANTINE_REASONS,
             )
         except Exception:
             pass
@@ -4340,6 +4366,15 @@ def members_bulk_remove(
 
     async def _run() -> dict[str, object]:
         try:
+            from telegram_assistant.telegram_client.errors import (
+                raise_if_quarantined,
+            )
+
+            account_id = getattr(config, "account_id", None) or "default"
+            rate_gate = _cli_rate_gate_optional(config)
+            registry = AccountRegistry(config, database_path=default_database_path(config))
+            raise_if_quarantined(registry, account_id)
+            raise_if_quarantined(rate_gate, account_id)
             member_backend, folder_backend = await open_backends()
             if not force and protected:
                 from telegram_assistant.members.service import (
@@ -4391,6 +4426,9 @@ def members_bulk_remove(
                 queue=queue,
                 request=req,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value

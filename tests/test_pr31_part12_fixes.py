@@ -603,7 +603,8 @@ def test_accounts_clear_quarantine_cli_and_import_clears_quarantine(
     )
     assert registry.is_quarantined("imported_acc", database_path=db_path) is False
 
-    # Re-quarantine worker in CLI's database and confirm `auth --method session` clears it.
+    # Re-quarantine worker with account_frozen and confirm `auth --method session`
+    # does NOT clear non-banned quarantines (only account_banned is auto-cleared).
     cli_db_path = cli_main.default_database_path(cfg)
     registry.record_quarantine("worker", "account_frozen", until_ts=None, database_path=cli_db_path)
     assert registry.is_quarantined("worker", database_path=cli_db_path) is True
@@ -622,6 +623,26 @@ def test_accounts_clear_quarantine_cli_and_import_clears_quarantine(
         ],
     )
     assert auth_res.exit_code == 0, auth_res.output
+    assert registry.is_quarantined("worker", database_path=cli_db_path) is True
+
+    # Replacing with account_banned IS automatically cleared by `auth --method session`.
+    registry.clear_quarantine("worker", database_path=cli_db_path)
+    registry.record_quarantine("worker", "account_banned", until_ts=None, database_path=cli_db_path)
+    auth_banned_res = CliRunner().invoke(
+        cli_main.app,
+        [
+            "auth",
+            "--account",
+            "worker",
+            "--method",
+            "session",
+            "--source",
+            str(src),
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    assert auth_banned_res.exit_code == 0, auth_banned_res.output
     assert registry.is_quarantined("worker", database_path=cli_db_path) is False
 
 

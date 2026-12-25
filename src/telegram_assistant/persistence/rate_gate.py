@@ -22,7 +22,7 @@ import contextlib
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -256,14 +256,40 @@ class RateGateStore:
             "created_at": float(row["created_at"]),
         }
 
-    def clear_quarantine(self, account_id: str) -> None:
-        """Remove any quarantine record for ``account_id``."""
+    def clear_quarantine(
+        self,
+        account_id: str,
+        *,
+        only_reasons: Collection[str] | None = None,
+    ) -> bool:
+        """Remove any quarantine record for ``account_id``.
+
+        When ``only_reasons`` is provided, only delete the record if its
+        ``reason`` is contained in ``only_reasons``. Returns ``True`` when a
+        row was removed.
+        """
+        if only_reasons is not None:
+            reasons = [str(r) for r in only_reasons if r]
+            if not reasons:
+                return False
+            placeholders = ", ".join("?" for _ in reasons)
+            with self._lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    f"DELETE FROM account_quarantine WHERE account_id = ? AND reason IN ({placeholders})",
+                    (account_id, *reasons),
+                )
+                deleted = (cursor.rowcount or 0) > 0
+                conn.execute("COMMIT")
+            return deleted
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            cursor = conn.execute(
                 "DELETE FROM account_quarantine WHERE account_id = ?", (account_id,)
             )
+            deleted = (cursor.rowcount or 0) > 0
             conn.execute("COMMIT")
+        return deleted
 
     def is_quarantined(self, account_id: str, *, now: float | None = None) -> bool:
         """Return ``True`` if ``account_id`` currently has an active quarantine."""

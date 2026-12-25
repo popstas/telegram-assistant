@@ -73,7 +73,7 @@ def harness(monkeypatch, tmp_path, minimal_config_yaml):
     managers = []
 
     class Manager:
-        def __init__(self, config):
+        def __init__(self, config, **_kwargs):
             self.session = config.session_path
             self.disconnected = False
             managers.append(self)

@@ -24,6 +24,7 @@ from telegram_assistant.telegram_client.session_import import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS = 0.2
+DEFAULT_CLI_SESSION_LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class SessionLockError(RuntimeError):
@@ -109,7 +110,7 @@ class TelethonSessionManager:
         *,
         client_factory: ClientFactory | None = None,
         lock_session: bool | None = None,
-        lock_timeout_seconds: float = DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS,
+        lock_timeout_seconds: float | None = None,
         account_id: str | None = None,
         database_path: Path | None = None,
         identity_recorder: Callable[[int | None, str | None], None] | None = None,
@@ -121,7 +122,16 @@ class TelethonSessionManager:
         self._connected = False
         self._before_connect = None
         self._lock_session = lock_session
-        self._lock_timeout = max(float(lock_timeout_seconds), 0.0)
+        if lock_timeout_seconds is not None:
+            resolved_lock_timeout = float(lock_timeout_seconds)
+        else:
+            cfg_lock_timeout = getattr(telegram_config, "session_lock_timeout_seconds", None)
+            resolved_lock_timeout = (
+                float(cfg_lock_timeout)
+                if cfg_lock_timeout is not None
+                else DEFAULT_SESSION_LOCK_TIMEOUT_SECONDS
+            )
+        self._lock_timeout = max(resolved_lock_timeout, 0.0)
         self._account_id = account_id
         self._database_path = Path(database_path) if database_path is not None else None
         self._identity_recorder = identity_recorder

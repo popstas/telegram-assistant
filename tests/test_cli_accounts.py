@@ -48,7 +48,7 @@ def test_auth_local_account_selects_exact_session(tmp_path, minimal_config_yaml,
     seen = []
 
     class Manager:
-        def __init__(self, config):
+        def __init__(self, config, **_kwargs):
             seen.append(config.session_path)
 
         async def state(self):

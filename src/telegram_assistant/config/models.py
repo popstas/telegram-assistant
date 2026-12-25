@@ -322,6 +322,16 @@ class TelegramConfig(BaseModel):
     peer_flood_quarantine_seconds: int = Field(default=86400, ge=60)
     flood_sleep_threshold: int = Field(default=10, ge=0, le=300)
     http_max_inline_wait_seconds: float = Field(default=10.0, ge=0.0, le=300.0)
+    session_lock_timeout_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Seconds to wait when acquiring the per-account .session file lock. "
+            "None (default) uses 0.2s for HTTP/service/watcher processes (fast "
+            "failover) and 30.0s for CLI invocations (serializes concurrent CLI "
+            "commands on the same account). Set explicitly to override both."
+        ),
+    )
     allow_remote_invite_join: bool = False
     auto_post_login: bool = True
     tz_offset: int | None = None

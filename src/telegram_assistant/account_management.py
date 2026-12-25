@@ -14,11 +14,35 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import yaml as pyyaml
 from filelock import AsyncFileLock, FileLock
 from ruamel.yaml import YAML
+from ruamel.yaml.representer import RoundTripRepresenter
+from yaml.nodes import ScalarNode
 
-from telegram_assistant.config.loader import CWD_CONFIG_PATH, resolve_config_path
+from telegram_assistant.config.loader import (
+    CWD_CONFIG_PATH,
+    load_config_from_text,
+    resolve_config_path,
+)
 from telegram_assistant.config.models import AppConfig
+
+_YAML11_STR_TAG = "tag:yaml.org,2002:str"
+
+
+def _needs_yaml11_quote(value: str) -> bool:
+    if not value or "\n" in value or "\r" in value:
+        return False
+    return pyyaml.SafeLoader("").resolve(ScalarNode, value, (True, False)) != _YAML11_STR_TAG
+
+
+class _Yaml11SafeRepresenter(RoundTripRepresenter):
+    """Quote plain scalars that PyYAML (YAML 1.1) would parse as non-strings."""
+
+    def represent_scalar(self, tag, value, style=None, anchor=None):
+        if tag == _YAML11_STR_TAG and style is None and _needs_yaml11_quote(value):
+            style = "'"
+        return super().represent_scalar(tag, value, style=style, anchor=anchor)
 
 
 def config_path(path: Path | None) -> Path:
@@ -27,6 +51,7 @@ def config_path(path: Path | None) -> Path:
 
 def _yaml() -> YAML:
     yaml = YAML(typ="rt")
+    yaml.Representer = _Yaml11SafeRepresenter
     yaml.preserve_quotes = True
     yaml.indent(mapping=2, sequence=4, offset=2)
     yaml.width = 4096
@@ -92,7 +117,10 @@ def _write(path: Path, data: Any) -> None:
     AppConfig.model_validate(data)
     buf = io.StringIO()
     _yaml().dump(data, buf)
-    encoded = buf.getvalue().encode("utf-8")
+    text = buf.getvalue()
+    # Re-parse with the live YAML 1.1 loader before replacing the file on disk.
+    load_config_from_text(text, source=str(path))
+    encoded = text.encode("utf-8")
     fd, name = tempfile.mkstemp(prefix=".config-", dir=path.parent)
     try:
         os.chmod(name, 0o600)
@@ -362,7 +390,10 @@ async def add_account(
             try:
                 from telegram_assistant.health import default_database_path
                 from telegram_assistant.persistence.rate_gate import RateGateStore
-                from telegram_assistant.telegram_client.accounts import AccountRegistry
+                from telegram_assistant.telegram_client.accounts import (
+                    AUTO_CLEAR_QUARANTINE_REASONS,
+                    AccountRegistry,
+                )
                 from telegram_assistant.telegram_client.session_import import (
                     read_session_identity,
                 )
@@ -372,6 +403,7 @@ async def add_account(
                 AccountRegistry(saved_config).clear_quarantine(
                     account_id,
                     database_path=db_path,
+                    only_reasons=AUTO_CLEAR_QUARANTINE_REASONS,
                 )
                 uid, uname = read_session_identity(session)
                 if uid is None and isinstance(import_result, dict):

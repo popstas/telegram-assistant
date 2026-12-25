@@ -7,7 +7,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from telegram_assistant.telegram_client.session_import import session_file_path
 
 logger = logging.getLogger(__name__)
 ROLE_PROBE_TIMEOUT_SECONDS = 5.0
+AUTO_CLEAR_QUARANTINE_REASONS: tuple[str, ...] = ("account_banned",)
 RoleProbe = Callable[[str], Awaitable[bool]]
 
 
@@ -177,11 +178,16 @@ class AccountRegistry:
         selected, effective = self.resolve(account_id)
         with self._lock:
             if selected not in self._managers:
+                db_path = (
+                    self._database_path
+                    if self._database_path is not None
+                    else default_database_path(self.config)
+                )
                 self._managers[selected] = TelethonSessionManager(
                     effective.telegram,
                     client_factory=self._factory,
                     account_id=selected,
-                    database_path=self._database_path,
+                    database_path=db_path,
                     identity_recorder=lambda uid, uname, _acc=selected: self.record_account_identity(
                         _acc, user_id=uid, username=uname
                     ),
@@ -196,7 +202,15 @@ class AccountRegistry:
     def _get_rate_gate_store(
         self, database_path: Path | None, *, account_id: str = "default", create: bool = False
     ) -> RateGateStore | None:
-        base_path = database_path if database_path is not None else default_database_path(self.config)
+        base_path = (
+            database_path
+            if database_path is not None
+            else (
+                self._database_path
+                if self._database_path is not None
+                else default_database_path(self.config)
+            )
+        )
         scoped_path = account_cache_path(base_path, account_id)
         key = (base_path, account_id)
         with self._lock:
@@ -275,9 +289,18 @@ class AccountRegistry:
         account_id: str,
         *,
         database_path: Path | None = None,
-    ) -> None:
+        only_reasons: Collection[str] | None = None,
+    ) -> bool:
+        cleared = False
         if self._rate_gate is not None:
-            self._rate_gate.clear_quarantine(account_id)
+            cleared = (
+                bool(
+                    self._rate_gate.clear_quarantine(
+                        account_id, only_reasons=only_reasons
+                    )
+                )
+                or cleared
+            )
         scopes = ["default"] if account_id == "default" else ["default", account_id]
         for scope_account in scopes:
             store = self._get_rate_gate_store(
@@ -285,9 +308,17 @@ class AccountRegistry:
             )
             if store is not None:
                 try:
-                    store.clear_quarantine(account_id)
+                    cleared = (
+                        bool(
+                            store.clear_quarantine(
+                                account_id, only_reasons=only_reasons
+                            )
+                        )
+                        or cleared
+                    )
                 except (OSError, sqlite3.Error):
                     pass
+        return cleared
 
     def record_account_identity(
         self,
@@ -302,9 +333,15 @@ class AccountRegistry:
                 account_id, user_id=user_id, username=username
             )
             return
-        db_path = database_path if database_path is not None else self._database_path
-        if db_path is None:
-            return
+        db_path = (
+            database_path
+            if database_path is not None
+            else (
+                self._database_path
+                if self._database_path is not None
+                else default_database_path(self.config)
+            )
+        )
         store = self._get_rate_gate_store(db_path, account_id="default", create=True)
         if store is not None:
             store.record_account_identity(
@@ -318,9 +355,15 @@ class AccountRegistry:
     ) -> list[dict[str, Any]]:
         if self._rate_gate is not None:
             return self._rate_gate.list_account_identities()
-        db_path = database_path if database_path is not None else self._database_path
-        if db_path is None:
-            return []
+        db_path = (
+            database_path
+            if database_path is not None
+            else (
+                self._database_path
+                if self._database_path is not None
+                else default_database_path(self.config)
+            )
+        )
         store = self._get_rate_gate_store(db_path, account_id="default", create=False)
         if store is None:
             return []

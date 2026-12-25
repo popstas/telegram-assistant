@@ -417,7 +417,7 @@ def test_cli_health_emits_json_payload(
 
     fake_manager = _FakeManager(authorized=authorized)
 
-    def fake_manager_factory(telegram_config: Any) -> Any:
+    def fake_manager_factory(telegram_config: Any, **_kwargs: Any) -> Any:
         # Attach a disconnect coroutine so the CLI's cleanup branch is exercised.
         async def _disconnect() -> None:
             return None
@@ -460,7 +460,7 @@ def test_cli_health_matches_http_payload(
     fake_manager.disconnect = _disconnect  # type: ignore[attr-defined]
 
     monkeypatch.setattr(
-        cli_main, "TelethonSessionManager", lambda _telegram_config: fake_manager
+        cli_main, "TelethonSessionManager", lambda _telegram_config, **_kwargs: fake_manager
     )
     from telegram_assistant import health as health_mod
 
