@@ -1047,3 +1047,204 @@ def test_watcher_store_uses_normal_synchronous_and_reopens_after_close(tmp_path:
     events = store.events(limit=10)["events"]
     assert [e["id"] for e in events] == [ev_id]
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Review #47/#48 follow-up regressions
+# ---------------------------------------------------------------------------
+
+
+def test_watcher_store_recovers_from_externally_closed_handle_and_closes_on_pragma_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import telegram_assistant.watcher as watcher_mod
+
+    store = WatcherStore(tmp_path / "ext_close.db")
+    ev_id = store.append("default", "watcher", -1001, 1, "message.new", {"text": "ok"})
+    # Simulate an external caller closing the underlying handle directly
+    raw_conn = store._conn_holder[0]
+    assert raw_conn is not None
+    raw_conn.close()
+
+    # Subsequent reads/writes detect the closed handle and reopen cleanly
+    assert [e["id"] for e in store.events(limit=10)["events"]] == [ev_id]
+
+    # Closing inside a failing block must not raise ProgrammingError during rollback check
+    with pytest.raises(RuntimeError, match="boom"):
+        with store._connection() as db:
+            db.close()
+            raise RuntimeError("boom")
+    assert store._conn_holder[0] is None
+    assert [e["id"] for e in store.events(limit=10)["events"]] == [ev_id]
+    store.close()
+
+    # PRAGMA error in _open_connection must close the freshly opened handle
+    closed_flag = False
+
+    class _BadPragmaConn:
+        def execute(self, sql: str) -> Any:
+            raise RuntimeError("pragma failed")
+
+        def close(self) -> None:
+            nonlocal closed_flag
+            closed_flag = True
+
+    monkeypatch.setattr(watcher_mod, "connect", lambda _p: _BadPragmaConn())
+    with pytest.raises(RuntimeError, match="pragma failed"):
+        store._open_connection()
+    assert closed_flag is True
+
+
+def test_watcher_store_closed_on_fastapi_shutdown_and_hot_reload_swap(
+    tmp_path: Path,
+) -> None:
+    from telegram_assistant.http_api.watcher import get_shared_watcher_store
+
+    db_path = tmp_path / "lifecycle_ws.db"
+    cfg = _make_config(tmp_path, access=None, include_mcp=False)
+    app = create_app(cfg, database_path=db_path)
+
+    with TestClient(app) as http:
+        r = http.get("/watcher/events", headers=_AUTH_HDR)
+        assert r.status_code == 200
+        created_store = app.state.watcher_store
+        assert isinstance(created_store, WatcherStore)
+        assert created_store._conn_holder[0] is not None
+
+    # Lifespan shutdown closes app.state.watcher_store cleanly
+    assert app.state.watcher_store is None
+    assert created_store._conn_holder[0] is None
+
+    # Config-reload swap closes replaced old_store when distinct from watcher.store
+    state = SimpleNamespace(config=cfg, database_path=db_path, watcher=None, watcher_store=None)
+    s1 = get_shared_watcher_store(state)
+    assert s1._conn_holder[0] is not None
+    state.config = cfg.model_copy(
+        update={"watcher": cfg.watcher.model_copy(update={"retain_event_count": 5000})}
+    )
+    s2 = get_shared_watcher_store(state)
+    assert s2 is not s1
+    assert s1._conn_holder[0] is None
+    s2.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_self_user_id_runs_off_event_loop_without_filelock_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import telegram_assistant.http_api.stories as stories_mod
+    import telegram_assistant.persistence.schema as schema_mod
+
+    db_path = tmp_path / "ro_identity.db"
+    cfg = _make_config(
+        tmp_path,
+        accounts={
+            "acc1": {"api_id": 12345, "api_hash": "hash", "session_path": (tmp_path / "a1.session").as_posix()},
+            "acc2": {
+                "api_id": 12345,
+                "api_hash": "hash",
+                "session_path": (tmp_path / "a2.session").as_posix(),
+                "access": {"rules": [{"chat": 888002, "permissions": ["read"]}]},
+            },
+        },
+        include_mcp=False,
+    )
+    registry = AccountRegistry(cfg, database_path=db_path)
+    registry.record_account_identity("acc2", user_id=888002, username="acc2")
+    _, eff_acc2 = registry.resolve("acc2")
+
+    app = create_app(
+        eff_acc2,
+        database_path=db_path,
+        _account_child=True,
+    )
+
+    main_tid = threading.get_ident()
+    lookup_threads: list[int] = []
+    real_lookup = stories_mod._lookup_cached_self_user_id
+
+    def _tracking_lookup(*args: Any, **kwargs: Any) -> int | None:
+        lookup_threads.append(threading.get_ident())
+        return real_lookup(*args, **kwargs)
+
+    def _forbid_bootstrap(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("bootstrap() / FileLock must not be called on read lookup")
+
+    monkeypatch.setattr(stories_mod, "_lookup_cached_self_user_id", _tracking_lookup)
+    monkeypatch.setattr(schema_mod, "bootstrap", _forbid_bootstrap)
+
+    req = SimpleNamespace(app=app)
+    uid = await stories_mod._resolve_self_user_id(req)  # type: ignore[arg-type]
+    assert uid == 888002
+    assert lookup_threads and all(tid != main_tid for tid in lookup_threads)
+
+
+@pytest.mark.asyncio
+async def test_mcp_backfill_tools_enforce_bound_backfill_delays_without_pacer(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path, access=None)
+    # Pacing disabled -> _build_member_pacer returns None; http_max_inline_wait_seconds=10.0
+    app = create_app(
+        cfg,
+        database_path=tmp_path / "mcp_backfill_cap.db",
+        group_backend_factory=lambda _r: SimpleNamespace(),
+        folder_backend_factory=lambda _r: SimpleNamespace(),
+    )
+    server = FastMCP("backfill-cap")
+    configure_mcp_tools(server, lambda: app.state, [])
+
+    for tool_name in ("telegram_groups_backfill_admins", "telegram_groups_backfill_bots"):
+        tool = server._tool_manager.get_tool(tool_name)
+        assert tool is not None
+        with pytest.raises(ToolError, match="http_max_inline_wait_seconds") as exc_info:
+            await tool.run({"chat_ids": [-1001], "group_delay_seconds": 300.0})
+        payload = json.loads(str(exc_info.value)[str(exc_info.value).find("{") :])
+        assert payload["status"] == 400
+
+
+@pytest.mark.asyncio
+async def test_mcp_folder_add_remove_chat_enforce_pre_auth_fence_on_chat_name(
+    tmp_path: Path,
+) -> None:
+    from telegram_assistant.folders.service import FolderChat, FolderSnapshot
+
+    class _FakeFolderBackend:
+        async def list_folders(self) -> list[FolderSnapshot]:
+            return [
+                FolderSnapshot(
+                    folder_id=5,
+                    folder_name="Secret",
+                    chats=(
+                        FolderChat(chat_id=1001, title="Victim Alpha"),
+                        FolderChat(chat_id=1002, title="Victim Beta"),
+                    ),
+                )
+            ]
+
+    cfg = _make_config(tmp_path, access={"rules": []})
+    app = create_app(
+        cfg,
+        database_path=tmp_path / "mcp_folder_fence.db",
+        folder_backend_factory=lambda _r: _FakeFolderBackend(),  # type: ignore[arg-type]
+    )
+    server = FastMCP("folder-fence")
+    configure_mcp_tools(server, lambda: app.state, [])
+
+    for tool_name in ("telegram_folders_add_chat", "telegram_folders_remove_chat"):
+        tool = server._tool_manager.get_tool(tool_name)
+        assert tool is not None
+        # Nonexistent folder -> 403 access_denied (NOT 404 not_found)
+        with pytest.raises(ToolError, match="access_denied") as exc1:
+            await tool.run({"folder_name": "Nonexistent", "chat_name": "Anything"})
+        assert json.loads(str(exc1.value)[str(exc1.value).find("{") :])["status"] == 403
+
+        # Missing chat in existing folder -> 403 access_denied (NOT 404 not_found)
+        with pytest.raises(ToolError, match="access_denied") as exc2:
+            await tool.run({"folder_name": "Secret", "chat_name": "DoesNotExist"})
+        assert json.loads(str(exc2.value)[str(exc2.value).find("{") :])["status"] == 403
+
+        # Ambiguous chat in existing folder -> 403 access_denied (NOT 409 ambiguous_chat_name)
+        with pytest.raises(ToolError, match="access_denied") as exc3:
+            await tool.run({"folder_name": "Secret", "chat_name": "Victim"})
+        assert json.loads(str(exc3.value)[str(exc3.value).find("{") :])["status"] == 403

@@ -1067,15 +1067,12 @@ def test_watcher_store_fts_subquery_and_chunked_prune_stay_under_variable_limit(
         def __getattr__(self, item: str) -> Any:
             return getattr(self._inner, item)
 
-        def __enter__(self) -> _TracingConn:
-            return self
+    from contextlib import contextmanager
 
-        def __exit__(self, *args: Any) -> None:
-            self._inner.close()
-
+    @contextmanager
     def _traced_connection():
-        raw = orig_connect().__enter__()
-        return _TracingConn(raw)
+        with orig_connect() as raw:
+            yield _TracingConn(raw)
 
     store._connection = _traced_connection  # type: ignore[method-assign]
 

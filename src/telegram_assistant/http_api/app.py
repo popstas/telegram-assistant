@@ -1148,6 +1148,12 @@ def create_app(
                 try:
                     await app.state.watcher.stop()
                 finally:
+                    ws = getattr(app.state, "watcher_store", None)
+                    if ws is not None:
+                        close_fn = getattr(ws, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        app.state.watcher_store = None
                     await app.state.account_runtime.disconnect()
 
         lifespan = _with_account_shutdown

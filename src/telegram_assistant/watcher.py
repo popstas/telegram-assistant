@@ -772,11 +772,16 @@ class WatcherStore:
 
     def _open_connection(self) -> sqlite3.Connection:
         conn = connect(self.path)
-        # WAL mode is enabled by bootstrap(); synchronous=NORMAL avoids a full
-        # FlushFileBuffers/fsync on every single event commit while remaining
-        # crash-safe in WAL mode (critical for burst throughput on Windows NTFS).
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
+        try:
+            # WAL mode is enabled by bootstrap(); synchronous=NORMAL avoids a full
+            # FlushFileBuffers/fsync on every single event commit while remaining
+            # crash-safe in WAL mode (critical for burst throughput on Windows NTFS).
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+        except BaseException:
+            with suppress(Exception):
+                conn.close()
+            raise
         return conn
 
     def close(self) -> None:
@@ -791,13 +796,25 @@ class WatcherStore:
     def _connection(self) -> Iterator[sqlite3.Connection]:
         with self._conn_lock:
             conn = self._conn_holder[0]
+            if conn is not None:
+                try:
+                    _ = conn.in_transaction
+                except sqlite3.ProgrammingError:
+                    conn = None
+                    self._conn_holder[0] = None
             if conn is None:
                 conn = self._open_connection()
                 self._conn_holder[0] = conn
             try:
                 yield conn
             except BaseException:
-                if conn.in_transaction:
+                try:
+                    in_tx = conn.in_transaction
+                except sqlite3.ProgrammingError:
+                    if self._conn_holder[0] is conn:
+                        self._conn_holder[0] = None
+                    in_tx = False
+                if in_tx:
                     with suppress(Exception):
                         conn.execute("ROLLBACK")
                 raise

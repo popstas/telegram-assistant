@@ -91,11 +91,20 @@ def get_shared_watcher_store(state: Any) -> WatcherStore:
         retain_days=retain_days,
         enable_fts=enable_fts,
     )
+    old_store = getattr(state, "watcher_store", None)
+    watcher_obj = getattr(state, "watcher", None)
+    sup_store = getattr(watcher_obj, "store", None) if watcher_obj is not None else None
     try:
         state.watcher_store = store
         state._watcher_store_key = key
     except Exception:
         pass
+    if (
+        isinstance(old_store, WatcherStore)
+        and old_store is not store
+        and old_store is not sup_store
+    ):
+        old_store.close()
     return store
 
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -90,29 +92,48 @@ async def _get_stories_backends(request: Request):
     return TelethonStoriesBackend(client), TelethonFolderBackend(client)
 
 
-async def _resolve_self_user_id(
-    request: Request, backend: Any = None, *, client: Any = None
-) -> int | None:
-    cfg = getattr(request.app.state, "config", None)
-    tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
-    cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
-    if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
-        return int(cfg_uid)
-    account_id = getattr(cfg, "account_id", None) if cfg is not None else None
-    target_account = account_id or "default"
-    if cfg is not None:
-        try:
-            from telegram_assistant.telegram_client.accounts import AccountRegistry
+def _read_shared_identity_user_id(db_path: Path, target_account: str) -> int | None:
+    if not db_path.exists():
+        return None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            row = conn.execute(
+                "SELECT user_id FROM account_identities WHERE account_id = ?",
+                (target_account,),
+            ).fetchone()
+        if row is not None:
+            uid = row[0]
+            if isinstance(uid, int) and not isinstance(uid, bool):
+                return int(uid)
+    except Exception:
+        pass
+    return None
 
-            registry = AccountRegistry(
-                cfg,
-                database_path=getattr(request.app.state, "database_path", None),
-            )
+
+def _lookup_cached_self_user_id(
+    request: Request, cfg: Any, target_account: str
+) -> int | None:
+    runtime = getattr(request.app.state, "account_runtime", None)
+    registry = getattr(runtime, "registry", None) if runtime is not None else None
+    if registry is not None and callable(getattr(registry, "list_account_identities", None)):
+        try:
             for row in registry.list_account_identities():
                 if row.get("account_id") == target_account:
                     uid = row.get("user_id")
                     if isinstance(uid, int) and not isinstance(uid, bool):
                         return int(uid)
+        except Exception:
+            pass
+    if cfg is not None:
+        try:
+            from telegram_assistant.health import default_database_path
+
+            raw_db = getattr(request.app.state, "database_path", None)
+            db_path = Path(raw_db) if raw_db is not None else default_database_path(cfg)
+            uid = _read_shared_identity_user_id(db_path, target_account)
+            if uid is not None:
+                return uid
         except Exception:
             pass
     rate_gate = getattr(request.app.state, "rate_gate_store", None)
@@ -125,6 +146,24 @@ async def _resolve_self_user_id(
                         return int(uid)
         except Exception:
             pass
+    return None
+
+
+async def _resolve_self_user_id(
+    request: Request, backend: Any = None, *, client: Any = None
+) -> int | None:
+    cfg = getattr(request.app.state, "config", None)
+    tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
+    cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
+    if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
+        return int(cfg_uid)
+    account_id = getattr(cfg, "account_id", None) if cfg is not None else None
+    target_account = account_id or "default"
+    cached_uid = await asyncio.to_thread(
+        _lookup_cached_self_user_id, request, cfg, target_account
+    )
+    if cached_uid is not None:
+        return cached_uid
     resolved_client = client if client is not None else getattr(backend, "_client", None)
     if resolved_client is None:
         manager = getattr(request.app.state, "session_manager", None)

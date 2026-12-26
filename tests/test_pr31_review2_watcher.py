@@ -439,6 +439,8 @@ async def test_graceful_shutdown_drains_300_updates_before_disconnect(
     assert supervisor.store.status()["watchers"][0]["status"] == "stopped"
     assert supervisor._db_executor is None
     assert supervisor._account_consumers == {}
+    supervisor.store.close()
+    supervisor_ref.clear()
 
 
 @pytest.mark.asyncio
