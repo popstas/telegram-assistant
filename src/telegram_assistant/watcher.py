@@ -2771,11 +2771,21 @@ class WatcherSupervisor:
                 if item is _QUEUE_DRAIN_SENTINEL:
                     return
                 await item()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # Guarded per-item callback already logged and recorded error status.
-                pass
+            except asyncio.CancelledError as exc:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                logger.warning(
+                    "watcher_queue_item_cancelled",
+                    account_id=account_id,
+                    error_type=type(exc).__name__,
+                )
+            except Exception as exc:
+                logger.error(
+                    "watcher_queue_item_failed",
+                    account_id=account_id,
+                    error_type=type(exc).__name__,
+                )
             finally:
                 queue.task_done()
 
@@ -3285,6 +3295,13 @@ class WatcherSupervisor:
 
         health_state, alert_type = _classify_health_state(exc, safety)
         self._health_states[account_id] = health_state
+        logger.error(
+            "watcher_safety_incident",
+            account_id=account_id,
+            health_state=health_state,
+            code=safety.code,
+            error_type=type(exc).__name__,
+        )
         until_ts = (
             time.time() + float(safety.quarantine_seconds)
             if safety.quarantine_seconds is not None
@@ -3317,35 +3334,51 @@ class WatcherSupervisor:
                 write_status() if callable(write_status) else bool(write_status)
             )
             if should_write_status:
-                await self._run_db(
-                    self.store.set_status,
-                    status_key,
+                try:
+                    await self._run_db(
+                        self.store.set_status,
+                        status_key,
+                        account_id,
+                        "quarantined",
+                        type(exc).__name__,
+                        health_state=health_state,
+                        last_rx_at=self._last_rx_iso.get(account_id),
+                        mode=mode,
+                    )
+                except Exception as status_exc:
+                    logger.warning(
+                        "watcher_status_update_failed",
+                        account_id=account_id,
+                        status_key=status_key,
+                        error_type=type(status_exc).__name__,
+                    )
+            try:
+                _eid, _dup, persisted = await self._run_db(
+                    self.store.append_event,
                     account_id,
-                    "quarantined",
-                    type(exc).__name__,
-                    health_state=health_state,
-                    last_rx_at=self._last_rx_iso.get(account_id),
-                    mode=mode,
+                    self.config.watcher.role,
+                    0,
+                    0,
+                    "account.health",
+                    {
+                        "health_state": health_state,
+                        "code": safety.code,
+                        "error_type": type(exc).__name__,
+                        "quarantined": True,
+                        "quarantine_until": until_ts,
+                    },
+                    policy_fingerprint=access_fingerprint(effective.telegram.access),
+                    webhooks=list(getattr(self.config.watcher, "webhooks", None) or ()),
                 )
-            _eid, _dup, persisted = await self._run_db(
-                self.store.append_event,
-                account_id,
-                self.config.watcher.role,
-                0,
-                0,
-                "account.health",
-                {
-                    "health_state": health_state,
-                    "code": safety.code,
-                    "error_type": type(exc).__name__,
-                    "quarantined": True,
-                    "quarantine_until": until_ts,
-                },
-                policy_fingerprint=access_fingerprint(effective.telegram.access),
-                webhooks=list(getattr(self.config.watcher, "webhooks", None) or ()),
-            )
-            if persisted is not None:
-                self.event_bus.publish(persisted)
+                if persisted is not None:
+                    self.event_bus.publish(persisted)
+            except Exception as event_exc:
+                logger.warning(
+                    "watcher_health_event_record_failed",
+                    account_id=account_id,
+                    health_state=health_state,
+                    error_type=type(event_exc).__name__,
+                )
 
         await self._alert_emitter.emit(
             AlertEvent(
@@ -3678,6 +3711,11 @@ class WatcherSupervisor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                logger.error(
+                    "watcher_recording_failed",
+                    account_id=selected,
+                    error_type=type(exc).__name__,
+                )
                 should_write_status: Callable[[], bool] = (
                     is_current if mode == "failover" else (lambda: True)
                 )
@@ -3690,21 +3728,24 @@ class WatcherSupervisor:
                     write_status=should_write_status,
                 )
                 if not handled and should_write_status() and self.store is not None:
-                    await self._run_db(
-                        self.store.set_status,
-                        status_key,
-                        selected,
-                        "recording_error",
-                        type(exc).__name__,
-                        health_state=self._health_states.get(selected, "healthy"),
-                        last_rx_at=self._last_rx_iso.get(selected),
-                        mode=mode,
-                    )
-                logger.error(
-                    "watcher_recording_failed",
-                    account_id=selected,
-                    error_type=type(exc).__name__,
-                )
+                    try:
+                        await self._run_db(
+                            self.store.set_status,
+                            status_key,
+                            selected,
+                            "recording_error",
+                            type(exc).__name__,
+                            health_state=self._health_states.get(selected, "healthy"),
+                            last_rx_at=self._last_rx_iso.get(selected),
+                            mode=mode,
+                        )
+                    except Exception as status_exc:
+                        logger.warning(
+                            "watcher_status_update_failed",
+                            account_id=selected,
+                            status_key=status_key,
+                            error_type=type(status_exc).__name__,
+                        )
 
         def wrap(fn: Callable[[Any], Awaitable[None]]) -> Callable[[Any], Awaitable[None]]:
             async def callback(event: Any) -> None:
