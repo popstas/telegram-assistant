@@ -67,20 +67,22 @@ class TelethonResolverBackend:
     async def resolve_by_id(self, numeric_id: int) -> ResolvedEntity | None:
         from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
-        # Probe PeerChannel first, then scan iter_dialogs() BEFORE PeerChat so
-        # an uncached supergroup/basic-group is matched from real dialogs before
-        # falling back to PeerChat/PeerUser probes (and ChatEmpty/UserEmpty are
-        # rejected by _to_resolved).
-        try:
-            entity = await self._client.get_entity(PeerChannel(numeric_id))
-        except Exception as exc:
-            translated = translate_flood_wait(exc)
-            if translated is not exc:
-                raise translated from exc
-        else:
-            resolved = _to_resolved(entity)
-            if resolved is not None:
-                return resolved
+        # Probe PeerChannel and PeerUser first (fast session-cache lookup) to
+        # avoid scanning iter_dialogs() when the entity is already cached. Keep
+        # iter_dialogs() BEFORE PeerChat so an uncached supergroup/basic-group
+        # is matched from real dialogs before falling back to PeerChat (and
+        # ChatEmpty/UserEmpty are rejected by _to_resolved).
+        for peer_cls in (PeerChannel, PeerUser):
+            try:
+                entity = await self._client.get_entity(peer_cls(numeric_id))
+            except Exception as exc:
+                translated = translate_flood_wait(exc)
+                if translated is not exc:
+                    raise translated from exc
+            else:
+                resolved = _to_resolved(entity)
+                if resolved is not None:
+                    return resolved
 
         iter_dialogs = getattr(self._client, "iter_dialogs", None)
         if callable(iter_dialogs):
@@ -104,18 +106,14 @@ class TelethonResolverBackend:
             if user_fallback is not None:
                 return user_fallback
 
-        for peer_cls in (PeerChat, PeerUser):
-            try:
-                entity = await self._client.get_entity(peer_cls(numeric_id))
-            except Exception as exc:
-                translated = translate_flood_wait(exc)
-                if translated is not exc:
-                    raise translated from exc
-                continue
-            resolved = _to_resolved(entity)
-            if resolved is not None:
-                return resolved
-        return None
+        try:
+            entity = await self._client.get_entity(PeerChat(numeric_id))
+        except Exception as exc:
+            translated = translate_flood_wait(exc)
+            if translated is not exc:
+                raise translated from exc
+            return None
+        return _to_resolved(entity)
 
     async def resolve_by_handle(self, handle: str) -> ResolvedEntity | None:
         try:

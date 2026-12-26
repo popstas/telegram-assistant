@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import getpass
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -222,28 +223,66 @@ class TelethonSessionManager:
             return False
         return self._lock_session is True or self._factory is _REAL_DEFAULT_FACTORY
 
-    def _acquire_session_file_lock(self, session_file: Path) -> None:
-        if self._session_file_lock is not None and self._session_file_lock.is_locked:
-            return
-        if not self._should_acquire_file_lock(session_file):
-            return
+    def _new_session_file_lock(self, session_file: Path) -> FileLock:
         session_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = str(session_file) + ".lock"
-        file_lock = FileLock(
+        return FileLock(
             lock_path,
             timeout=self._lock_timeout,
             thread_local=False,
             preserve_lock_file=True,
             fallback_to_soft=False,
         )
+
+    def _session_lock_error(self, session_file: Path) -> SessionLockError:
+        return SessionLockError(
+            f"Telegram session '{session_file}' is already locked by another process; "
+            "refusing concurrent open to prevent AUTH_KEY_DUPLICATED"
+        )
+
+    def _acquire_session_file_lock(self, session_file: Path) -> None:
+        if self._session_file_lock is not None and self._session_file_lock.is_locked:
+            return
+        if not self._should_acquire_file_lock(session_file):
+            return
+        file_lock = self._new_session_file_lock(session_file)
         try:
             file_lock.acquire()
         except FileLockTimeout as exc:
-            raise SessionLockError(
-                f"Telegram session '{session_file}' is already locked by another process; "
-                "refusing concurrent open to prevent AUTH_KEY_DUPLICATED"
-            ) from exc
+            raise self._session_lock_error(session_file) from exc
         self._session_file_lock = file_lock
+
+    async def _acquire_session_file_lock_async(self, session_file: Path) -> None:
+        if self._session_file_lock is not None and self._session_file_lock.is_locked:
+            return
+        if not self._should_acquire_file_lock(session_file):
+            return
+        file_lock = self._new_session_file_lock(session_file)
+        cancel_event = threading.Event()
+        guard = threading.Lock()
+
+        def _acquire() -> None:
+            try:
+                file_lock.acquire()
+            except FileLockTimeout as exc:
+                raise self._session_lock_error(session_file) from exc
+            with guard:
+                if cancel_event.is_set():
+                    try:
+                        file_lock.release()
+                    except Exception:
+                        logger.warning("telethon session lock release failed", exc_info=True)
+                    return
+                self._session_file_lock = file_lock
+
+        try:
+            await asyncio.to_thread(_acquire)
+        except BaseException:
+            with guard:
+                cancel_event.set()
+                if self._session_file_lock is file_lock:
+                    self._release_session_file_lock()
+            raise
 
     def _release_session_file_lock(self) -> None:
         file_lock = self._session_file_lock
@@ -295,7 +334,7 @@ class TelethonSessionManager:
                 Path(session_path).parent.mkdir(parents=True, exist_ok=True)
             elif self._lock_session is True:
                 Path(session_path).parent.mkdir(parents=True, exist_ok=True)
-            self._acquire_session_file_lock(session_file)
+            await self._acquire_session_file_lock_async(session_file)
             client = self._client
             if client is None:
                 try:

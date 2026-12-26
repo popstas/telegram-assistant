@@ -7,6 +7,38 @@ from typing import Any
 
 from telegram_assistant.telegram_client.errors import translate_rpc_error
 
+_NOT_FOUND_ERROR_NAMES = frozenset(
+    {
+        "BroadcastIdInvalidError",
+        "ChannelIdInvalidError",
+        "ChannelInvalidError",
+        "ChannelPrivateError",
+        "ChatForbiddenError",
+        "ChatIdEmptyError",
+        "ChatIdInvalidError",
+        "ChatInvalidError",
+        "InputUserDeactivatedError",
+        "MegagroupIdInvalidError",
+        "PeerIdInvalidError",
+        "UserIdInvalidError",
+        "UserInvalidError",
+        "UsernameInvalidError",
+        "UsernameNotOccupiedError",
+    }
+)
+
+
+def _is_entity_not_found_error(exc: BaseException) -> bool:
+    """Return True only for definite entity-not-found / invalid-peer errors.
+
+    Transient network, timeout, OS, and unexpected RPC/runtime errors must
+    return False so callers propagate them instead of masquerading as a
+    missing chat (which would make ``chat_exists`` return ``False``).
+    """
+    if isinstance(exc, ValueError):
+        return True
+    return any(cls.__name__ in _NOT_FOUND_ERROR_NAMES for cls in type(exc).__mro__)
+
 
 async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
     """Resolve *chat_id* to a Telethon input peer, probing channel/dialogs/chat on bare IDs.
@@ -22,6 +54,11 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
     would misclassify an uncached supergroup as a basic group. When dialogs do
     not contain *chat_id* and *client* can execute RPCs, ``PeerChat(chat_id)``
     is verified via ``GetFullChatRequest`` before returning an ``InputPeerChat``.
+
+    Only definite "not found" errors fall through to the next candidate or
+    re-raise the original ``ValueError``; transient network/OS/timeout and
+    unexpected RPC/runtime errors propagate directly so callers like
+    ``chat_exists`` never misreport a live chat as deleted.
     """
     try:
         return await client.get_input_entity(chat_id)
@@ -44,6 +81,8 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
             translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
+            if not _is_entity_not_found_error(exc):
+                raise
 
         iter_dialogs = getattr(client, "iter_dialogs", None)
         if callable(iter_dialogs):
@@ -65,6 +104,8 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
                 translated = translate_rpc_error(exc)
                 if translated is not exc:
                     raise translated from exc
+                if not _is_entity_not_found_error(exc):
+                    raise
 
         # Only accept PeerChat when either verified on Telegram via
         # GetFullChatRequest (real/callable client) or in minimal non-callable
@@ -77,14 +118,18 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
                 translated = translate_rpc_error(exc)
                 if translated is not exc:
                     raise translated from exc
-                raise original_exc from None
+                if _is_entity_not_found_error(exc):
+                    raise original_exc from None
+                raise
             try:
                 return await client.get_input_entity(PeerChat(chat_id))
             except Exception as exc:
                 translated = translate_rpc_error(exc)
                 if translated is not exc:
                     raise translated from exc
-                raise original_exc from None
+                if _is_entity_not_found_error(exc):
+                    raise original_exc from None
+                raise
         elif not callable(iter_dialogs):
             try:
                 return await client.get_input_entity(PeerChat(chat_id))
@@ -92,6 +137,8 @@ async def resolve_chat_input_entity(client: Any, chat_id: int | str) -> Any:
                 translated = translate_rpc_error(exc)
                 if translated is not exc:
                     raise translated from exc
+                if not _is_entity_not_found_error(exc):
+                    raise
 
         raise original_exc
 

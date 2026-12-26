@@ -619,7 +619,7 @@ async def test_resolver_backend_rejects_chat_empty_and_probes_dialogs_before_pee
     class _DialogBeforePeerChatClient:
         async def get_entity(self, peer: Any) -> Any:
             probe_log.append(type(peer).__name__)
-            if isinstance(peer, types.PeerChannel):
+            if isinstance(peer, (types.PeerChannel, types.PeerUser)):
                 raise ValueError("not cached")
             raise AssertionError("PeerChat should not be probed before iter_dialogs match")
 
@@ -631,7 +631,7 @@ async def test_resolver_backend_rejects_chat_empty_and_probes_dialogs_before_pee
     assert res2 is not None
     assert res2.chat_id == 888
     assert res2.kind == "channel"
-    assert probe_log == ["PeerChannel", "iter_dialogs"]
+    assert probe_log == ["PeerChannel", "PeerUser", "iter_dialogs"]
 
 
 # ---------------------------------------------------------------------------
