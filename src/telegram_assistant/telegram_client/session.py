@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import inspect
 import logging
 import threading
 import time
@@ -59,6 +60,16 @@ class SessionState:
     account_label: str
     session_path: str
     me: Any | None = None
+
+
+def _supports_cancel_check(acquire_fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(acquire_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "cancel_check" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def _default_factory(
@@ -262,9 +273,16 @@ class TelethonSessionManager:
         guard = threading.Lock()
 
         def _acquire() -> None:
+            if cancel_event.is_set():
+                return
             try:
-                file_lock.acquire()
+                if _supports_cancel_check(file_lock.acquire):
+                    file_lock.acquire(cancel_check=cancel_event.is_set)
+                else:
+                    file_lock.acquire()
             except FileLockTimeout as exc:
+                if cancel_event.is_set():
+                    return
                 raise self._session_lock_error(session_file) from exc
             with guard:
                 if cancel_event.is_set():

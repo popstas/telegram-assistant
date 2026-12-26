@@ -420,3 +420,63 @@ async def test_get_client_cancel_while_waiting_does_not_leak_session_lock(
     assert probe.is_locked
     probe.release()
     assert manager._session_file_lock is None
+
+
+@pytest.mark.asyncio
+async def test_get_client_cancel_stops_worker_thread_promptly_via_cancel_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    session_file = tmp_path / "cancel_prompt.session"
+    lock_path = str(session_file) + ".lock"
+    external_lock = FileLock(
+        lock_path,
+        timeout=5.0,
+        thread_local=False,
+        preserve_lock_file=True,
+        fallback_to_soft=False,
+    )
+    external_lock.acquire()
+    cfg = TelegramConfig(
+        api_id=12345,
+        api_hash="0" * 32,
+        session_path=str(session_file),
+        session_lock_timeout_seconds=10.0,
+        default_chat_folder=DefaultChatFolderConfig(folder_name="Clients"),
+    )
+    manager = TelethonSessionManager(
+        cfg,
+        client_factory=_StubClient,
+        lock_session=True,
+    )
+
+    real_to_thread = asyncio.to_thread
+    worker_exited = threading.Event()
+
+    async def _tracked_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        def _wrapped() -> Any:
+            try:
+                return func(*args, **kwargs)
+            finally:
+                worker_exited.set()
+
+        return await real_to_thread(_wrapped)
+
+    monkeypatch.setattr(asyncio, "to_thread", _tracked_to_thread)
+
+    try:
+        task = asyncio.create_task(manager.get_client())
+        await asyncio.sleep(0.05)
+        cancel_started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Worker thread must exit promptly (well before the 10s lock timeout)
+        # even while external_lock is STILL held.
+        assert await real_to_thread(worker_exited.wait, 1.0)
+        assert time.monotonic() - cancel_started < 1.0
+        assert manager._session_file_lock is None
+    finally:
+        external_lock.release()
