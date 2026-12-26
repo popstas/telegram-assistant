@@ -558,7 +558,7 @@ def test_http_mute_503_when_backend_unavailable() -> None:
     assert resp.status_code == 503, resp.text
 
 
-def test_http_mute_flood_wait_returns_needs_review() -> None:
+def test_http_mute_flood_wait_returns_429() -> None:
     backend = FakeNotificationBackend(raise_on_mute=FloodWaitError(9))
     client = _http_client(notification_backend=backend)
     resp = client.post(
@@ -566,11 +566,12 @@ def test_http_mute_flood_wait_returns_needs_review() -> None:
         json={"telegram_chat_id": -100},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert int(resp.headers["Retry-After"]) >= 9
 
 
-def test_http_unmute_flood_wait_returns_needs_review() -> None:
+def test_http_unmute_flood_wait_returns_429() -> None:
     backend = FakeNotificationBackend(raise_on_unmute=FloodWaitError(9))
     client = _http_client(notification_backend=backend)
     resp = client.post(
@@ -578,8 +579,9 @@ def test_http_unmute_flood_wait_returns_needs_review() -> None:
         json={"telegram_chat_id": -100},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert int(resp.headers["Retry-After"]) >= 9
 
 
 def test_http_mute_403_when_denied() -> None:

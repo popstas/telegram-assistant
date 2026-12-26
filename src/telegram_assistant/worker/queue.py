@@ -70,17 +70,25 @@ class WorkerQueue:
         flood_wait_safety_margin_seconds: float = 5.0,
         default_retry_delay_seconds: float = 30.0,
         max_flood_wait_retries: int = 6,
+        max_inline_wait_seconds: float | None = None,
         sleep: SleepFn | None = None,
     ) -> None:
         if max_parallel < 1:
             raise ValueError("max_parallel must be >= 1")
         if max_flood_wait_retries < 1:
             raise ValueError("max_flood_wait_retries must be >= 1")
+        if max_inline_wait_seconds is not None and float(max_inline_wait_seconds) < 0.0:
+            raise ValueError("max_inline_wait_seconds must be >= 0")
         self._store = store
         self._semaphore = asyncio.Semaphore(max_parallel)
         self._fw_margin = float(flood_wait_safety_margin_seconds)
         self._retry_delay = float(default_retry_delay_seconds)
         self._max_fw_retries = int(max_flood_wait_retries)
+        self._max_inline_wait: float | None = (
+            None
+            if max_inline_wait_seconds is None
+            else float(max_inline_wait_seconds)
+        )
         self._sleep: SleepFn = sleep if sleep is not None else asyncio.sleep
 
     @property
@@ -106,9 +114,20 @@ class WorkerQueue:
                 try:
                     result = await handler()
                 except FloodWaitError as fw:
+                    # A PacedFloodWaitError already exceeded the pacer's inline
+                    # wait or retry policy; never sleep on top of it. Likewise,
+                    # if this queue enforces an inline-wait cap (HTTP/MCP),
+                    # re-raise immediately so callers return 429 + Retry-After.
+                    if getattr(fw, "retry_after_seconds", None) is not None:
+                        raise
                     # Release the semaphore so other queued operations can
                     # proceed while this one waits out the FLOOD_WAIT window.
                     pause = max(fw.seconds, 0.0) + self._fw_margin
+                    if (
+                        self._max_inline_wait is not None
+                        and pause > self._max_inline_wait + 1e-9
+                    ):
+                        raise
                     fw_attempts += 1
                     if fw_attempts >= self._max_fw_retries:
                         return self._store.mark_needs_review(
@@ -178,9 +197,20 @@ class WorkerQueue:
                 try:
                     result = await handler(spec)
                 except FloodWaitError as fw:
+                    # A PacedFloodWaitError already exceeded the pacer's inline
+                    # wait or retry policy; never sleep on top of it or turn it
+                    # into needs_review. Likewise, when max_inline_wait_seconds
+                    # is set (HTTP/MCP), fast-fail so callers return 429.
+                    if getattr(fw, "retry_after_seconds", None) is not None:
+                        raise
                     # Release the semaphore so concurrent items can keep
                     # progressing while this one sleeps off the FLOOD_WAIT.
                     pause = max(fw.seconds, 0.0) + self._fw_margin
+                    if (
+                        self._max_inline_wait is not None
+                        and pause > self._max_inline_wait + 1e-9
+                    ):
+                        raise
                     fw_attempts += 1
                     if fw_attempts >= self._max_fw_retries:
                         return self._store.mark_item_needs_review(

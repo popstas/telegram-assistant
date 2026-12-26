@@ -1377,12 +1377,13 @@ async def test_flood_wait_during_existence_check_needs_review(
         request=request,
     )
 
-    # A throttle during the existence check is ambiguous — surface needs_review
-    # rather than silently re-creating a possibly-live chat.
+    # A throttle during the read-only existence check must re-raise
+    # FloodWaitError directly so HTTP/MCP return 429 + Retry-After while
+    # leaving the original completed operation intact.
     backend2 = FakeGroupBackend(
         chat_id=-777, chat_exists_error=FloodWaitError(seconds=30)
     )
-    with pytest.raises(GroupCreateNeedsReview):
+    with pytest.raises(FloodWaitError):
         await create_group(
             backend=backend2,
             folder_backend=FakeFolderBackend(),

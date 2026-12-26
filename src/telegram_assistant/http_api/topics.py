@@ -492,11 +492,16 @@ def _worker_queue_for_request(request: Request) -> WorkerQueue:
     """
     store = _store_or_503(request)
     config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    raw_inline = (
+        getattr(tg, "http_max_inline_wait_seconds", 10.0) if tg is not None else 10.0
+    )
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     if config is None:
-        return WorkerQueue(store)
+        return WorkerQueue(store, max_inline_wait_seconds=max_inline_wait)
     queue_cfg = getattr(config, "queue", None)
     if queue_cfg is None:
-        return WorkerQueue(store)
+        return WorkerQueue(store, max_inline_wait_seconds=max_inline_wait)
     return WorkerQueue(
         store,
         max_parallel=getattr(queue_cfg, "max_parallel_telegram_ops", 1),
@@ -506,6 +511,7 @@ def _worker_queue_for_request(request: Request) -> WorkerQueue:
         default_retry_delay_seconds=getattr(
             queue_cfg, "default_retry_delay_seconds", 30.0
         ),
+        max_inline_wait_seconds=max_inline_wait,
     )
 
 

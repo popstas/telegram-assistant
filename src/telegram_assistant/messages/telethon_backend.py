@@ -684,6 +684,45 @@ class TelethonMessageBackend:
                     prepared_files = (await self._prepare_spoiler_files(files))[0]
                 else:
                     prepared_files = await self._prepare_plain_files(files)
+                max_album_items = 10
+                if (
+                    isinstance(prepared_files, list)
+                    and len(prepared_files) > max_album_items
+                ):
+                    all_sent_ids: list[int] = []
+                    try:
+                        for chunk_start in range(
+                            0, len(prepared_files), max_album_items
+                        ):
+                            chunk = prepared_files[
+                                chunk_start : chunk_start + max_album_items
+                            ]
+                            chunk_kwargs = dict(kwargs)
+                            if chunk_start > 0:
+                                chunk_kwargs["caption"] = None
+                            chunk_arg: Any = chunk[0] if len(chunk) == 1 else chunk
+                            sent_chunk = await call_with_chat_peer_fallback(
+                                self._client,
+                                chat_id,
+                                lambda target, ca=chunk_arg, kw=chunk_kwargs: self._client.send_file(
+                                    target,
+                                    ca,
+                                    **kw,
+                                ),
+                            )
+                            chunk_ids = _message_ids(sent_chunk)
+                            if isinstance(chunk_ids, list):
+                                all_sent_ids.extend(chunk_ids)
+                            else:
+                                all_sent_ids.append(chunk_ids)
+                    except Exception as exc:
+                        translated = translate_rpc_error(exc)
+                        if all_sent_ids and isinstance(translated, FloodWaitError):
+                            translated.partial_sent_ids = list(all_sent_ids)  # type: ignore[attr-defined]
+                        if translated is not exc:
+                            raise translated from exc
+                        raise
+                    return all_sent_ids
                 sent = await call_with_chat_peer_fallback(
                     self._client,
                     chat_id,

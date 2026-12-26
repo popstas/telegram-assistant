@@ -38,7 +38,12 @@ from telegram_assistant.members.service import (
     normalize_phone,
     normalize_user_ref,
 )
-from telegram_assistant.messages.pacing import Pacer, SleepFn, sleep_step
+from telegram_assistant.messages.pacing import (
+    PacedFloodWaitError,
+    Pacer,
+    SleepFn,
+    sleep_step,
+)
 from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
@@ -444,6 +449,56 @@ async def _require_destination_write(
             folder_id=snapshot.folder_id,
         )
         return folder_name
+
+
+def _require_wildcard_write(authorizer: Authorizer) -> None:
+    """Require an explicit wildcard ``all: true`` WRITE grant for ``skip_folder=True``."""
+    if not authorizer.enabled:
+        return
+    access_cfg = getattr(authorizer, "_config", None)
+    default_caps: set[AccessLevel] = set()
+    if access_cfg is not None:
+        for rule in getattr(access_cfg, "rules", ()):
+            if getattr(rule, "all", False):
+                for perm in rule.effective_permissions:
+                    default_caps.add(AccessLevel[perm.upper()])
+    if AccessLevel.WRITE not in default_caps:
+        raise AccessDenied(
+            chat_ref="skip_folder",
+            required_level=AccessLevel.WRITE,
+            granted_caps=default_caps,
+            matched_rule="all" if default_caps else None,
+        )
+
+
+def _pacer_max_inline_wait(pacer: Pacer | None) -> float | None:
+    if pacer is None:
+        return None
+    val = getattr(pacer, "max_inline_wait_seconds", None)
+    if val is None:
+        val = getattr(pacer, "_max_inline_wait", None)
+    return None if val is None else float(val)
+
+
+async def _call_pacer_run(
+    pacer: Pacer | None,
+    key: str,
+    op: Callable[[], Any],
+    *,
+    consume_budget: bool = True,
+) -> Any:
+    """Run ``op`` via ``pacer`` when present, supporting legacy fakes without ``consume_budget``."""
+    if pacer is None:
+        return await op()
+    if consume_budget:
+        return await pacer.run(key, op)
+    params = inspect.signature(pacer.run).parameters
+    accepts_varkw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_varkw or "consume_budget" in params:
+        return await pacer.run(key, op, consume_budget=False)
+    return await pacer.run(key, op)
 
 
 def _resolve_client_telegram_id(value: int | str | None) -> str | None:
@@ -1065,17 +1120,22 @@ async def create_group(
     # Group create is gated by WRITE on the destination folder (the place the
     # new chat will land). Checked up front so a denied create never reaches the
     # operation store or Telegram. ``skip_folder`` creates an unplaced chat with
-    # no destination to gate on.
-    if authorizer is not None and not request.skip_folder:
-        # Same destination as the placement below (see `destination_folder`),
-        # but the request's own `folder_id` is never trusted to satisfy a
-        # `folder_id:` rule — see `_require_destination_write`.
-        await _require_destination_write(
-            authorizer=authorizer,
-            folder_backend=folder_backend,
-            config=config,
-            request=request,
-        )
+    # no destination folder to gate on, so under an active access policy it
+    # requires an explicit wildcard ``all: true`` WRITE grant.
+    if authorizer is not None:
+        if request.skip_folder:
+            if authorizer.enabled:
+                _require_wildcard_write(authorizer)
+        else:
+            # Same destination as the placement below (see `destination_folder`),
+            # but the request's own `folder_id` is never trusted to satisfy a
+            # `folder_id:` rule — see `_require_destination_write`.
+            await _require_destination_write(
+                authorizer=authorizer,
+                folder_backend=folder_backend,
+                config=config,
+                request=request,
+            )
 
     key = idempotency.group_create_key(
         external_ref=request.external_ref, title=request.title
@@ -1111,13 +1171,11 @@ async def create_group(
                     operation="create_group_replay_check",
                 )
                 raise
-            except FloodWaitError as exc:
-                # A throttle during the existence check is ambiguous — we don't
-                # know whether the chat is gone. Surface needs_review rather than
-                # silently re-creating a chat that may still be alive.
-                raise GroupCreateNeedsReview(
-                    f"FLOOD_WAIT while verifying chat {saved_chat_id} exists: {exc}"
-                ) from exc
+            except FloodWaitError:
+                # Read-only existence probe hit FLOOD_WAIT; leave the original
+                # completed operation untouched and re-raise so HTTP/MCP return
+                # 429 + Retry-After instead of 502 needs_review.
+                raise
             if still_exists:
                 # Replaying a prior completed operation (idempotency key =
                 # planfix_task_id or title). The answer/skipped come from the
@@ -1367,11 +1425,11 @@ async def set_topics_layout(
             chat_id=request.telegram_chat_id,
             tabs=_layout_to_tabs(request.layout),
         )
-    except FloodWaitError as exc:
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during set_topics_layout: {exc}"
-        )
-        raise GroupLayoutSetNeedsReview(str(exc)) from exc
+    except FloodWaitError:
+        # Single-RPC layout update rejected before side effect — drop the
+        # pending row so retry works cleanly and HTTP/MCP return 429.
+        store.delete_operation(operation_id)
+        raise
     except GroupError:
         raise
     except Exception as exc:
@@ -1509,13 +1567,11 @@ async def rename_group(
             chat_id=request.telegram_chat_id,
             title=request.new_title.strip(),
         )
-    except FloodWaitError as exc:
-        # FLOOD_WAIT must not lock the idempotency key into a terminal failure —
-        # promote to needs_review so an operator can `operations retry`.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during group rename: {exc}"
-        )
-        raise GroupRenameNeedsReview(str(exc)) from exc
+    except FloodWaitError:
+        # Single-RPC rename rejected before side effect — drop the pending row
+        # so the deterministic idempotency key stays free and HTTP/MCP return 429.
+        store.delete_operation(operation_id)
+        raise
     except GroupError:
         raise
     except Exception as exc:
@@ -1713,6 +1769,8 @@ async def backfill_reserve_admins(
       emitting an alert if configured).
     """
     req = request if request is not None else BackfillReserveAdminsRequest()
+    if not req.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
     target_admins = _dedupe(
         _drop_blank(
             req.reserve_admins if req.reserve_admins is not None else config.reserve_admins
@@ -1743,6 +1801,35 @@ async def backfill_reserve_admins(
         config=config,
     )
     pacing_key = f"backfill_reserve_admins:{account_id or 'default'}"
+    max_inline_wait = _pacer_max_inline_wait(pacer)
+    if max_inline_wait is not None and not req.dry_run:
+        if req.group_delay_seconds is not None and group_delay > max_inline_wait:
+            raise PacedFloodWaitError(
+                group_delay,
+                retry_after_seconds=group_delay,
+                scope=pacing_key,
+                reason=(
+                    f"group_delay_seconds ({group_delay:.0f}s) exceeds max "
+                    f"inline wait ({max_inline_wait:.0f}s)"
+                ),
+            )
+        if req.step_delay_seconds is not None and step_delay > max_inline_wait:
+            raise PacedFloodWaitError(
+                step_delay,
+                retry_after_seconds=step_delay,
+                scope=pacing_key,
+                reason=(
+                    f"step_delay_seconds ({step_delay:.0f}s) exceeds max "
+                    f"inline wait ({max_inline_wait:.0f}s)"
+                ),
+            )
+        if req.group_delay_seconds is None:
+            if float(getattr(pacer, "_min_interval", 0.0) or 0.0) > 0.0:
+                group_delay = 0.0
+            elif group_delay > max_inline_wait:
+                group_delay = max_inline_wait
+        if req.step_delay_seconds is None and step_delay > max_inline_wait:
+            step_delay = max_inline_wait
 
     list_backend: Any = member_list_backend
     if list_backend is None and hasattr(backend, "get_participant"):
@@ -1758,10 +1845,10 @@ async def backfill_reserve_admins(
         "failed": 0,
     }
 
-    async def _run_paced(op: Any) -> Any:
-        if pacer is not None:
-            return await pacer.run(pacing_key, op)
-        return await op()
+    async def _run_paced(op: Any, *, consume_budget: bool = True) -> Any:
+        return await _call_pacer_run(
+            pacer, pacing_key, op, consume_budget=consume_budget
+        )
 
     try:
         for group_idx, chat_id in enumerate(chat_ids):
@@ -1856,7 +1943,8 @@ async def backfill_reserve_admins(
                             user=u,
                             add_admins=True,
                             rank=req.rank,
-                        )
+                        ),
+                        consume_budget=in_chat,
                     )
                 except (AccountSafetyError, BudgetExceededError, FloodWaitError):
                     raise
@@ -1981,6 +2069,8 @@ async def backfill_reserve_bots(
 ) -> BackfillReserveBotsResult:
     """Backfill missing configured ``reserve_members`` (e.g. ``@planfix_bot``) across groups."""
     req = request if request is not None else BackfillReserveBotsRequest()
+    if not req.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
     target_bots = _dedupe(
         _drop_blank(
             req.reserve_bots if req.reserve_bots is not None else config.reserve_members
@@ -2012,6 +2102,35 @@ async def backfill_reserve_bots(
         config=config,
     )
     pacing_key = f"backfill_reserve_bots:{account_id or 'default'}"
+    max_inline_wait = _pacer_max_inline_wait(pacer)
+    if max_inline_wait is not None and not req.dry_run:
+        if req.group_delay_seconds is not None and group_delay > max_inline_wait:
+            raise PacedFloodWaitError(
+                group_delay,
+                retry_after_seconds=group_delay,
+                scope=pacing_key,
+                reason=(
+                    f"group_delay_seconds ({group_delay:.0f}s) exceeds max "
+                    f"inline wait ({max_inline_wait:.0f}s)"
+                ),
+            )
+        if req.step_delay_seconds is not None and step_delay > max_inline_wait:
+            raise PacedFloodWaitError(
+                step_delay,
+                retry_after_seconds=step_delay,
+                scope=pacing_key,
+                reason=(
+                    f"step_delay_seconds ({step_delay:.0f}s) exceeds max "
+                    f"inline wait ({max_inline_wait:.0f}s)"
+                ),
+            )
+        if req.group_delay_seconds is None:
+            if float(getattr(pacer, "_min_interval", 0.0) or 0.0) > 0.0:
+                group_delay = 0.0
+            elif group_delay > max_inline_wait:
+                group_delay = max_inline_wait
+        if req.step_delay_seconds is None and step_delay > max_inline_wait:
+            step_delay = max_inline_wait
 
     list_backend: Any = member_list_backend
     if list_backend is None and hasattr(backend, "get_participant"):
@@ -2028,10 +2147,10 @@ async def backfill_reserve_bots(
         "added_and_promoted": 0,
     }
 
-    async def _run_paced(op: Any) -> Any:
-        if pacer is not None:
-            return await pacer.run(pacing_key, op)
-        return await op()
+    async def _run_paced(op: Any, *, consume_budget: bool = True) -> Any:
+        return await _call_pacer_run(
+            pacer, pacing_key, op, consume_budget=consume_budget
+        )
 
     try:
         for group_idx, chat_id in enumerate(chat_ids):
@@ -2162,7 +2281,8 @@ async def backfill_reserve_bots(
                             user=u,
                             add_admins=False,
                             rank=req.rank,
-                        )
+                        ),
+                        consume_budget=in_chat,
                     )
                     mutated_in_chat += 1
                 except (AccountSafetyError, BudgetExceededError, FloodWaitError):

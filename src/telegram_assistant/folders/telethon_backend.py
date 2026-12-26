@@ -294,8 +294,20 @@ class TelethonFolderBackend:
         return out
 
     async def resolve_chat(self, chat_ref: str | int) -> FolderChat:
+        target: Any = chat_ref
+        if isinstance(chat_ref, str) and chat_ref.strip().lstrip("-").isdigit():
+            target = int(chat_ref.strip())
+        if (
+            isinstance(target, int)
+            and not isinstance(target, bool)
+            and callable(getattr(self._client, "get_input_entity", None))
+        ):
+            try:
+                target = await resolve_chat_input_entity(self._client, target)
+            except Exception as exc:
+                raise translate_flood_wait(exc) from exc
         try:
-            entity = await self._client.get_entity(chat_ref)
+            entity = await self._client.get_entity(target)
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         chat_id = getattr(entity, "id", None)

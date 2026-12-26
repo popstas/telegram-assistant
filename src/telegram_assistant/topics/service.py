@@ -1199,14 +1199,12 @@ async def close_topic(
             operation="close_topic",
         )
         raise
-    except FloodWaitError as exc:
-        # Same reasoning as create_topic: FLOOD_WAIT must not lock the
-        # idempotency key into a terminal failure. Promote to needs_review so
-        # the operator can retry once the window expires.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic close: {exc}"
-        )
-        raise TopicCloseNeedsReview(str(exc)) from exc
+    except FloodWaitError:
+        # Single-RPC state-setter rejected by Telegram before any side effect
+        # landed — drop the pending audit row so HTTP/MCP return 429 +
+        # Retry-After instead of 502 needs_review.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:
@@ -1280,14 +1278,12 @@ async def open_topic(
             operation="open_topic",
         )
         raise
-    except FloodWaitError as exc:
-        # Same reasoning as create_topic: FLOOD_WAIT must not lock the
-        # idempotency key into a terminal failure. Promote to needs_review so
-        # the operator can retry once the window expires.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic open: {exc}"
-        )
-        raise TopicOpenNeedsReview(str(exc)) from exc
+    except FloodWaitError:
+        # Single-RPC state-setter rejected by Telegram before any side effect
+        # landed — drop the pending audit row so HTTP/MCP return 429 +
+        # Retry-After instead of 502 needs_review.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:
@@ -1441,13 +1437,12 @@ async def rename_topic(
             operation="rename_topic",
         )
         raise
-    except FloodWaitError as exc:
-        # FLOOD_WAIT must not lock the idempotency key into a terminal failure —
-        # promote to needs_review so an operator can `operations retry`.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic rename: {exc}"
-        )
-        raise TopicRenameNeedsReview(str(exc)) from exc
+    except FloodWaitError:
+        # Single-RPC rename rejected by Telegram before any side effect landed
+        # — drop the pending row so the deterministic idempotency key stays
+        # free for retry and HTTP/MCP return 429 + Retry-After.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:

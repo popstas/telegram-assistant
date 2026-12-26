@@ -18,7 +18,6 @@ import pytest
 
 from telegram_assistant.groups.service import (
     GroupLayoutSetFailed,
-    GroupLayoutSetNeedsReview,
     LayoutSetRequest,
     _layout_to_tabs,
     _tabs_to_layout,
@@ -493,21 +492,21 @@ async def test_set_topics_layout_distinct_keys_per_layout(
 
 
 @pytest.mark.asyncio
-async def test_set_topics_layout_flood_wait_marks_needs_review(
+async def test_set_topics_layout_flood_wait_deletes_row_and_reraises(
     store: OperationStore,
 ) -> None:
     backend = _FakeGroupBackend(set_error=FloodWaitError(seconds=12.0))
     request = LayoutSetRequest(telegram_chat_id=-100, layout="tabs")
 
-    with pytest.raises(GroupLayoutSetNeedsReview):
+    with pytest.raises(FloodWaitError):
         await set_topics_layout(backend=backend, store=store, request=request)
 
-    # Replay raises NeedsReview, not FloodWaitError, and never hits the
-    # backend again.
+    # Pending row was deleted so a subsequent retry succeeds cleanly.
     backend2 = _FakeGroupBackend()
-    with pytest.raises(GroupLayoutSetNeedsReview):
-        await set_topics_layout(backend=backend2, store=store, request=request)
-    assert backend2.set_calls == []
+    result, op = await set_topics_layout(backend=backend2, store=store, request=request)
+    assert op.status is OperationStatus.COMPLETED
+    assert result.layout == "tabs"
+    assert backend2.set_calls == [(-100, True)]
 
 
 @pytest.mark.asyncio

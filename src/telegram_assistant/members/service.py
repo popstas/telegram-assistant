@@ -47,7 +47,12 @@ from typing import Any, Protocol
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
 from telegram_assistant.config.models import TelegramConfig
-from telegram_assistant.messages.pacing import Pacer, SleepFn, sleep_step
+from telegram_assistant.messages.pacing import (
+    PacedFloodWaitError,
+    Pacer,
+    SleepFn,
+    sleep_step,
+)
 from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
@@ -332,6 +337,15 @@ async def _call_restrict_member(
         if accepts_varkw or key in params:
             kwargs[key] = bool(val)
     await backend.restrict_member(**kwargs)
+
+
+def _pacer_max_inline_wait(pacer: Pacer | None) -> float | None:
+    if pacer is None:
+        return None
+    val = getattr(pacer, "max_inline_wait_seconds", None)
+    if val is None:
+        val = getattr(pacer, "_max_inline_wait", None)
+    return None if val is None else float(val)
 
 
 async def _run_paced(
@@ -888,13 +902,30 @@ async def bulk_add_members(
         if it.status is OperationStatus.COMPLETED
     }
 
+    pacing_key = f"invite:{account_id or 'default'}"
+    max_inline_wait = _pacer_max_inline_wait(pacer)
     effective_delay = float(step_delay_seconds)
     if effective_delay <= 0.0 and config is not None:
-        effective_delay = float(getattr(config, "invite_min_interval_seconds", 0.0) or 0.0)
+        # When an HTTP/MCP pacer with max_inline_wait_seconds is active, let
+        # pacer.run() own inter-item spacing (or fail fast cleanly) instead of
+        # stacking an uncapped sleep_step(invite_min_interval_seconds).
+        if max_inline_wait is None:
+            effective_delay = float(
+                getattr(config, "invite_min_interval_seconds", 0.0) or 0.0
+            )
+    elif max_inline_wait is not None and effective_delay > max_inline_wait:
+        raise PacedFloodWaitError(
+            effective_delay,
+            retry_after_seconds=effective_delay,
+            scope=pacing_key,
+            reason=(
+                f"step_delay_seconds ({effective_delay:.0f}s) exceeds max "
+                f"inline wait ({max_inline_wait:.0f}s)"
+            ),
+        )
     effective_jitter = float(jitter_ratio)
     if effective_jitter <= 0.0 and config is not None:
         effective_jitter = float(getattr(config, "pacing_jitter_ratio", 0.0) or 0.0)
-    pacing_key = f"invite:{account_id or 'default'}"
 
     cached_invite_link: str | None = (
         invite_link if invite_link is not None else request.invite_link
@@ -992,10 +1023,12 @@ async def bulk_add_members(
                 )
 
             try:
-                if pacer is not None:
-                    await pacer.run(promote_pacing_key, _do_promote)
-                else:
-                    await _do_promote()
+                await _run_paced(
+                    pacer,
+                    promote_pacing_key,
+                    _do_promote,
+                    consume_budget=False,
+                )
                 promoted = True
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
@@ -1868,6 +1901,8 @@ async def promote_member(
     manage_welcome_messages: bool = False,
     rank: str = "admin",
     dry_run: bool = False,
+    protected_users: Iterable[str] | None = None,
+    force: bool = False,
     authorizer: Authorizer | None = None,
     pacer: Pacer | None = None,
     rate_gate: Any | None = None,
@@ -1880,6 +1915,14 @@ async def promote_member(
         await authorizer.require(chat_id, AccessLevel.WRITE)
     if not dry_run:
         _check_account_quarantine(rate_gate, account_id)
+    warnings = await _check_protected_member(
+        normalized,
+        action="modify admin rights for",
+        protected_users=protected_users,
+        force=force,
+        dry_run=dry_run,
+        backend=backend,
+    )
     details: dict[str, Any] = {
         "change_info": bool(change_info),
         "post_messages": bool(post_messages),
@@ -1902,6 +1945,8 @@ async def promote_member(
         "manage_welcome_messages": bool(manage_welcome_messages),
         "rank": rank,
     }
+    if warnings:
+        details["warnings"] = warnings
     if dry_run:
         return MemberPromoteResult(
             telegram_chat_id=chat_id,

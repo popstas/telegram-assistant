@@ -1095,6 +1095,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1191,6 +1193,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1265,6 +1269,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1342,6 +1348,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1399,6 +1407,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1452,6 +1462,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1532,6 +1544,8 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)

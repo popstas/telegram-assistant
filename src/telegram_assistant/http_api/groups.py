@@ -174,6 +174,61 @@ class BackfillBotsBody(BaseModel):
     rank: str = "bot"
 
 
+def _http_max_inline_wait(request: Request) -> float:
+    config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    raw_inline = (
+        getattr(tg, "http_max_inline_wait_seconds", 10.0) if tg is not None else 10.0
+    )
+    return 10.0 if raw_inline is None else float(raw_inline)
+
+
+def _bound_backfill_delays(
+    request: Request,
+    *,
+    dry_run: bool,
+    step_delay_seconds: float | None,
+    group_delay_seconds: float | None,
+    pacer: Pacer | None,
+    tg_config: Any,
+) -> tuple[float | None, float | None]:
+    if dry_run:
+        return step_delay_seconds, group_delay_seconds
+    max_inline = _http_max_inline_wait(request)
+    if step_delay_seconds is not None and step_delay_seconds > max_inline:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"step_delay_seconds ({step_delay_seconds}) exceeds "
+                f"http_max_inline_wait_seconds ({max_inline})"
+            ),
+        )
+    if group_delay_seconds is not None and group_delay_seconds > max_inline:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"group_delay_seconds ({group_delay_seconds}) exceeds "
+                f"http_max_inline_wait_seconds ({max_inline})"
+            ),
+        )
+    eff_step = step_delay_seconds
+    eff_group = group_delay_seconds
+    if pacer is None:
+        if eff_step is None:
+            cfg_step = float(
+                getattr(tg_config, "group_create_step_delay_seconds", 0.0) or 0.0
+            )
+            if cfg_step > max_inline:
+                eff_step = max_inline
+        if eff_group is None:
+            cfg_group = float(
+                getattr(tg_config, "group_create_min_interval_seconds", 0.0) or 0.0
+            )
+            if cfg_group > max_inline:
+                eff_group = max_inline
+    return eff_step, eff_group
+
+
 def _build_group_pacer(request: Request) -> Pacer | None:
     config = getattr(request.app.state, "config", None)
     tg = getattr(config, "telegram", None) if config is not None else None
@@ -511,12 +566,20 @@ def build_router() -> APIRouter:
         pacer = _build_member_pacer(request)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None)
+        eff_step_delay, eff_group_delay = _bound_backfill_delays(
+            request,
+            dry_run=body.dry_run,
+            step_delay_seconds=body.step_delay_seconds,
+            group_delay_seconds=body.group_delay_seconds,
+            pacer=pacer,
+            tg_config=config.telegram,
+        )
         domain_request = BackfillReserveAdminsRequest(
             reserve_admins=body.reserve_admins,
             chat_ids=body.chat_ids,
             dry_run=body.dry_run,
-            step_delay_seconds=body.step_delay_seconds,
-            group_delay_seconds=body.group_delay_seconds,
+            step_delay_seconds=eff_step_delay,
+            group_delay_seconds=eff_group_delay,
             jitter_ratio=body.jitter_ratio,
             rank=body.rank,
         )
@@ -567,12 +630,20 @@ def build_router() -> APIRouter:
         pacer = _build_member_pacer(request)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None)
+        eff_step_delay, eff_group_delay = _bound_backfill_delays(
+            request,
+            dry_run=body.dry_run,
+            step_delay_seconds=body.step_delay_seconds,
+            group_delay_seconds=body.group_delay_seconds,
+            pacer=pacer,
+            tg_config=config.telegram,
+        )
         domain_request = BackfillReserveBotsRequest(
             reserve_bots=body.reserve_bots,
             chat_ids=body.chat_ids,
             dry_run=body.dry_run,
-            step_delay_seconds=body.step_delay_seconds,
-            group_delay_seconds=body.group_delay_seconds,
+            step_delay_seconds=eff_step_delay,
+            group_delay_seconds=eff_group_delay,
             jitter_ratio=body.jitter_ratio,
             as_admin=body.as_admin,
             rank=body.rank,

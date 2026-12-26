@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from telegram_assistant.access import AccessDenied
+from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.groups.service import InviteOnlyViolationError
 from telegram_assistant.http_api.access import (
@@ -113,6 +113,7 @@ class _MemberModerationBaseBody(BaseModel):
 
 
 class MemberPromoteBody(_MemberModerationBaseBody):
+    model_config = ConfigDict(extra="forbid")
     change_info: bool = True
     post_messages: bool = False
     edit_messages: bool = False
@@ -133,6 +134,7 @@ class MemberPromoteBody(_MemberModerationBaseBody):
     manage_linked_peers: bool = False
     manage_welcome_messages: bool = False
     rank: str = "admin"
+    force: bool = False
 
 
 class MemberDemoteBody(_MemberModerationBaseBody):
@@ -347,14 +349,28 @@ def translate_member_error(exc: Exception) -> HTTPException | None:
     return None
 
 
+def _authorizer_for_request(request: Request) -> Authorizer:
+    config = getattr(request.app.state, "config", None)
+    if config is not None and getattr(config, "telegram", None) is None:
+        return Authorizer(None)
+    return build_authorizer(
+        request, folder_backend=_folder_backend_optional(request)
+    )
+
+
 def _worker_queue_for_request(request: Request) -> WorkerQueue:
     store = _store_or_503(request)
     config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
+    raw_inline = (
+        getattr(tg, "http_max_inline_wait_seconds", 10.0) if tg is not None else 10.0
+    )
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     if config is None:
-        return WorkerQueue(store)
+        return WorkerQueue(store, max_inline_wait_seconds=max_inline_wait)
     queue_cfg = getattr(config, "queue", None)
     if queue_cfg is None:
-        return WorkerQueue(store)
+        return WorkerQueue(store, max_inline_wait_seconds=max_inline_wait)
     return WorkerQueue(
         store,
         max_parallel=getattr(queue_cfg, "max_parallel_telegram_ops", 1),
@@ -364,6 +380,7 @@ def _worker_queue_for_request(request: Request) -> WorkerQueue:
         default_retry_delay_seconds=getattr(
             queue_cfg, "default_retry_delay_seconds", 30.0
         ),
+        max_inline_wait_seconds=max_inline_wait,
     )
 
 
@@ -503,6 +520,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except BulkMemberAddPending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -535,6 +554,19 @@ def build_router() -> APIRouter:
         backend = _member_remove_backend_or_503(request)
         store = _store_or_503(request)
         queue = _worker_queue_for_request(request)
+        authorizer = _authorizer_for_request(request)
+        # Enforce WRITE authorization BEFORE checking protected accounts so an
+        # unauthorized caller cannot probe protected accounts or spend RPCs.
+        try:
+            await authorizer.require(chat_id, AccessLevel.WRITE)
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
 
         # Mirror the CLI's protected-account guard so an authenticated caller
         # can't accidentally (or deliberately) kick the reserve admins or any
@@ -599,9 +631,6 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
-        authorizer = build_authorizer(
-            request, folder_backend=_folder_backend_optional(request)
-        )
         try:
             result, op = await bulk_remove_members(
                 backend=backend,
@@ -623,6 +652,8 @@ def build_router() -> APIRouter:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
             raise translated from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except BulkMemberRemovePending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -848,6 +879,7 @@ def build_router() -> APIRouter:
         config = getattr(request.app.state, "config", None)
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
+        protected = _protected_users_for_request(request)
         authorizer = build_authorizer(
             request, folder_backend=_folder_backend_optional(request)
         )
@@ -877,6 +909,8 @@ def build_router() -> APIRouter:
                 manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
                 authorizer=authorizer,
                 pacer=_build_member_pacer(request),
                 rate_gate=rate_gate,
@@ -884,6 +918,15 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except ProtectedAccountError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "protected_accounts",
+                    "message": str(exc),
+                    "users": [body.user],
+                },
+            ) from exc
         except (MemberNotPresentError, MemberPrivacyError) as exc:
             translated = translate_member_error(exc)
             assert translated is not None
