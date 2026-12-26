@@ -132,17 +132,20 @@ apply to every command here.
 
 - Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
   optional `--folder-name` / `--folder-id`, `--user`, optional `--rank`
-  (default `'admin'`), and granular `ChatAdminRights` booleans (see defaults
-  table above: 8 flags default `True`, 4 default `False`).
+  (default `'admin'`), granular `ChatAdminRights` booleans (see defaults
+  table above: 8 flags default `True`, 4 default `False`), and optional
+  `--force` (only after post-dry-run human approval for a protected account).
 - Required flags: exactly one chat reference and `--user`.
-- From config: `--folder-name` default when resolving `--chat-name`.
+- From config: `--folder-name` default when resolving `--chat-name`; protected
+  accounts set.
 - Temp file: no.
 - Automation: none — WRITE-gated admin promotion (supergroups/channels use
   granular `EditAdminRequest`; `basic_group` falls back to boolean
-  `EditChatAdminRequest`). Run `--dry-run` first and display the complete
-  rights matrix and `--rank` from dry-run output.
-- Confirmation: required (`write`, bucket 2).
-- Typical errors: `access denied ...` (exit 3), caller lacks `add_admins`
+  `EditChatAdminRequest`). Omit `--force` in `--dry-run`; dry-run warns if the
+  user is protected and prints the complete rights matrix and `--rank`.
+- Confirmation: required after dry-run (`write`, bucket 2).
+- Typical errors: protected-account refusal without `--force`,
+  `access denied ...` (exit 3), caller lacks `add_admins`
   right, user is not a member of the group, entity not-found (exit 2).
 
 #### `members` / `demote`

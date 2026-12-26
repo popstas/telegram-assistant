@@ -674,6 +674,12 @@ def _raise_for_access_or_entity_error(exc: BaseException) -> None:
         typer.echo(f"account safety error ({exc.code}): {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    from telegram_assistant.members.service import ProtectedAccountError
+
+    if isinstance(exc, ProtectedAccountError):
+        typer.echo(f"protected account: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
 
 def _cli_folder_membership_cache(config):
     """Build the persistent folder-membership cache for a CLI invocation.
@@ -5012,6 +5018,9 @@ def members_promote(
     manage_linked_peers: bool = typer.Option(False, "--manage-linked-peers/--no-manage-linked-peers", help="Allow managing linked peers."),
     manage_welcome_messages: bool = typer.Option(False, "--manage-welcome-messages/--no-manage-welcome-messages", help="Allow managing welcome messages."),
     rank: str = typer.Option("admin", "--rank", help="Custom admin title."),
+    force: bool = typer.Option(
+        False, "--force", help="Allow modifying admin rights on protected/reserve accounts."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without mutating Telegram."),
     config_path: Path | None = typer.Option(  # noqa: B008
         None, "--config", "-c", help="Path to config.yml.", exists=False
@@ -5019,7 +5028,11 @@ def members_promote(
 ) -> None:
     """Promote a member to admin with granular ChatAdminRights (WRITE-gated)."""
     from telegram_assistant.folders import FolderError
-    from telegram_assistant.members import promote_member
+    from telegram_assistant.members import (
+        ProtectedAccountError,
+        promote_member,
+        protected_user_set,
+    )
 
     if sum([chat_id is not None, chat_name is not None, entity is not None]) != 1:
         typer.echo(
@@ -5029,6 +5042,7 @@ def members_promote(
         raise typer.Exit(code=2)
 
     config, manager, _store, open_backends = _build_member_backends(config_path)
+    protected = _cli_protected_users(config, config_path, protected_user_set)
     if chat_name is not None:
         resolved_folder_name, default_fid, _ = _resolve_folder_name(folder_name, config_path)
         effective_folder_id = folder_id if folder_id is not None else default_fid
@@ -5075,6 +5089,8 @@ def members_promote(
                 manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
                 dry_run=dry_run,
+                protected_users=protected,
+                force=force,
                 authorizer=authorizer,
                 pacer=_cli_member_pacer(config),
                 rate_gate=_cli_rate_gate_optional(config),
@@ -5090,6 +5106,8 @@ def members_promote(
     try:
         payload = _run_cli_async(_run())
     except (FolderError, ValueError) as exc:
+        if isinstance(exc, ProtectedAccountError):
+            _raise_for_access_or_entity_error(exc)
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     except Exception as exc:

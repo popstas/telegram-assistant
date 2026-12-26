@@ -727,6 +727,125 @@ async def test_promote_member_protects_reserve_admins_and_forbids_extra_fields(
         assert len(backend.promoted) == 1
 
 
+def test_cli_and_mcp_members_promote_protect_reserve_admins(
+    monkeypatch: pytest.MonkeyPatch,
+    minimal_config_yaml: str,
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp.exceptions import ToolError
+    from typer.testing import CliRunner
+
+    from telegram_assistant.cli import main as cli_main
+    from telegram_assistant.http_api.mcp.tools import register_telegram_tools
+
+    raw = yaml.safe_load(minimal_config_yaml)
+    raw["telegram"]["reserve_admins"] = ["@reserve_admin"]
+    cfg = load_config_from_text(yaml.safe_dump(raw))
+    store = OperationStore(tmp_path / "prom_surfaces.db")
+
+    class _PromoteBackend:
+        def __init__(self) -> None:
+            self.promoted: list[dict[str, Any]] = []
+
+        async def resolve_user_id(self, user: str) -> int | None:
+            return {"@reserve_admin": 9001, "9001": 9001, "@normal": 9002}.get(user)
+
+        async def promote_admin(self, **kwargs: Any) -> None:
+            self.promoted.append(kwargs)
+
+    backend = _PromoteBackend()
+    app = create_app(
+        cfg,
+        database_path=tmp_path / "prom_surfaces.db",
+        operation_store=store,
+        member_backend_factory=lambda _r: backend,
+    )
+
+    # MCP surface: dry_run warns, protected blocked without force, force=True succeeds
+    mcp = FastMCP("test")
+    register_telegram_tools(mcp, lambda: app.state)
+
+    async def _run_mcp_checks() -> None:
+        _c, dry_struct = await mcp.call_tool(
+            "telegram_members_promote",
+            {"chat_id": -1001, "user": "@reserve_admin", "dry_run": True},
+        )
+        assert dict(dry_struct)["details"].get("warnings")
+        assert backend.promoted == []
+
+        with pytest.raises(ToolError) as exc_info:
+            await mcp.call_tool(
+                "telegram_members_promote",
+                {"chat_id": -1001, "user": "9001", "ban_users": False},
+            )
+        err_text = str(exc_info.value)
+        err_payload = json.loads(err_text[err_text.index("{") :])
+        assert err_payload["error"] == "protected_accounts"
+        assert err_payload["status"] == 409
+        assert backend.promoted == []
+
+        _c, ok_struct = await mcp.call_tool(
+            "telegram_members_promote",
+            {"chat_id": -1001, "user": "@reserve_admin", "add_admins": True, "force": True},
+        )
+        assert dict(ok_struct)["action"] == "promoted"
+        assert len(backend.promoted) == 1
+
+    asyncio.run(_run_mcp_checks())
+
+    # CLI surface: dry_run warns, protected blocked without --force, --force succeeds
+    class _DummyMgr:
+        async def disconnect(self) -> None:
+            return None
+
+    async def _open() -> tuple[Any, Any]:
+        return backend, None
+
+    monkeypatch.setattr(
+        cli_main,
+        "_build_member_backends",
+        lambda _p: (cfg, _DummyMgr(), store, _open),
+    )
+    runner = CliRunner()
+
+    r_dry = runner.invoke(
+        cli_main.app,
+        ["members", "promote", "--chat-id", "-1001", "--user", "@reserve_admin", "--dry-run"],
+    )
+    assert r_dry.exit_code == 0, r_dry.output
+    assert json.loads(r_dry.output)["details"].get("warnings")
+    assert len(backend.promoted) == 1
+
+    r_block = runner.invoke(
+        cli_main.app,
+        ["members", "promote", "--chat-id", "-1001", "--user", "9001", "--no-ban-users"],
+    )
+    assert r_block.exit_code == 2, r_block.output
+    assert "protected" in r_block.output.lower()
+    assert len(backend.promoted) == 1
+
+    r_force = runner.invoke(
+        cli_main.app,
+        [
+            "members",
+            "promote",
+            "--chat-id",
+            "-1001",
+            "--user",
+            "@reserve_admin",
+            "--add-admins",
+            "--force",
+        ],
+    )
+    assert r_force.exit_code == 0, r_force.output
+    assert json.loads(r_force.output)["action"] == "promoted"
+    assert len(backend.promoted) == 2
+
+
 @pytest.mark.asyncio
 async def test_http_bulk_remove_enforces_authorizer_before_protected_check(
     minimal_config_yaml: str,

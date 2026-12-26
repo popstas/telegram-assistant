@@ -4570,6 +4570,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         manage_linked_peers: bool = False,
         manage_welcome_messages: bool = False,
         rank: str = "admin",
+        force: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Promote a member to admin with granular ChatAdminRights (WRITE-gated)."""
@@ -4603,6 +4604,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 manage_linked_peers=manage_linked_peers,
                 manage_welcome_messages=manage_welcome_messages,
                 rank=rank,
+                force=force,
                 dry_run=dry_run,
             )
             backend = _member_backend_or_503(request)  # type: ignore[arg-type]
@@ -4617,6 +4619,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             config = getattr(request.app.state, "config", None)
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
             authorizer = build_authorizer(
                 request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
             )
@@ -4645,6 +4648,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 manage_welcome_messages=body.manage_welcome_messages,
                 rank=body.rank,
                 dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
                 authorizer=authorizer,
                 pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
