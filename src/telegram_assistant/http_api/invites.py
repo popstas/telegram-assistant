@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, model_validator
 
-from telegram_assistant.access import AccessDenied
+from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import FolderBackend
 from telegram_assistant.http_api.access import (
@@ -19,6 +19,7 @@ from telegram_assistant.http_api.access import (
     translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.stories import require_account_level_access
 from telegram_assistant.invites import (
     InviteBackend,
     TelethonInviteBackend,
@@ -392,7 +393,16 @@ def build_router() -> APIRouter:
     @router.post("/check")
     async def check(body: InviteCheckBody, request: Request) -> dict[str, Any]:
         backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
         try:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
             preview = await check_invite_link(body.link_or_hash, backend=backend)
         except Exception as exc:
             raise _handle_domain_error(exc) from exc
@@ -411,9 +421,18 @@ def build_router() -> APIRouter:
                 ),
             )
         backend = _invite_backend_or_503(request)
+        authorizer = build_authorizer(
+            request, folder_backend=_folder_backend_optional(request)
+        )
         rate_gate = getattr(request.app.state, "rate_gate_store", None)
         account_id = getattr(config, "account_id", None) if config is not None else None
         try:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
             result = await join_by_invite_link(
                 body.link_or_hash,
                 backend=backend,

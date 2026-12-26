@@ -26,6 +26,7 @@ Following the service/backend split, the authorizer depends only on protocols
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import time
 from dataclasses import dataclass
@@ -477,7 +478,7 @@ class Authorizer:
         cached: tuple[MembershipMap, float] | None = None
         if cache is not None:
             try:
-                cached = cache.load()
+                cached = await asyncio.to_thread(cache.load)
             except Exception as exc:
                 # A cache fault must degrade to a live fetch, never deny.
                 _log.warning("folder_membership_cache_load_failed", error=str(exc))
@@ -505,7 +506,9 @@ class Authorizer:
         # process *and* every other one — until the TTL expires.
         if cache is not None and self._folder_backend is not None:
             try:
-                cache.save(folder_map, started, not_after=started)
+                await asyncio.to_thread(
+                    cache.save, folder_map, started, not_after=started
+                )
             except Exception as exc:
                 # Same invariant as the load path: a cache fault must never turn
                 # a decision we already have into a 500 — the map is live and

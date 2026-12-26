@@ -126,6 +126,9 @@ from telegram_assistant.http_api.contacts import (
     ContactDeleteBody,
     _contacts_backend_or_503,
 )
+from telegram_assistant.http_api.contacts import (
+    _folder_backend_optional as _contacts_folder_backend_optional,
+)
 from telegram_assistant.http_api.folders import AddChatRequest
 from telegram_assistant.http_api.groups import (
     BackfillAdminsBody,
@@ -232,6 +235,7 @@ from telegram_assistant.http_api.notifications import (
 from telegram_assistant.http_api.notifications import (
     _resolve_target as _notification_resolve_target,
 )
+from telegram_assistant.http_api.stories import require_account_level_access
 from telegram_assistant.http_api.topics import (
     BulkTopicItemBody,
     TopicCloseBody,
@@ -348,6 +352,7 @@ from telegram_assistant.telegram_client.accounts import (
     resolve_account,
 )
 from telegram_assistant.telegram_client.roles import request_fingerprint
+from telegram_assistant.telegram_client.session import SessionLockError
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
     BulkTopicCreateFailed,
@@ -509,6 +514,12 @@ def _raise_from_http(exc: HTTPException) -> NoReturn:
 def _raise_from_exception(exc: Exception) -> NoReturn:
     if isinstance(exc, McpToolError):
         raise exc
+    if isinstance(exc, SessionLockError):
+        _raise_tool_error(
+            code="session_locked",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            message=str(exc),
+        )
     if isinstance(exc, HTTPException):
         _raise_from_http(exc)
     if isinstance(exc, ValidationError):
@@ -1274,7 +1285,15 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             name = options.get("name", function.__name__)
             operation_tool = name.startswith("telegram_operations_")
             local_tool = operation_tool or name == "telegram_health"
-            admin_tool = operation_tool or name == "telegram_profile_set_username"
+            admin_tool = operation_tool or name in {
+                "telegram_profile_set_username",
+                "telegram_profile_update",
+                "telegram_profile_set_photo",
+                "telegram_profile_delete_photo",
+                "telegram_invites_join",
+                "telegram_contacts_add",
+                "telegram_contacts_delete",
+            }
             annotations = options.get("annotations")
             write = annotations is not None and annotations.readOnlyHint is False
             is_mutating_tool = (
@@ -2481,6 +2500,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await rename_topic(
                 backend=backend,
                 store=store,
@@ -2490,6 +2512,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     new_title=new_title,
                     reason=reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2738,6 +2762,11 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 folder_id=folder_id,
                 request=request,  # type: ignore[arg-type]
             )
+            authorizer = build_authorizer(
+                request,
+                folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
+            )
+            await authorizer.require(resolved_chat_id, AccessLevel.WRITE)
             if not body.force:
                 protected = _protected_users_for_request(request)  # type: ignore[arg-type]
                 if protected:
@@ -2784,10 +2813,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     continue_on_error=body.continue_on_error,
                     operation_id=body.operation_id,
                 ),
-                authorizer=build_authorizer(
-                    request,
-                    folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
-                ),
+                authorizer=authorizer,
                 pacer=_build_member_pacer(request),  # type: ignore[arg-type]
                 rate_gate=rate_gate,
                 account_id=account_id,
@@ -3214,6 +3240,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             authorizer = build_authorizer(
                 request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
             )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result = await pin_topic(
                 resolved_chat_id,
                 body.topic_id,
@@ -3221,6 +3250,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 pinned=body.pinned,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             return result if isinstance(result, dict) else result.to_dict()
         except Exception as exc:
@@ -3391,6 +3422,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_chats_settings",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_chats_settings(
         chat_id: int | None = None,
@@ -4042,6 +4074,15 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         try:
             body = InviteCheckBody(link_or_hash=link_or_hash)
             backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
             preview = await check_invite_link(body.link_or_hash, backend=backend)
             return preview.to_dict()
         except Exception as exc:
@@ -4060,9 +4101,27 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         request = _request(provider)
         try:
             _require_mcp_scope(MCP_ADMIN_SCOPE)
+            config = getattr(request.app.state, "config", None)
+            tg = getattr(config, "telegram", None) if config is not None else None
+            if not bool(getattr(tg, "allow_remote_invite_join", False)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "Remote /invites/join is disabled by default; "
+                        "set telegram.allow_remote_invite_join: true to enable"
+                    ),
+                )
             body = InviteJoinBody(link_or_hash=link_or_hash, dry_run=dry_run)
             backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
-            config = getattr(request.app.state, "config", None)
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
             rate_gate = getattr(request.app.state, "rate_gate_store", None)
             account_id = getattr(config, "account_id", None) if config is not None else None
             result = await join_by_invite_link(
@@ -4166,6 +4225,15 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         request = _request(provider)
         try:
             backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
             contacts = await list_contacts(backend=backend)
             return {
                 "count": len(contacts),
@@ -4186,9 +4254,10 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         add_phone_privacy_exception: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Add an existing Telegram user by @username or user_id as a contact."""
+        """Add an existing Telegram user by @username or user_id as a contact. Requires telegram:admin scope."""
         request = _request(provider)
         try:
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
             body = ContactAddBody(
                 user_ref=user_ref,
                 first_name=first_name,
@@ -4197,6 +4266,15 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 dry_run=dry_run,
             )
             backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
             result = await add_contact(
                 body.user_ref,
                 backend=backend,
@@ -4218,11 +4296,21 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         user_refs: list[str | int],
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Delete one or more Telegram contacts by @username or user_id."""
+        """Delete one or more Telegram contacts by @username or user_id. Requires telegram:admin scope."""
         request = _request(provider)
         try:
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
             body = ContactDeleteBody(user_refs=user_refs, dry_run=dry_run)
             backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.DELETE,
+            )
             result = await delete_contacts(
                 body.user_refs,
                 backend=backend,
@@ -4236,6 +4324,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_bots_add",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_bots_add(
         bot: str | int,
@@ -4451,6 +4540,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_members_promote",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_members_promote(
         user: str,
@@ -4705,6 +4795,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         name="telegram_chats_default_rights",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_chats_default_rights(
         chat_id: int | None = None,
@@ -5272,12 +5363,17 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             authorizer = build_authorizer(
                 request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
             )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result = await set_general_topic_hidden(
                 resolved_chat_id,
                 backend=backend,
                 hidden=body.hidden,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             return result if isinstance(result, dict) else result.to_dict()
         except Exception as exc:
@@ -5331,6 +5427,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             authorizer = build_authorizer(
                 request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
             )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result = await edit_topic(
                 resolved_chat_id,
                 body.topic_id,
@@ -5341,6 +5440,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 hidden=body.hidden,
                 dry_run=body.dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             return result if isinstance(result, dict) else result.to_dict()
         except Exception as exc:

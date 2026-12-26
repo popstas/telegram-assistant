@@ -15,7 +15,12 @@ def register_account_tools(server, provider, account_tool):
         _require_mcp_scope,
     )
 
-    @account_tool(name="telegram_profile_get", annotations=READ_TELEGRAM, structured_output=True)
+    @account_tool(
+        name="telegram_profile_get",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+        extra_args="forbid",
+    )
     async def profile_get() -> dict[str, Any]:
         """Read the selected account's authenticated profile."""
         try:
@@ -24,7 +29,10 @@ def register_account_tools(server, provider, account_tool):
             _raise_from_exception(exc)
 
     @account_tool(
-        name="telegram_profile_set_username", annotations=WRITE_IDEMPOTENT, structured_output=True
+        name="telegram_profile_set_username",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+        extra_args="forbid",
     )
     async def profile_set_username(username: str, dry_run: bool = False) -> dict[str, Any]:
         """Set or preview the account username. Requires telegram:admin scope."""
@@ -36,7 +44,12 @@ def register_account_tools(server, provider, account_tool):
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @account_tool(name="telegram_dialogs_recent", annotations=READ_TELEGRAM, structured_output=True)
+    @account_tool(
+        name="telegram_dialogs_recent",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+        extra_args="forbid",
+    )
     async def dialogs_recent(limit: int = 10, messages: int = 3) -> dict[str, Any]:
         """Read allowed dialogs in Telegram order while preserving unread state."""
         try:

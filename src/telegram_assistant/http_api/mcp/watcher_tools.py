@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import HTTPException
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import ConfigDict
 
 from telegram_assistant.http_api.watcher import (
     aget_shared_watcher_store,
@@ -138,6 +139,26 @@ def register_watcher_mcp_tools(
             )
         except Exception as exc:
             _raise_from_exception(exc)
+
+    for tool_name in (
+        "telegram_watcher_status",
+        "telegram_watcher_events",
+        "telegram_watcher_ack",
+    ):
+        tool_obj = server._tool_manager.get_tool(tool_name)
+        if tool_obj is not None:
+            old_model = tool_obj.fn_metadata.arg_model
+            new_model = type(
+                old_model.__name__,
+                (old_model,),
+                {
+                    "model_config": ConfigDict(
+                        arbitrary_types_allowed=True, extra="forbid"
+                    )
+                },
+            )
+            tool_obj.fn_metadata.arg_model = new_model
+            tool_obj.parameters = new_model.model_json_schema(by_alias=True)
 
 
 __all__ = ["register_watcher_mcp_tools"]

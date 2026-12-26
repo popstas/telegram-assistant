@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
 from telegram_assistant.contacts import (
     ContactsBackend,
     TelethonContactsBackend,
@@ -14,8 +15,14 @@ from telegram_assistant.contacts import (
     delete_contacts,
     list_contacts,
 )
+from telegram_assistant.folders import FolderBackend
+from telegram_assistant.http_api.access import (
+    build_authorizer,
+    translate_access_error,
+)
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.http_api.groups import translate_safety_or_budget_error
+from telegram_assistant.http_api.stories import require_account_level_access
 from telegram_assistant.telegram_client.errors import (
     AccountSafetyError,
     BudgetExceededError,
@@ -57,6 +64,22 @@ def _contacts_backend_or_503(request: Request) -> ContactsBackend:
     return TelethonContactsBackend(client)
 
 
+def _folder_backend_optional(request: Request) -> FolderBackend | None:
+    factory = getattr(request.app.state, "folder_backend_factory", None)
+    if factory is None:
+        return None
+    return factory(request)
+
+
+def _contacts_authorizer(request: Request) -> Authorizer:
+    cfg = getattr(request.app.state, "config", None)
+    if cfg is None or getattr(cfg, "telegram", None) is None:
+        return Authorizer(None)
+    return build_authorizer(
+        request, folder_backend=_folder_backend_optional(request)
+    )
+
+
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
     seconds = float(getattr(exc, "seconds", 0.0) or 0.0)
     return HTTPException(
@@ -80,8 +103,19 @@ def build_router() -> APIRouter:
     @router.get("")
     async def get_contacts(request: Request) -> dict[str, Any]:
         backend = _contacts_backend_or_503(request)
+        authorizer = _contacts_authorizer(request)
         try:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
             contacts = await list_contacts(backend=backend)
+        except AccessDenied as exc:
+            translated = translate_access_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -96,7 +130,14 @@ def build_router() -> APIRouter:
     @router.post("/add")
     async def add(body: ContactAddBody, request: Request) -> dict[str, Any]:
         backend = _contacts_backend_or_503(request)
+        authorizer = _contacts_authorizer(request)
         try:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
             result = await add_contact(
                 body.user_ref,
                 backend=backend,
@@ -105,6 +146,10 @@ def build_router() -> APIRouter:
                 add_phone_privacy_exception=body.add_phone_privacy_exception,
                 dry_run=body.dry_run,
             )
+        except AccessDenied as exc:
+            translated = translate_access_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None
@@ -121,12 +166,23 @@ def build_router() -> APIRouter:
     @router.post("/delete")
     async def delete(body: ContactDeleteBody, request: Request) -> dict[str, Any]:
         backend = _contacts_backend_or_503(request)
+        authorizer = _contacts_authorizer(request)
         try:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.DELETE,
+            )
             result = await delete_contacts(
                 body.user_refs,
                 backend=backend,
                 dry_run=body.dry_run,
             )
+        except AccessDenied as exc:
+            translated = translate_access_error(exc)
+            assert translated is not None
+            raise translated from exc
         except (BudgetExceededError, AccountSafetyError) as exc:
             translated = translate_safety_or_budget_error(exc)
             assert translated is not None

@@ -8,7 +8,10 @@ from typing import Any
 
 from telegram_assistant.http_api.messages_extras import run_messages_extras_action
 from telegram_assistant.http_api.profile_dialogs import account_action
-from telegram_assistant.http_api.stories import run_stories_action
+from telegram_assistant.http_api.stories import (
+    _resolve_self_user_id,
+    run_stories_action,
+)
 
 
 def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any) -> None:
@@ -27,6 +30,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_transcribe",
         annotations=READ_TELEGRAM,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_transcribe(
         message_id: int,
@@ -57,6 +61,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_scheduled_list",
         annotations=READ_TELEGRAM,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_scheduled_list(
         telegram_chat_id: int | None = None,
@@ -89,6 +94,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_scheduled_delete",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_scheduled_delete(
         message_ids: list[int],
@@ -119,6 +125,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_mark_read",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_mark_read(
         telegram_chat_id: int | None = None,
@@ -157,6 +164,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_send_poll",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_send_poll(
         question: str,
@@ -213,6 +221,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_send_location",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_send_location(
         latitude: float,
@@ -261,6 +270,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_send_contact",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_send_contact(
         phone_number: str,
@@ -309,6 +319,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_messages_send_sticker",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_messages_send_sticker(
         file_base64: str | None = None,
@@ -361,6 +372,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_profile_update",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_profile_update(
         first_name: str | None = None,
@@ -386,6 +398,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_profile_set_photo",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_profile_set_photo(
         file_base64: str,
@@ -413,6 +426,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_profile_delete_photo",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_profile_delete_photo(
         all_photos: bool = False,
@@ -434,6 +448,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_stories_list",
         annotations=READ_TELEGRAM,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_stories_list(
         telegram_chat_id: int | None = None,
@@ -451,43 +466,6 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
 
     def _is_self_entity_ref(entity: str | int | None) -> bool:
         return isinstance(entity, str) and entity.strip().lower() in {"me", "self"}
-
-    async def _resolve_self_user_id(request: Any, backend: Any) -> int | None:
-        cfg = getattr(request.app.state, "config", None)
-        tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
-        cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
-        if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
-            return int(cfg_uid)
-        rate_gate = getattr(request.app.state, "rate_gate_store", None)
-        account_id = getattr(cfg, "account_id", None) if cfg is not None else None
-        target_account = account_id or "default"
-        if rate_gate is not None and hasattr(rate_gate, "list_account_identities"):
-            try:
-                for row in rate_gate.list_account_identities():
-                    if row.get("account_id") == target_account:
-                        uid = row.get("user_id")
-                        if isinstance(uid, int) and not isinstance(uid, bool):
-                            return int(uid)
-            except Exception:
-                pass
-        client = getattr(backend, "_client", None)
-        if client is None:
-            manager = getattr(request.app.state, "session_manager", None)
-            if manager is not None and callable(getattr(manager, "get_client", None)):
-                try:
-                    client = await manager.get_client()
-                except Exception:
-                    client = None
-        get_me = getattr(client, "get_me", None) if client is not None else None
-        if callable(get_me):
-            try:
-                me = await get_me()
-                me_id = getattr(me, "id", None)
-                if isinstance(me_id, int) and not isinstance(me_id, bool):
-                    return int(me_id)
-            except Exception:
-                pass
-        return None
 
     def _check_self_story_scope(
         request: Any,
@@ -517,6 +495,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_stories_send",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_stories_send(
         file_base64: str | None = None,
@@ -560,6 +539,7 @@ def register_extra_telegram_tools(server: Any, provider: Any, account_tool: Any)
         name="telegram_stories_delete",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
+        extra_args="forbid",
     )
     async def telegram_stories_delete(
         story_ids: list[int],

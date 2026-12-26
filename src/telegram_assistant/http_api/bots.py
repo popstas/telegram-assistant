@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from telegram_assistant.access import AccessDenied
 from telegram_assistant.bots import (
@@ -73,6 +73,7 @@ class _BotChatTargetBody(BaseModel):
 
 
 class BotAddBody(_BotChatTargetBody):
+    model_config = ConfigDict(extra="forbid")
     bot: str | int
     start_param: str | None = None
     as_admin: bool = False

@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.account_operations import (
     delete_profile_photo,
     get_profile,
@@ -19,11 +20,21 @@ from telegram_assistant.account_operations import (
 from telegram_assistant.folders import TelethonFolderBackend
 from telegram_assistant.http_api.access import (
     build_authorizer,
+    translate_access_error,
     translate_flood_wait_http,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.http_api.stories import require_account_level_access
 from telegram_assistant.messages import decode_base64_attachment
 from telegram_assistant.worker.queue import FloodWaitError
+
+_PROFILE_ACTION_ACCESS_LEVEL: dict[str, AccessLevel] = {
+    "get": AccessLevel.READ,
+    "username": AccessLevel.WRITE,
+    "update": AccessLevel.WRITE,
+    "set_photo": AccessLevel.WRITE,
+    "delete_photo": AccessLevel.DELETE,
+}
 
 _PROFILE_PHOTO_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _PROFILE_VIDEO_EXTENSIONS = frozenset({".mp4"})
@@ -104,14 +115,24 @@ async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
         if action == "set_photo":
             video = bool(kwargs.get("video", False))
             raw_filename = str(kwargs.get("filename") or "profile_photo.jpg")
+            client = await manager.get_client()
+            if not await client.is_user_authorized():
+                raise HTTPException(503, detail={"error": "account_unauthorized"})
+            authorizer = build_authorizer(
+                request,
+                folder_backend=TelethonFolderBackend(client),
+            )
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                client=client,
+                level=_PROFILE_ACTION_ACCESS_LEVEL[action],
+            )
             decoded_bytes, clean_name = _decode_profile_photo_payload(
                 file_base64=kwargs.get("file_base64"),
                 filename=raw_filename,
                 video=video,
             )
-            client = await manager.get_client()
-            if not await client.is_user_authorized():
-                raise HTTPException(503, detail={"error": "account_unauthorized"})
             with tempfile.TemporaryDirectory(prefix="tg-profile-photo-") as tmpdir:
                 dest = Path(tmpdir) / clean_name
                 dest.write_bytes(decoded_bytes)
@@ -126,6 +147,18 @@ async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
         client = await manager.get_client()
         if not await client.is_user_authorized():
             raise HTTPException(503, detail={"error": "account_unauthorized"})
+        authorizer = build_authorizer(
+            request,
+            folder_backend=TelethonFolderBackend(client),
+        )
+        required_level = _PROFILE_ACTION_ACCESS_LEVEL.get(action)
+        if required_level is not None:
+            await require_account_level_access(
+                request,
+                authorizer=authorizer,
+                client=client,
+                level=required_level,
+            )
         if action == "get":
             result = await get_profile(client)
         elif action == "username":
@@ -135,14 +168,14 @@ async def account_action(request: Request, action: str, **kwargs: Any) -> dict:
         elif action == "delete_photo":
             result = await delete_profile_photo(client, **kwargs)
         else:
-            authorizer = build_authorizer(
-                request,
-                folder_backend=TelethonFolderBackend(client),
-            )
             result = await recent_dialogs(client, authorizer, **kwargs)
         return {**result, "account_id": request.app.state.config.account_id}
     except HTTPException:
         raise
+    except AccessDenied as exc:
+        translated = translate_access_error(exc)
+        assert translated is not None
+        raise translated from exc
     except ValueError as exc:
         raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
     except Exception as exc:

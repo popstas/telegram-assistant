@@ -211,6 +211,7 @@ class ChatLeaveBody(_ChatTargetBody):
 
 
 class ChatSettingsBody(_ChatTargetBody):
+    model_config = ConfigDict(extra="forbid")
     slowmode_seconds: int | None = None
     noforwards: bool | None = None
     hidden_prehistory: bool | None = None
@@ -252,6 +253,7 @@ class ChatMigrateBody(_ChatTargetBody):
 
 
 class ChatDefaultRightsBody(_ChatTargetBody):
+    model_config = ConfigDict(extra="forbid")
     allow_send_messages: bool | None = None
     allow_send_media: bool | None = None
     allow_send_stickers: bool | None = None

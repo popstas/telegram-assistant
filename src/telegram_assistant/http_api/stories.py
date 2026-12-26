@@ -90,15 +90,32 @@ async def _get_stories_backends(request: Request):
     return TelethonStoriesBackend(client), TelethonFolderBackend(client)
 
 
-async def _resolve_self_user_id(request: Request, backend: Any) -> int | None:
+async def _resolve_self_user_id(
+    request: Request, backend: Any = None, *, client: Any = None
+) -> int | None:
     cfg = getattr(request.app.state, "config", None)
     tg_cfg = getattr(cfg, "telegram", None) if cfg is not None else None
     cfg_uid = getattr(tg_cfg, "user_id", None) if tg_cfg is not None else None
     if isinstance(cfg_uid, int) and not isinstance(cfg_uid, bool):
         return int(cfg_uid)
-    rate_gate = getattr(request.app.state, "rate_gate_store", None)
     account_id = getattr(cfg, "account_id", None) if cfg is not None else None
     target_account = account_id or "default"
+    if cfg is not None:
+        try:
+            from telegram_assistant.telegram_client.accounts import AccountRegistry
+
+            registry = AccountRegistry(
+                cfg,
+                database_path=getattr(request.app.state, "database_path", None),
+            )
+            for row in registry.list_account_identities():
+                if row.get("account_id") == target_account:
+                    uid = row.get("user_id")
+                    if isinstance(uid, int) and not isinstance(uid, bool):
+                        return int(uid)
+        except Exception:
+            pass
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
     if rate_gate is not None and hasattr(rate_gate, "list_account_identities"):
         try:
             for row in rate_gate.list_account_identities():
@@ -108,15 +125,15 @@ async def _resolve_self_user_id(request: Request, backend: Any) -> int | None:
                         return int(uid)
         except Exception:
             pass
-    client = getattr(backend, "_client", None)
-    if client is None:
+    resolved_client = client if client is not None else getattr(backend, "_client", None)
+    if resolved_client is None:
         manager = getattr(request.app.state, "session_manager", None)
         if manager is not None and callable(getattr(manager, "get_client", None)):
             try:
-                client = await manager.get_client()
+                resolved_client = await manager.get_client()
             except Exception:
-                client = None
-    get_me = getattr(client, "get_me", None) if client is not None else None
+                resolved_client = None
+    get_me = getattr(resolved_client, "get_me", None) if resolved_client is not None else None
     if callable(get_me):
         try:
             me = await get_me()
@@ -128,26 +145,23 @@ async def _resolve_self_user_id(request: Request, backend: Any) -> int | None:
     return None
 
 
-async def _require_story_access(
+async def require_account_level_access(
     request: Request,
     *,
     authorizer: Authorizer,
-    backend: Any,
-    peer_id: int | None,
+    backend: Any = None,
+    client: Any = None,
     level: AccessLevel,
 ) -> None:
     if not authorizer.enabled:
         return
-    if peer_id is not None:
-        await authorizer.require(peer_id, level)
-        return
-    self_uid = await _resolve_self_user_id(request, backend)
+    self_uid = await _resolve_self_user_id(request, backend, client=client)
     if self_uid is not None:
         await authorizer.require(self_uid, level)
         return
     # Self user ID could not be determined; under an active deny-by-default
     # access policy, only an explicit wildcard `all: true` rule granting
-    # `level` can authorize account-level stories.
+    # `level` can authorize account-level operations.
     cfg = getattr(request.app.state, "config", None)
     access = getattr(getattr(cfg, "telegram", None), "access", None)
     default_caps: set[AccessLevel] = set()
@@ -163,6 +177,27 @@ async def _require_story_access(
             granted_caps=default_caps,
             matched_rule="all" if default_caps else None,
         )
+
+
+async def _require_story_access(
+    request: Request,
+    *,
+    authorizer: Authorizer,
+    backend: Any,
+    peer_id: int | None,
+    level: AccessLevel,
+) -> None:
+    if not authorizer.enabled:
+        return
+    if peer_id is not None:
+        await authorizer.require(peer_id, level)
+        return
+    await require_account_level_access(
+        request,
+        authorizer=authorizer,
+        backend=backend,
+        level=level,
+    )
 
 
 async def _resolve_peer(

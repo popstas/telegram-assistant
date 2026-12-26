@@ -11,9 +11,10 @@ import random
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+import weakref
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from urllib.parse import urlparse
 
 from filelock import FileLock
 
-from telegram_assistant.access import AccessLevel, Authorizer
+from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
 from telegram_assistant.access.service import _canonical_chat_id
 from telegram_assistant.entities import TelethonEntityResolver
 from telegram_assistant.entities.service import ResolvedEntity
@@ -548,6 +549,14 @@ def _folder_map_by_name(cache: FolderMembershipCache | None) -> dict[str, set[in
     return by_name
 
 
+def _close_conn_holder(holder: list[sqlite3.Connection | None]) -> None:
+    conn = holder[0]
+    holder[0] = None
+    if conn is not None:
+        with suppress(Exception):
+            conn.close()
+
+
 class WatcherStore:
     def __init__(
         self,
@@ -575,6 +584,11 @@ class WatcherStore:
         self._msg_index_inserts = 0
         self._chat_id_notnull = False
         self._write_lock = threading.RLock()
+        self._conn_lock = threading.RLock()
+        self._conn_holder: list[sqlite3.Connection | None] = [None]
+        self._conn_finalizer = weakref.finalize(
+            self, _close_conn_holder, self._conn_holder
+        )
         self._folder_cache_lock = threading.RLock()
         self._folder_caches: dict[str, FolderMembershipCache] = {}
         self._fts_marked_stale = False
@@ -756,8 +770,37 @@ class WatcherStore:
                 to_insert,
             )
 
-    def _connection(self):
-        return closing(connect(self.path))
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = connect(self.path)
+        # WAL mode is enabled by bootstrap(); synchronous=NORMAL avoids a full
+        # FlushFileBuffers/fsync on every single event commit while remaining
+        # crash-safe in WAL mode (critical for burst throughput on Windows NTFS).
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def close(self) -> None:
+        with self._conn_lock:
+            conn = self._conn_holder[0]
+            self._conn_holder[0] = None
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        with self._conn_lock:
+            conn = self._conn_holder[0]
+            if conn is None:
+                conn = self._open_connection()
+                self._conn_holder[0] = conn
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    with suppress(Exception):
+                        conn.execute("ROLLBACK")
+                raise
 
     def _has_fts_table(self, db: sqlite3.Connection) -> bool:
         row = db.execute(
@@ -1250,6 +1293,69 @@ class WatcherStore:
                 (*values, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_webhook_deliveries_with_events(
+        self,
+        *,
+        status: str | None = None,
+        webhook_id: str | None = None,
+        before_id: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be 1-1000")
+        clauses = ["1=1"]
+        values: list[Any] = []
+        if status is not None:
+            clauses.append("d.status=?")
+            values.append(status)
+        if webhook_id is not None:
+            clauses.append("d.webhook_id=?")
+            values.append(webhook_id)
+        if before_id is not None:
+            clauses.append("d.id<?")
+            values.append(int(before_id))
+        where = " AND ".join(clauses)
+        with self._connection() as db:
+            rows = db.execute(
+                f"""
+                SELECT
+                    d.*,
+                    e.id AS _event_row_id,
+                    e.account_id AS _event_account_id,
+                    e.chat_id AS _event_chat_id,
+                    e.kind AS _event_kind,
+                    e.policy_fingerprint AS _event_policy_fingerprint
+                FROM watcher_webhook_deliveries d
+                LEFT JOIN watcher_events e ON e.id = d.event_id
+                WHERE {where}
+                ORDER BY d.id DESC
+                LIMIT ?
+                """,
+                (*values, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_webhook_delivery_with_event(
+        self, delivery_id: int
+    ) -> dict[str, Any] | None:
+        with self._connection() as db:
+            row = db.execute(
+                """
+                SELECT
+                    d.*,
+                    e.id AS _event_row_id,
+                    e.account_id AS _event_account_id,
+                    e.chat_id AS _event_chat_id,
+                    e.kind AS _event_kind,
+                    e.policy_fingerprint AS _event_policy_fingerprint
+                FROM watcher_webhook_deliveries d
+                LEFT JOIN watcher_events e ON e.id = d.event_id
+                WHERE d.id=?
+                """,
+                (delivery_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def replay_webhook_delivery(self, delivery_id: int) -> dict[str, Any] | None:
         now = time.time()
@@ -3073,6 +3179,8 @@ class WatcherSupervisor:
                 self._shutdown_db_executor(
                     wait=not drain_timed_out, cancel_futures=drain_timed_out
                 )
+                if self.store is not None and not drain_timed_out:
+                    self.store.close()
                 self._stopping = False
                 if self._lease is not None:
                     self._lease.release()
@@ -3852,13 +3960,28 @@ class WatcherSupervisor:
                         if not await self._check_liveness(account_id, manager, client):
                             self._detach_worker(account_id)
                             client = None
+                    if self._stopping or self._stop.is_set():
+                        break
+                    if self._health_states.get(account_id) in {"frozen", "banned", "revoked"}:
+                        self._detach_worker(account_id)
+                        exited_on_quarantine = True
+                        return
                     if client is None:
                         client = await manager.get_client(quiet=True)
                         if self._stopping or self._stop.is_set():
                             break
+                        if self._health_states.get(account_id) in {"frozen", "banned", "revoked"}:
+                            exited_on_quarantine = True
+                            return
                         await asyncio.wait_for(
                             self._attach_worker(account_id, client), timeout=15
                         )
+                    if self._stopping or self._stop.is_set():
+                        break
+                    if self._health_states.get(account_id) in {"frozen", "banned", "revoked"}:
+                        self._detach_worker(account_id)
+                        exited_on_quarantine = True
+                        return
                     if self._health_states.get(account_id) == "degraded":
                         self._health_states[account_id] = "healthy"
                     await self._run_db(
@@ -4194,6 +4317,7 @@ async def read_authorized_events(
     first_result: dict[str, Any] | None = None
     last_page_next_cursor: int = 0
     max_pages = 20
+    has_more = False
 
     for _page in range(max_pages):
         page_result, raw_count = await asyncio.to_thread(
@@ -4203,7 +4327,7 @@ async def read_authorized_events(
             first_result = page_result
         last_page_next_cursor = int(page_result["next_cursor"])
 
-        for event in page_result["events"]:
+        for idx, event in enumerate(page_result["events"]):
             account_id = event["account_id"]
             effective = _resolve_profile(config, runtime, account_id)
             access = effective.telegram.access
@@ -4241,13 +4365,19 @@ async def read_authorized_events(
             visible.append(event)
             if len(visible) >= limit:
                 last_page_next_cursor = int(event["id"])
+                has_more = idx + 1 < len(page_result["events"]) or raw_count >= limit
                 break
 
-        if len(visible) >= limit or raw_count < limit:
+        if len(visible) >= limit:
+            break
+        if raw_count < limit:
+            has_more = False
             break
         prev_after = page_kwargs.get("after")
         if prev_after is not None and last_page_next_cursor <= int(prev_after):
+            has_more = False
             break
+        has_more = True
         page_kwargs["after"] = last_page_next_cursor
 
     if runtime is not None:
@@ -4255,4 +4385,246 @@ async def read_authorized_events(
     assert first_result is not None
     first_result["events"] = visible
     first_result["next_cursor"] = last_page_next_cursor
+    first_result["has_more"] = has_more
     return first_result
+
+
+_WEBHOOK_JOIN_INTERNAL_KEYS = frozenset(
+    {
+        "_event_row_id",
+        "_event_account_id",
+        "_event_chat_id",
+        "_event_kind",
+        "_event_policy_fingerprint",
+    }
+)
+
+
+def _strip_webhook_join_meta(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in _WEBHOOK_JOIN_INTERNAL_KEYS}
+
+
+async def _authorize_webhook_delivery_row(
+    row: dict[str, Any],
+    *,
+    store: WatcherStore,
+    config: Any,
+    runtime: Any | None,
+    profiles: dict[str, Any],
+    local_only: bool,
+    local_authorizers: dict[str, Authorizer],
+    verified_accounts: set[str],
+    cached_authorizers: dict[tuple[Any, ...], Authorizer] | None,
+) -> bool:
+    from telegram_assistant.telegram_client.accounts import AccountSelectionError
+
+    event_exists = row.get("_event_row_id") is not None
+    account_id = row.get("_event_account_id")
+    chat_id = row.get("_event_chat_id")
+    kind = row.get("_event_kind")
+    fp = row.get("_event_policy_fingerprint")
+
+    if not event_exists:
+        try:
+            parsed_payload = json.loads(str(row.get("payload_json") or "{}"))
+        except Exception:
+            return False
+        if not isinstance(parsed_payload, dict):
+            return False
+        account_id = parsed_payload.get("account_id")
+        chat_id = parsed_payload.get("chat_id")
+        kind = parsed_payload.get("kind")
+
+    if not isinstance(account_id, str) or not account_id:
+        return False
+    profile = profiles.get(account_id)
+    if profile is None or not getattr(profile, "enabled", True):
+        return False
+
+    access = profile.access
+    expected_fp = access_fingerprint(access)
+    if access is None:
+        if event_exists and fp is not None and fp != expected_fp:
+            return False
+        return True
+
+    # Under an active access policy, require the backing event row and an exact
+    # policy_fingerprint match before checking live Authorizer permissions.
+    if not event_exists or fp != expected_fp:
+        return False
+    if chat_id is None:
+        return _policy_allows_unresolved_deletes(access)
+    if kind in {"account.health", "folder.updated"} and int(chat_id) == 0:
+        return True
+    try:
+        authorizer = await ensure_account_read_authorizer(
+            store=store,
+            config=config,
+            runtime=runtime,
+            account_id=account_id,
+            local_only=local_only,
+            local_authorizers=local_authorizers,
+            verified_accounts=verified_accounts,
+            cached_authorizers=cached_authorizers,
+        )
+        if authorizer is None:
+            return True
+        return await asyncio.wait_for(
+            authorizer.allows(int(chat_id), AccessLevel.READ), timeout=10
+        )
+    except (WatcherAccessUnavailable, AccountSelectionError):
+        raise
+    except AccessDenied:
+        return False
+    except Exception as exc:
+        raise WatcherAccessUnavailable(
+            "Current journal access cannot be verified"
+        ) from exc
+
+
+async def read_authorized_webhook_deliveries(
+    store: WatcherStore,
+    config: Any,
+    runtime: Any | None,
+    *,
+    status: str | None = None,
+    webhook_id: str | None = None,
+    limit: int = 100,
+    local_only: bool = False,
+) -> list[dict[str, Any]]:
+    from telegram_assistant.telegram_client.accounts import (
+        AccountSelectionError,
+        has_account_registry,
+    )
+
+    if not 1 <= limit <= 1000:
+        raise ValueError("limit must be 1-1000")
+    if runtime is not None:
+        runtime._check_available()
+
+    cached_authorizers: dict[tuple[Any, ...], Authorizer] | None = None
+    if runtime is not None and not local_only:
+        cached_authorizers = getattr(runtime, "_watcher_read_authorizers", None)
+        if cached_authorizers is None:
+            cached_authorizers = {}
+            try:
+                runtime._watcher_read_authorizers = cached_authorizers
+            except Exception:
+                cached_authorizers = None
+
+    local_authorizers: dict[str, Authorizer] = {}
+    verified_accounts: set[str] = set()
+    profiles = config.accounts if has_account_registry(config) else {"default": config.telegram}
+    preflight_accounts = [
+        k for k, v in profiles.items() if getattr(v, "enabled", True)
+    ]
+
+    for acc_id in preflight_accounts:
+        try:
+            await ensure_account_read_authorizer(
+                store=store,
+                config=config,
+                runtime=runtime,
+                account_id=acc_id,
+                local_only=local_only,
+                local_authorizers=local_authorizers,
+                verified_accounts=verified_accounts,
+                cached_authorizers=cached_authorizers,
+            )
+        except (WatcherAccessUnavailable, AccountSelectionError):
+            raise
+        except Exception as exc:
+            raise WatcherAccessUnavailable(
+                "Current journal access cannot be verified"
+            ) from exc
+
+    visible: list[dict[str, Any]] = []
+    before_id: int | None = None
+    page_size = min(max(limit, 100), 1000)
+
+    while len(visible) < limit:
+        rows = await asyncio.to_thread(
+            store.list_webhook_deliveries_with_events,
+            status=status,
+            webhook_id=webhook_id,
+            before_id=before_id,
+            limit=page_size,
+        )
+        if not rows:
+            break
+        for row in rows:
+            allowed = await _authorize_webhook_delivery_row(
+                row,
+                store=store,
+                config=config,
+                runtime=runtime,
+                profiles=profiles,
+                local_only=local_only,
+                local_authorizers=local_authorizers,
+                verified_accounts=verified_accounts,
+                cached_authorizers=cached_authorizers,
+            )
+            if not allowed:
+                continue
+            visible.append(_strip_webhook_join_meta(row))
+            if len(visible) >= limit:
+                break
+        if len(rows) < page_size:
+            break
+        next_before = int(rows[-1]["id"])
+        if before_id is not None and next_before >= before_id:
+            break
+        before_id = next_before
+
+    if runtime is not None:
+        runtime._check_available()
+    return visible
+
+
+async def replay_authorized_webhook_delivery(
+    store: WatcherStore,
+    config: Any,
+    runtime: Any | None,
+    delivery_id: int,
+    *,
+    local_only: bool = False,
+) -> dict[str, Any] | None:
+    from telegram_assistant.telegram_client.accounts import has_account_registry
+
+    if runtime is not None:
+        runtime._check_available()
+
+    row = await asyncio.to_thread(store.get_webhook_delivery_with_event, delivery_id)
+    if row is None:
+        return None
+
+    cached_authorizers: dict[tuple[Any, ...], Authorizer] | None = None
+    if runtime is not None and not local_only:
+        cached_authorizers = getattr(runtime, "_watcher_read_authorizers", None)
+        if cached_authorizers is None:
+            cached_authorizers = {}
+            try:
+                runtime._watcher_read_authorizers = cached_authorizers
+            except Exception:
+                cached_authorizers = None
+
+    profiles = config.accounts if has_account_registry(config) else {"default": config.telegram}
+    allowed = await _authorize_webhook_delivery_row(
+        row,
+        store=store,
+        config=config,
+        runtime=runtime,
+        profiles=profiles,
+        local_only=local_only,
+        local_authorizers={},
+        verified_accounts=set(),
+        cached_authorizers=cached_authorizers,
+    )
+    if not allowed:
+        raise AccessDenied(
+            chat_ref=row.get("_event_chat_id") or f"webhook_delivery:{delivery_id}",
+            required_level=AccessLevel.READ,
+            granted_caps=(),
+            matched_rule=None,
+        )
+    return await asyncio.to_thread(store.replay_webhook_delivery, delivery_id)

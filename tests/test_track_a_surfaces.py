@@ -564,8 +564,16 @@ def test_http_invites_routes_and_dry_run(minimal_config_yaml: str, tmp_path: Pat
     client, app = _build_http_client(
         minimal_config_yaml,
         tmp_path,
-        access_rules=[{"chat": 1001, "permissions": ["read", "write"]}],
+        access_rules=[
+            {"chat": 1001, "permissions": ["read", "write"]},
+            {"chat": 555001, "permissions": ["read", "write"]},
+        ],
         invite_backend=inv,
+    )
+    app.state.config = app.state.config.model_copy(
+        update={
+            "telegram": app.state.config.telegram.model_copy(update={"user_id": 555001})
+        }
     )
 
     r_create_dry = client.post(
@@ -1398,6 +1406,7 @@ async def test_mcp_track_a_tools_and_safety_budget_translation(
         tmp_path,
         access_rules=[
             {"chat": 1001, "permissions": ["read", "write", "delete"]},
+            {"chat": 555001, "permissions": ["read", "write", "delete"]},
             {"folder": "Planfix clients", "permissions": ["read", "write"]},
         ],
         invite_backend=inv,
@@ -1408,6 +1417,11 @@ async def test_mcp_track_a_tools_and_safety_budget_translation(
         chat_manage_backend=cm,
         chat_ttl_backend=ct,
         folder_backend=fb,
+    )
+    app.state.config = app.state.config.model_copy(
+        update={
+            "telegram": app.state.config.telegram.model_copy(update={"user_id": 555001})
+        }
     )
     server = FastMCP("track-a-test")
     configure_mcp_tools(server, lambda: app.state, [])
@@ -1434,17 +1448,41 @@ async def test_mcp_track_a_tools_and_safety_budget_translation(
         AuthenticatedUser(AccessToken(token="t", client_id="c", scopes=["telegram:admin"]))
     )
     try:
-        assert (await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"}))["status"] == "joined"
+        # Disabled by default unless telegram.allow_remote_invite_join is true
+        with pytest.raises(ToolError, match="allow_remote_invite_join"):
+            await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"})
+        orig_cfg = app.state.config
+        app.state.config = orig_cfg.model_copy(
+            update={
+                "telegram": orig_cfg.telegram.model_copy(
+                    update={"allow_remote_invite_join": True}
+                )
+            }
+        )
+        try:
+            assert (await _call("telegram_invites_join", {"link_or_hash": "https://t.me/+Hash999"}))["status"] == "joined"
+        finally:
+            app.state.config = orig_cfg
     finally:
         auth_context_var.reset(admin_tok)
 
     assert (await _call("telegram_invites_requests", {"chat_id": 1001}))["count"] == 1
     assert (await _call("telegram_invites_handle_request", {"chat_id": 1001, "user_ref": "@applicant", "approved": True}))["status"] == "approved"
 
-    # Contacts (3)
+    # Contacts (3): list is READ-gated; add/delete require telegram:admin scope
     assert (await _call("telegram_contacts_list"))["count"] == 1
-    assert (await _call("telegram_contacts_add", {"user_ref": "@bob_user", "first_name": "Bob"}))["added"] is True
-    assert (await _call("telegram_contacts_delete", {"user_refs": ["@bob_user"]}))["deleted_count"] == 1
+    with pytest.raises(ToolError, match="insufficient_scope"):
+        await _call("telegram_contacts_add", {"user_ref": "@bob_user", "first_name": "Bob"})
+    with pytest.raises(ToolError, match="insufficient_scope"):
+        await _call("telegram_contacts_delete", {"user_refs": ["@bob_user"]})
+    admin_tok = auth_context_var.set(
+        AuthenticatedUser(AccessToken(token="t", client_id="c", scopes=["telegram:admin"]))
+    )
+    try:
+        assert (await _call("telegram_contacts_add", {"user_ref": "@bob_user", "first_name": "Bob"}))["added"] is True
+        assert (await _call("telegram_contacts_delete", {"user_refs": ["@bob_user"]}))["deleted_count"] == 1
+    finally:
+        auth_context_var.reset(admin_tok)
 
     # Topics (3)
     assert (await _call("telegram_topics_list", {"chat_id": 1001, "query": "Billing"}))["count"] == 1

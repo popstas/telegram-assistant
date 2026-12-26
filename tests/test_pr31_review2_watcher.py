@@ -405,11 +405,16 @@ async def test_graceful_shutdown_drains_300_updates_before_disconnect(
         await _wait_until(lambda: len(client.handlers) >= 1)
         assert supervisor.store is not None
 
-        # Slight per-write delay so hundreds of events are genuinely still queued when stop() starts.
+        # Slight delay on early writes so hundreds of events are genuinely still queued when stop()
+        # starts without multiplying Windows 15.6ms timer ticks across all 300 iterations.
         real_append = supervisor.store.append_event
+        append_calls = 0
 
         def _slightly_slow_append(*args: Any, **kwargs: Any) -> Any:
-            time.sleep(0.0005)
+            nonlocal append_calls
+            append_calls += 1
+            if append_calls <= 15:
+                time.sleep(0.002)
             return real_append(*args, **kwargs)
 
         monkeypatch.setattr(supervisor.store, "append_event", _slightly_slow_append)

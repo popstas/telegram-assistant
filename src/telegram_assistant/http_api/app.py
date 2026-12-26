@@ -93,6 +93,7 @@ from telegram_assistant.telegram_client.accounts import (
     has_account_registry,
 )
 from telegram_assistant.telegram_client.session import (
+    SessionLockError,
     TelethonSessionManager,
 )
 from telegram_assistant.topics import TopicBackend
@@ -1179,6 +1180,15 @@ def create_app(
         return JSONResponse(
             status_code=409,
             content={"detail": {"error": "idempotency_conflict", "message": str(exc)}},
+        )
+
+    @app.exception_handler(SessionLockError)
+    async def session_lock_error_handler(
+        request: Request, exc: SessionLockError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": {"error": "session_locked", "message": str(exc)}},
         )
 
     if mcp_oauth_server is not None:

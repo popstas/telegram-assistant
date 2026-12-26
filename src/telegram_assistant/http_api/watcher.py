@@ -29,6 +29,8 @@ from telegram_assistant.watcher import (
     get_event_bus,
     kind_matches,
     read_authorized_events,
+    read_authorized_webhook_deliveries,
+    replay_authorized_webhook_delivery,
 )
 
 
@@ -277,12 +279,16 @@ def build_router() -> APIRouter:
     ):
         try:
             store = await aget_shared_watcher_store(request.app.state)
-            deliveries = await asyncio.to_thread(
-                store.list_webhook_deliveries,
+            deliveries = await read_authorized_webhook_deliveries(
+                store,
+                request.app.state.config,
+                getattr(request.app.state, "account_runtime", None),
                 status=status,
                 webhook_id=webhook_id,
                 limit=limit,
             )
+        except WatcherAccessUnavailable as exc:
+            raise HTTPException(503, detail={"error": "watcher_access_unavailable"}) from exc
         except ValueError as exc:
             raise HTTPException(400, detail={"error": "invalid_request", "message": str(exc)}) from exc
         return {"deliveries": deliveries}
@@ -291,7 +297,22 @@ def build_router() -> APIRouter:
     async def replay_webhook_delivery(request: Request, delivery_id: int):
         try:
             store = await aget_shared_watcher_store(request.app.state)
-            replayed = await asyncio.to_thread(store.replay_webhook_delivery, delivery_id)
+            replayed = await replay_authorized_webhook_delivery(
+                store,
+                request.app.state.config,
+                getattr(request.app.state, "account_runtime", None),
+                delivery_id,
+            )
+        except WatcherAccessUnavailable as exc:
+            raise HTTPException(503, detail={"error": "watcher_access_unavailable"}) from exc
+        except AccessDenied as exc:
+            raise HTTPException(
+                403,
+                detail={
+                    "error": "access_denied",
+                    "message": "Webhook delivery is not authorized under the current access policy",
+                },
+            ) from exc
         except ValueError as exc:
             raise HTTPException(
                 409,
@@ -370,45 +391,50 @@ def build_router() -> APIRouter:
                 except asyncio.QueueEmpty:
                     break
 
-        async def _replay_from_store(
-            after_id: int,
-            *,
-            first_page: dict[str, Any] | None = None,
-        ) -> AsyncIterator[dict[str, Any]]:
-            replay_after = after_id
-            page = first_page
-            while True:
-                if page is None:
-                    if await request.is_disconnected():
-                        return
-                    page = await read_authorized_events(
-                        store,
-                        config,
-                        runtime,
-                        after=replay_after,
-                        limit=page_limit,
-                        account_id=account_id,
-                        chat_id=chat_id,
-                        topic_id=topic_id,
-                        folder=folder,
-                        kinds=kinds,
-                        include_duplicates=include_duplicates,
-                    )
-                page_events = page["events"]
-                for ev in page_events:
-                    yield ev
-                next_after = int(page["next_cursor"])
-                if len(page_events) < page_limit or next_after <= replay_after:
-                    break
-                if await request.is_disconnected():
-                    return
-                replay_after = next_after
-                page = None
-
         async def event_generator() -> AsyncIterator[str]:
             sent = 0
             last_sent_id = cursor
             last_output_at = time.monotonic()
+
+            async def _replay_from_store(
+                after_id: int,
+                *,
+                first_page: dict[str, Any] | None = None,
+            ) -> AsyncIterator[dict[str, Any]]:
+                nonlocal last_sent_id
+                replay_after = after_id
+                page = first_page
+                while True:
+                    if page is None:
+                        if await request.is_disconnected():
+                            return
+                        page = await read_authorized_events(
+                            store,
+                            config,
+                            runtime,
+                            after=replay_after,
+                            limit=page_limit,
+                            account_id=account_id,
+                            chat_id=chat_id,
+                            topic_id=topic_id,
+                            folder=folder,
+                            kinds=kinds,
+                            include_duplicates=include_duplicates,
+                        )
+                    page_events = page["events"]
+                    for ev in page_events:
+                        yield ev
+                    next_after = int(page["next_cursor"])
+                    if next_after > last_sent_id:
+                        last_sent_id = next_after
+                    has_more = bool(page.get("has_more", len(page_events) >= page_limit))
+                    if not has_more or next_after <= replay_after:
+                        break
+                    if await request.is_disconnected():
+                        return
+                    replay_after = next_after
+                    page = None
+
             try:
                 try:
                     async for ev in _replay_from_store(cursor, first_page=initial):
