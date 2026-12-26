@@ -379,6 +379,70 @@ def test_cli_groups_backfill_passes_pacer_and_blocks_shared_quarantine(
     assert not opened
 
 
+@pytest.mark.parametrize("subcmd,target_fn", [
+    ("backfill-admins", "backfill_reserve_admins"),
+    ("backfill-bots", "backfill_reserve_bots"),
+])
+def test_cli_groups_backfill_dry_run_skips_pacer_and_rate_gate_creation(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subcmd: str,
+    target_fn: str,
+) -> None:
+    cfg_path = _multi_account_config(
+        minimal_config_yaml,
+        tmp_path,
+        extra_telegram={
+            "invite_min_interval_seconds": 2.0,
+            "invite_daily_limit": 5,
+            "reserve_admins": ["@admin_bot"],
+            "reserve_members": ["@member_bot"],
+        },
+    )
+    cfg = load_config(cfg_path)
+    _, effective = AccountRegistry(cfg).resolve("w2")
+    captured: dict[str, Any] = {}
+
+    async def _open() -> tuple[Any, Any]:
+        return object(), object()
+
+    async def _fake_backfill(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return SimpleNamespace(to_dict=lambda: {"status": "dry_run"})
+
+    def _forbid_rate_gate(_config: Any) -> Any:
+        raise AssertionError("RateGateStore must not be opened during --dry-run")
+
+    import telegram_assistant.groups as groups_pkg
+    import telegram_assistant.groups.service as groups_service
+
+    monkeypatch.setattr(
+        cli_main, "_build_group_backends", lambda _p: (effective, _dummy_mgr(), None, _open)
+    )
+    monkeypatch.setattr(cli_main, "_cli_rate_gate_optional", _forbid_rate_gate)
+    monkeypatch.setattr(groups_pkg, target_fn, _fake_backfill, raising=False)
+    monkeypatch.setattr(groups_service, target_fn, _fake_backfill, raising=False)
+
+    res = CliRunner().invoke(
+        cli_main.app,
+        [
+            "--account",
+            "w2",
+            "groups",
+            subcmd,
+            "--chat-id",
+            "-1001",
+            "--dry-run",
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["pacer"] is None
+    assert captured["rate_gate"] is None
+
+
 # ---------------------------------------------------------------------------
 # Finding #3: messages send & topics mutations pass rate_gate + account_id
 # ---------------------------------------------------------------------------

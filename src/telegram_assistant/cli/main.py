@@ -1574,7 +1574,7 @@ def groups_backfill_admins(
                 member_list_backend=member_list_backend,
                 request=req,
                 authorizer=authorizer,
-                pacer=_cli_member_pacer(config),
+                pacer=None if dry_run else _cli_member_pacer(config),
                 rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
             )
@@ -1688,7 +1688,7 @@ def groups_backfill_bots(
                 member_list_backend=member_list_backend,
                 request=req,
                 authorizer=authorizer,
-                pacer=_cli_member_pacer(config),
+                pacer=None if dry_run else _cli_member_pacer(config),
                 rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
             )
