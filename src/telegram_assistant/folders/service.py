@@ -234,7 +234,8 @@ def _numeric_chat_ref(chat_ref: str | int) -> int | None:
         return chat_ref
     if isinstance(chat_ref, str):
         stripped = chat_ref.strip()
-        if stripped.lstrip("-").isdigit():
+        digits = stripped[1:] if stripped.startswith("-") else stripped
+        if digits.isdigit():
             return int(stripped)
     return None
 

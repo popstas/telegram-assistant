@@ -844,8 +844,11 @@ class TelethonChatManageBackend:
             group_peer: Any = types.InputChannelEmpty()
         else:
             ref: str | int = group_ref
-            if isinstance(ref, str) and ref.strip().lstrip("-").isdigit():
-                ref = int(ref.strip())
+            if isinstance(ref, str):
+                stripped = ref.strip()
+                digits = stripped[1:] if stripped.startswith("-") else stripped
+                if digits.isdigit():
+                    ref = int(stripped)
             try:
                 group_peer = await resolve_chat_input_entity(self._client, ref)
             except Exception as exc:

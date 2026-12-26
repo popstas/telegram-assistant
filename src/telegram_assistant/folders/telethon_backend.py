@@ -295,8 +295,11 @@ class TelethonFolderBackend:
 
     async def resolve_chat(self, chat_ref: str | int) -> FolderChat:
         target: Any = chat_ref
-        if isinstance(chat_ref, str) and chat_ref.strip().lstrip("-").isdigit():
-            target = int(chat_ref.strip())
+        if isinstance(chat_ref, str):
+            stripped = chat_ref.strip()
+            digits = stripped[1:] if stripped.startswith("-") else stripped
+            if digits.isdigit():
+                target = int(stripped)
         if (
             isinstance(target, int)
             and not isinstance(target, bool)

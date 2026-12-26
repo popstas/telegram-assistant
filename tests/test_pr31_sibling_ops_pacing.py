@@ -1407,3 +1407,75 @@ async def test_standard_album_chunks_over_10_files_and_records_partial_ids_on_fl
         "telegram_message_ids": list(range(501, 511)),
         "partial": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_multi_dash_numeric_string_is_not_parsed_as_int() -> None:
+    from telegram_assistant.folders.service import _numeric_chat_ref
+
+    # 1) _numeric_chat_ref returns None for "--123" (and still parses "-123" / "123")
+    assert _numeric_chat_ref("--123") is None
+    assert _numeric_chat_ref("-") is None
+    assert _numeric_chat_ref("-123") == -123
+    assert _numeric_chat_ref("123") == 123
+
+    # Pre-404 auth fence in folders/service.py raises AccessDenied (not ValueError)
+    class _EmptyFolderBackend:
+        async def list_folders(self) -> list[FolderSnapshot]:
+            return []
+
+        async def resolve_chat(self, chat_ref: str | int) -> FolderChat:
+            raise AssertionError("should not be reached")
+
+        async def add_chat_to_folder(self, folder_id: int, chat_id: int) -> None:
+            raise AssertionError("should not be reached")
+
+        async def remove_chat_from_folder(self, folder_id: int, chat_id: int) -> None:
+            raise AssertionError("should not be reached")
+
+    deny_auth = Authorizer(AccessConfig(rules=[]))
+    with pytest.raises(AccessDenied):
+        await add_chat_to_folder(
+            _EmptyFolderBackend(),
+            folder_name="NoSuchFolder",
+            chat_ref="--123",
+            authorizer=deny_auth,
+        )
+
+    # 2) TelethonFolderBackend.resolve_chat passes "--123" straight to get_entity (no int() crash)
+    seen_targets: list[Any] = []
+
+    class _FolderClient:
+        async def get_input_entity(self, ref: Any) -> Any:
+            raise AssertionError(f"should not resolve non-numeric ref {ref!r} as int")
+
+        async def get_entity(self, target: Any) -> Any:
+            seen_targets.append(target)
+            return SimpleNamespace(id=777, title="DashChat")
+
+    fc = await TelethonFolderBackend(_FolderClient()).resolve_chat("--123")
+    assert fc == FolderChat(chat_id=777, title="DashChat")
+    assert seen_targets == ["--123"]
+
+    # 3) TelethonChatManageBackend.set_discussion_group passes "--123" as str (no int() crash)
+    chan_peer = types.InputPeerChannel(channel_id=1001, access_hash=11)
+    disc_peer = types.InputPeerChannel(channel_id=2002, access_hash=22)
+    seen_refs: list[Any] = []
+
+    class _ChatClient:
+        async def get_input_entity(self, ref: Any) -> Any:
+            seen_refs.append(ref)
+            if ref == -1001001:
+                return chan_peer
+            if ref == "--123":
+                return disc_peer
+            raise ValueError(f"unexpected ref {ref!r}")
+
+        async def __call__(self, _req: Any) -> Any:
+            return True
+
+    await TelethonChatManageBackend(_ChatClient()).set_discussion_group(
+        chat_id=-1001001, group_ref="--123"
+    )
+    assert seen_refs == [-1001001, "--123"]
+

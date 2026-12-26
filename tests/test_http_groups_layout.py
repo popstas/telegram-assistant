@@ -322,7 +322,7 @@ def test_http_get_layout_rejects_wrong_token(minimal_config_yaml: str) -> None:
     assert resp.status_code == 403
 
 
-def test_http_set_layout_flood_wait_returns_502(
+def test_http_set_layout_flood_wait_returns_429(
     minimal_config_yaml: str,
 ) -> None:
     store = _make_store()
@@ -333,9 +333,10 @@ def test_http_set_layout_flood_wait_returns_502(
         json={"chat_id": -100, "layout": "tabs"},
         headers={"Authorization": "Bearer secret_token"},
     )
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
+    assert int(resp.headers["Retry-After"]) >= 5
 
 
 def test_http_set_layout_previous_failed_returns_409(
