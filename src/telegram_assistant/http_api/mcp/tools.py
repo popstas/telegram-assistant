@@ -2118,6 +2118,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 return {"chat_id": chat_id, "layout": current}
             await authorizer.require(chat_id, AccessLevel.WRITE)
             store = _group_store_or_503(request)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
             result, op = await set_topics_layout(
                 backend=backend,
                 store=store,
@@ -2125,6 +2126,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_chat_id=chat_id,
                     layout=layout,
                 ),
+                rate_gate=getattr(request.app.state, "rate_gate_store", None),
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2169,6 +2172,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=request,  # type: ignore[arg-type]
             )
             authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
             result, op = await rename_group(
                 backend=backend,
                 store=store,
@@ -2178,6 +2182,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     reason=reason,
                 ),
                 authorizer=authorizer,
+                rate_gate=getattr(request.app.state, "rate_gate_store", None),
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id

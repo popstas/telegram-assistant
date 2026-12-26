@@ -1381,6 +1381,9 @@ async def set_topics_layout(
     store: OperationStore,
     request: LayoutSetRequest,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[LayoutSetResult, OperationRecord]:
     """Set the topics layout for an existing forum chat, idempotently.
 
@@ -1394,6 +1397,8 @@ async def set_topics_layout(
         raise ValueError(
             f"set_topics_layout layout must be 'list' or 'tabs', got {request.layout!r}"
         )
+
+    raise_if_quarantined(rate_gate, account_id)
 
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
@@ -1429,6 +1434,19 @@ async def set_topics_layout(
             chat_id=request.telegram_chat_id,
             tabs=_layout_to_tabs(request.layout),
         )
+    except AccountSafetyError as exc:
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="set_topics_layout",
+        )
+        raise
     except FloodWaitError:
         # Single-RPC layout update rejected before side effect — drop the
         # pending row so retry works cleanly and HTTP/MCP return 429.
@@ -1521,6 +1539,9 @@ async def rename_group(
     store: OperationStore,
     request: GroupRenameRequest,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[GroupRenameResult, OperationRecord]:
     """Rename an existing supergroup, or replay the saved result for the same key.
 
@@ -1537,6 +1558,8 @@ async def rename_group(
     """
     if not request.new_title.strip():
         raise ValueError("rename_group requires a non-empty new_title")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # Renaming a group is a WRITE op on the chat itself.
     if authorizer is not None:
@@ -1571,6 +1594,19 @@ async def rename_group(
             chat_id=request.telegram_chat_id,
             title=request.new_title.strip(),
         )
+    except AccountSafetyError as exc:
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="rename_group",
+        )
+        raise
     except FloodWaitError:
         # Single-RPC rename rejected before side effect — drop the pending row
         # so the deterministic idempotency key stays free and HTTP/MCP return 429.

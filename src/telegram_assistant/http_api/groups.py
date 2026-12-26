@@ -481,6 +481,9 @@ def build_router() -> APIRouter:
             layout=body.layout,
         )
         authorizer = build_authorizer(request, folder_backend=folder_backend)
+        config = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None)
 
         try:
             result, op = await set_topics_layout(
@@ -488,6 +491,8 @@ def build_router() -> APIRouter:
                 store=store,
                 request=domain_request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
@@ -690,12 +695,17 @@ def build_router() -> APIRouter:
         )
 
         authorizer = build_authorizer(request, folder_backend=folder_backend)
+        config = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(config, "account_id", None)
         try:
             result, op = await rename_group(
                 backend=backend,
                 store=store,
                 request=domain_request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from telethon.tl import functions, types
@@ -14,8 +15,13 @@ from telethon.tl import functions, types
 from telegram_assistant.config import load_config_from_text
 from telegram_assistant.groups.service import (
     GroupCreateRequest,
+    GroupRenameRequest,
+    LayoutSetRequest,
     create_group,
+    rename_group,
+    set_topics_layout,
 )
+from telegram_assistant.http_api.app import create_app
 from telegram_assistant.members.service import (
     BulkMemberAddRequest,
     BulkMemberItem,
@@ -85,27 +91,27 @@ async def test_protected_member_skips_definite_not_found_entry_with_warning(
 ) -> None:
     username_not_occupied_cls = type("UsernameNotOccupiedError", (Exception,), {})
     username_invalid_cls = type("UsernameInvalidError", (Exception,), {})
-    user_id_invalid_cls = type("UserIdInvalidError", (Exception,), {})
-    peer_id_invalid_cls = type("PeerIdInvalidError", (Exception,), {})
 
     class _Client:
         def __init__(self) -> None:
             self.actions = 0
+            self.entity_calls: list[Any] = []
 
         async def get_entity(self, ref: Any) -> Any:
+            self.entity_calls.append(ref)
             if ref == "@dead_occupied":
                 raise username_not_occupied_cls("USERNAME_NOT_OCCUPIED")
             if ref == "@dead_invalid":
                 raise username_invalid_cls("USERNAME_INVALID")
-            if ref == "@dead_uid":
-                raise user_id_invalid_cls("USER_ID_INVALID")
-            if ref == "@dead_peer":
-                raise peer_id_invalid_cls("PEER_ID_INVALID")
             if ref == "@dead_telethon_val":
                 raise ValueError('No user has "dead_telethon_val" as username')
-            if ref == "@dead_entity_val":
+            if ref == "+79990001122":
                 raise ValueError(
-                    'Cannot find any entity corresponding to "@dead_entity_val"'
+                    'Cannot find any entity corresponding to "+79990001122"'
+                )
+            if ref == "@cache_miss_user":
+                raise ValueError(
+                    'Could not find the input entity for "@cache_miss_user"'
                 )
             if ref == "@live_admin":
                 return SimpleNamespace(id=777001)
@@ -123,25 +129,47 @@ async def test_protected_member_skips_definite_not_found_entry_with_warning(
     client = _Client()
     backend = TelethonMemberBackend(client)
 
-    # All 6 definite not-found variants translate to ProtectedUserNotFoundError
+    # Definite username-not-found variants translate to ProtectedUserNotFoundError
+    # AND are cached per backend so repeated bulk checks do not spam ResolveUsername.
     for dead_ref in (
         "@dead_occupied",
         "@dead_invalid",
-        "@dead_uid",
-        "@dead_peer",
         "@dead_telethon_val",
-        "@dead_entity_val",
     ):
         with pytest.raises(ProtectedUserNotFoundError):
             await backend.resolve_user_id(dead_ref)
+    calls_after_first = len(client.entity_calls)
+    for dead_ref in (
+        "@dead_occupied",
+        "@dead_invalid",
+        "@dead_telethon_val",
+    ):
+        with pytest.raises(ProtectedUserNotFoundError):
+            await backend.resolve_user_id(dead_ref)
+    assert len(client.entity_calls) == calls_after_first
+
+    # Phone missing from contacts & session-cache miss MUST NOT be treated as not-found
+    with pytest.raises(ProtectedAccountError, match=r"\+79990001122"):
+        await check_protected_member(
+            "@unrelated",
+            {"+79990001122"},
+            force=False,
+            action="restrict",
+            backend=backend,
+        )
+    with pytest.raises(ProtectedAccountError, match="@cache_miss_user"):
+        await check_protected_member(
+            "@unrelated",
+            {"@cache_miss_user"},
+            force=False,
+            action="restrict",
+            backend=backend,
+        )
 
     protected = {
         "@dead_occupied",
         "@dead_invalid",
-        "@dead_uid",
-        "@dead_peer",
         "@dead_telethon_val",
-        "@dead_entity_val",
         "@live_admin",
     }
 
@@ -1179,3 +1207,238 @@ async def test_album_over_10_files_chunk1_error_marks_failed_not_needs_review(
     assert op is not None
     assert op.status is OperationStatus.FAILED
     assert op.result_payload is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Additional review fixes: set_topics_layout / rename_group safety errors,
+#    ban_unban with pacer=None, and banned_pending_unban reload/merge
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_group_layout_and_rename_safety_errors_delete_row_and_quarantine(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+) -> None:
+    cfg = load_config_from_text(minimal_config_yaml)
+    db_path = tmp_path / "grp_mut_safety.db"
+    store = OperationStore(db_path)
+    gate = RateGateStore(db_path)
+    alerts = _RecordingAlertSink()
+
+    class _GroupMutBackend:
+        def __init__(self) -> None:
+            self.fail: Exception | None = PeerFloodAccountError(
+                "PEER_FLOOD", account_id="default", quarantine_seconds=600
+            )
+            self.calls: list[str] = []
+
+        async def set_topics_layout(self, *, chat_id: int, tabs: bool) -> None:
+            self.calls.append("layout")
+            if self.fail is not None:
+                raise self.fail
+
+        async def set_title(self, *, chat_id: int, title: str) -> None:
+            self.calls.append("rename")
+            if self.fail is not None:
+                raise self.fail
+
+    backend = _GroupMutBackend()
+
+    # Domain: set_topics_layout records quarantine, emits alert, deletes pending row
+    with pytest.raises(PeerFloodAccountError):
+        await set_topics_layout(
+            backend=backend,  # type: ignore[arg-type]
+            store=store,
+            request=LayoutSetRequest(telegram_chat_id=-1001, layout="tabs"),
+            rate_gate=gate,
+            alert_sink=alerts,
+            account_id="default",
+        )
+    assert gate.is_quarantined("default") is True
+    assert len(alerts.events) == 1
+    assert store.find_by_idempotency_key("group_layout_set:chat=-1001:layout=tabs") is None
+
+    # Domain: quarantined account rejected before backend call
+    calls_before = len(backend.calls)
+    with pytest.raises(PeerFloodAccountError.__mro__[1]):
+        await rename_group(
+            backend=backend,  # type: ignore[arg-type]
+            store=store,
+            request=GroupRenameRequest(telegram_chat_id=-1001, new_title="RenamedGrp"),
+            rate_gate=gate,
+            account_id="default",
+        )
+    assert len(backend.calls) == calls_before
+
+    # HTTP: POST /telegram/groups/layout & /telegram/groups/rename wire rate_gate,
+    # delete pending row on safety error, return 429, and succeed on retry after clear.
+    gate.clear_quarantine("default")
+    app = create_app(
+        cfg,
+        database_path=db_path,
+        operation_store=store,
+        group_backend_factory=lambda _r: backend,
+    )
+    app.state.rate_gate_store = gate
+    hdr = {"Authorization": f"Bearer {cfg.http.bearer_token}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_layout = await client.post(
+            "/telegram/groups/layout",
+            headers=hdr,
+            json={"chat_id": -1001, "layout": "tabs"},
+        )
+        assert r_layout.status_code == 429, r_layout.text
+        assert gate.is_quarantined("default") is True
+        assert (
+            store.find_by_idempotency_key("group_layout_set:chat=-1001:layout=tabs")
+            is None
+        )
+
+        gate.clear_quarantine("default")
+        r_rename = await client.post(
+            "/telegram/groups/rename",
+            headers=hdr,
+            json={"chat_id": -1001, "new_title": "RenamedGrp"},
+        )
+        assert r_rename.status_code == 429, r_rename.text
+        assert gate.is_quarantined("default") is True
+        assert (
+            store.find_by_idempotency_key(
+                "group_rename:chat=-1001:title=RenamedGrp"
+            )
+            is None
+        )
+
+        gate.clear_quarantine("default")
+        backend.fail = None
+        r_layout_ok = await client.post(
+            "/telegram/groups/layout",
+            headers=hdr,
+            json={"chat_id": -1001, "layout": "tabs"},
+        )
+        assert r_layout_ok.status_code == 200, r_layout_ok.text
+        r_rename_ok = await client.post(
+            "/telegram/groups/rename",
+            headers=hdr,
+            json={"chat_id": -1001, "new_title": "RenamedGrp"},
+        )
+        assert r_rename_ok.status_code == 200, r_rename_ok.text
+
+
+@pytest.mark.asyncio
+async def test_bulk_remove_ban_unban_without_pacer_waits_past_http_inline_cap_and_merges_state(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "ban_unban_nopacer.db"
+    store = OperationStore(db_path)
+    gate = RateGateStore(db_path)
+    sleeps: list[float] = []
+
+    async def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    # Default HTTP/MCP config: pacer is None, queue still caps inline wait at 10s
+    queue = WorkerQueue(store, max_inline_wait_seconds=10.0, sleep=_sleep)
+
+    class _NoPacerUnbanFwBackend:
+        def __init__(self) -> None:
+            self.banned: list[str] = []
+            self.unbanned: list[str] = []
+            self.unban_attempts = 0
+
+        async def ban_member(self, *, chat_id: int, user: str) -> None:
+            self.banned.append(user)
+
+        async def unban_member(self, *, chat_id: int, user: str) -> None:
+            self.unban_attempts += 1
+            if self.unban_attempts == 1:
+                # Inject a concurrent key into parent_op.result_payload before unban completes
+                op_now = store.find_by_idempotency_key(
+                    "member_bulk_remove:id=op-nopacer-unban"
+                )
+                assert op_now is not None
+                existing = dict(op_now.result_payload or {})
+                merged = sorted(
+                    {*existing.get("banned_pending_unban", []), "other_concurrent_key"}
+                )
+                store.update_operation_result(
+                    op_now.id, {**existing, "banned_pending_unban": merged}
+                )
+                raise FloodWaitError(25.0)
+            self.unbanned.append(user)
+
+    backend = _NoPacerUnbanFwBackend()
+    res, op = await bulk_remove_members(
+        backend=backend,
+        store=store,
+        queue=queue,
+        request=BulkMemberRemoveRequest(
+            telegram_chat_id=-1001,
+            items=(BulkMemberRemoveItem(user="@alice"),),
+            mode="ban_unban",
+            operation_id="op-nopacer-unban",
+        ),
+        pacer=None,
+        rate_gate=gate,
+        account_id="acc_np",
+    )
+    assert op.status is OperationStatus.COMPLETED
+    assert res.removed == 1
+    assert backend.banned == ["@alice"]
+    assert backend.unbanned == ["@alice"]
+    assert sleeps == [30.0]
+
+    # Verify merge behavior directly when parent stays PENDING after one item finishes:
+    # discarding item 1's key preserves an externally added key in banned_pending_unban.
+    class _MergeCheckBackend:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def ban_member(self, *, chat_id: int, user: str) -> None:
+            return None
+
+        async def unban_member(self, *, chat_id: int, user: str) -> None:
+            self.step += 1
+            op_now = store.find_by_idempotency_key(
+                "member_bulk_remove:id=op-merge-check"
+            )
+            assert op_now is not None
+            if self.step == 1:
+                existing = dict(op_now.result_payload or {})
+                merged = sorted(
+                    {*existing.get("banned_pending_unban", []), "external_key"}
+                )
+                store.update_operation_result(
+                    op_now.id, {**existing, "banned_pending_unban": merged}
+                )
+            elif self.step == 2:
+                # Before item 2 finishes, external_key must STILL be preserved!
+                pending = (op_now.result_payload or {}).get("banned_pending_unban") or []
+                assert "external_key" in pending
+                raise ConnectionError("stop item 2 so parent stays needs_review")
+
+    res_m, op_m = await bulk_remove_members(
+        backend=_MergeCheckBackend(),
+        store=store,
+        queue=queue,
+        request=BulkMemberRemoveRequest(
+            telegram_chat_id=-1001,
+            items=(
+                BulkMemberRemoveItem(user="@first"),
+                BulkMemberRemoveItem(user="@second"),
+            ),
+            mode="ban_unban",
+            operation_id="op-merge-check",
+        ),
+        pacer=None,
+        rate_gate=gate,
+        account_id="acc_merge",
+    )
+    assert op_m.status is OperationStatus.NEEDS_REVIEW
+    assert res_m.removed == 1
+    assert res_m.failed == 1
+    assert "external_key" in ((op_m.result_payload or {}).get("banned_pending_unban") or [])

@@ -131,6 +131,7 @@ class TelethonMemberBackend:
         self._account_id = account_id
         self._peer_flood_quarantine_seconds = int(peer_flood_quarantine_seconds)
         self._resolved_user_ids: dict[str, int | None] = {}
+        self._not_found_users: dict[str, str] = {}
 
     def _classify(self, exc: Exception) -> Exception:
         return _classify_rpc_error(
@@ -142,14 +143,18 @@ class TelethonMemberBackend:
     async def resolve_user_id(self, user: str) -> int | None:
         """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id.
 
-        Distinguishes definite "does not exist" errors (re-raised as
-        :class:`ProtectedUserNotFoundError`) from transient/network/RPC errors,
-        which propagate as-is without being cached so fail-closed safety checks
-        can refuse actions during outages while skipping stale/deleted entries.
+        Distinguishes definite username-not-found errors (cached per backend
+        instance and re-raised as :class:`ProtectedUserNotFoundError`) from
+        phone lookup misses, session-cache misses, and transient/network/RPC
+        errors, which propagate uncached so fail-closed safety checks refuse
+        actions when an identity cannot be verified.
         """
-        key = normalize_user_ref(user).value
+        norm = normalize_user_ref(user)
+        key = norm.value
         if key in self._resolved_user_ids:
             return self._resolved_user_ids[key]
+        if key in self._not_found_users:
+            raise ProtectedUserNotFoundError(self._not_found_users[key])
         coerced = coerce_user_ref(user)
         if isinstance(coerced, int):
             self._resolved_user_ids[key] = coerced
@@ -160,10 +165,12 @@ class TelethonMemberBackend:
             mapped = self._classify(exc)
             if isinstance(mapped, (AccountSafetyError, FloodWaitError)):
                 raise mapped from exc
-            if is_definite_user_not_found(exc) or is_definite_user_not_found(mapped):
-                raise ProtectedUserNotFoundError(
-                    str(exc) or type(exc).__name__
-                ) from exc
+            if norm.kind == "username" and (
+                is_definite_user_not_found(exc) or is_definite_user_not_found(mapped)
+            ):
+                reason = str(exc) or type(exc).__name__
+                self._not_found_users[key] = reason
+                raise ProtectedUserNotFoundError(reason) from exc
             raise mapped from exc
         raw_id = getattr(entity, "id", None)
         if raw_id is None:

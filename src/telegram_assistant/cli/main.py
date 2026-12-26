@@ -1391,7 +1391,8 @@ def groups_set_layout(
 
     async def _run() -> dict[str, object]:
         try:
-            _require_cli_not_quarantined(config, dry_run=dry_run)
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             group_backend, folder_backend = await open_backends()
             resolver = None
             if config.telegram.access is not None:
@@ -1410,6 +1411,8 @@ def groups_set_layout(
                 store=store,
                 request=request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1847,7 +1850,8 @@ def groups_rename(
 
     async def _run() -> dict[str, object]:
         try:
-            _require_cli_not_quarantined(config, dry_run=dry_run)
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             group_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -1870,6 +1874,8 @@ def groups_rename(
                 store=store,
                 request=request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
