@@ -3949,16 +3949,24 @@ class WatcherSupervisor:
                         except Exception:
                             handled = False
                     self._detach()
-                    if not handled:
-                        await self._run_db(
-                            self.store.set_status,
-                            settings.role,
-                            None,
-                            "unavailable",
-                            type(exc).__name__,
-                            mode="failover",
-                        )
                     logger.warning("watcher_unavailable", error_type=type(exc).__name__)
+                    if not handled:
+                        try:
+                            await self._run_db(
+                                self.store.set_status,
+                                settings.role,
+                                None,
+                                "unavailable",
+                                type(exc).__name__,
+                                mode="failover",
+                            )
+                        except Exception as status_exc:
+                            logger.warning(
+                                "watcher_status_update_failed",
+                                account_id=selected_for_err,
+                                status_key=settings.role,
+                                error_type=type(status_exc).__name__,
+                            )
                 try:
                     await asyncio.wait_for(
                         self._stop.wait(), timeout=settings.poll_interval_seconds
@@ -4077,21 +4085,29 @@ class WatcherSupervisor:
                             exited_on_quarantine = True
                             return
                         continue
-                    await self._run_db(
-                        self.store.set_status,
-                        status_key,
-                        account_id,
-                        "unavailable",
-                        type(exc).__name__,
-                        health_state=self._health_states.get(account_id, "healthy"),
-                        last_rx_at=self._last_rx_iso.get(account_id),
-                        mode="multi_active",
-                    )
                     logger.warning(
                         "watcher_worker_unavailable",
                         account_id=account_id,
                         error_type=type(exc).__name__,
                     )
+                    try:
+                        await self._run_db(
+                            self.store.set_status,
+                            status_key,
+                            account_id,
+                            "unavailable",
+                            type(exc).__name__,
+                            health_state=self._health_states.get(account_id, "healthy"),
+                            last_rx_at=self._last_rx_iso.get(account_id),
+                            mode="multi_active",
+                        )
+                    except Exception as status_exc:
+                        logger.warning(
+                            "watcher_status_update_failed",
+                            account_id=account_id,
+                            status_key=status_key,
+                            error_type=type(status_exc).__name__,
+                        )
                 try:
                     await asyncio.wait_for(
                         self._stop.wait(), timeout=settings.poll_interval_seconds

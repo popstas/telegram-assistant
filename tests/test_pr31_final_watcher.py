@@ -565,3 +565,91 @@ async def test_consume_account_queue_logs_unexpected_exceptions(
     assert failed_logs[0]["account_id"] == "acc1"
     assert failed_logs[0]["error_type"] == "RuntimeError"
     assert failed_logs[0]["level"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_event"),
+    [
+        ("multi_active", "watcher_worker_unavailable"),
+        ("failover", "watcher_unavailable"),
+    ],
+)
+async def test_supervisor_loop_logs_unavailable_before_set_status_and_survives_db_failure(
+    tmp_path: Path,
+    minimal_config_yaml: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_event: str,
+) -> None:
+    """When set_status fails inside the supervisor/worker error handler,
+    watcher_worker_unavailable / watcher_unavailable must be logged BEFORE
+    set_status, watcher_status_update_failed must be logged, and the loop
+    must stay alive instead of crashing.
+    """
+    overrides: dict[str, Any] = {"mode": mode}
+    if mode == "multi_active":
+        overrides["accounts"] = ["acc1"]
+    config = _make_config(
+        minimal_config_yaml,
+        tmp_path,
+        watcher_overrides=overrides,
+    )
+    client = _FakeTelethonClient()
+    runtime = _FakeRuntime(config, {"acc1": client})
+    supervisor = WatcherSupervisor(config, runtime, tmp_path / f"loop_ro_{mode}.db")
+
+    db_broken = False
+    timeline: list[str] = []
+    status_failure_seen = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    with _capture_json_logs("INFO") as log_buf:
+        await supervisor.start()
+        try:
+            await _wait_until(lambda: len(client.handlers) >= 1)
+            assert supervisor.store is not None
+
+            real_set_status = supervisor.store.set_status
+
+            def _flaky_set_status(*args: Any, **kwargs: Any) -> Any:
+                if not db_broken:
+                    return real_set_status(*args, **kwargs)
+                status = args[2] if len(args) > 2 else kwargs.get("status")
+                if status == "unavailable":
+                    existing = _parse_json_logs(log_buf)
+                    if any(r.get("event") == expected_event for r in existing):
+                        timeline.append("logged_before_set_status")
+                    else:
+                        timeline.append("set_status_before_log")
+                    loop.call_soon_threadsafe(status_failure_seen.set)
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+
+            monkeypatch.setattr(supervisor.store, "set_status", _flaky_set_status)
+            db_broken = True
+
+            await asyncio.wait_for(status_failure_seen.wait(), timeout=3.0)
+            # Give the error branch a tick to log watcher_status_update_failed and continue.
+            await asyncio.sleep(0.05)
+            assert supervisor.is_running is True
+
+            # Once DB recovers, the loop must re-attach and resume running.
+            db_broken = False
+            await _wait_until(lambda: len(client.handlers) >= 1, timeout=3.0)
+        finally:
+            db_broken = False
+            await supervisor.stop()
+
+    assert "logged_before_set_status" in timeline
+    assert "set_status_before_log" not in timeline
+
+    logs = _parse_json_logs(log_buf)
+    unavailable_logs = [r for r in logs if r.get("event") == expected_event]
+    status_failed_logs = [
+        r for r in logs if r.get("event") == "watcher_status_update_failed"
+    ]
+    assert len(unavailable_logs) >= 1
+    assert unavailable_logs[0]["error_type"] == "OperationalError"
+    assert len(status_failed_logs) >= 1
+    assert status_failed_logs[0]["error_type"] == "OperationalError"
+    assert logs.index(unavailable_logs[0]) < logs.index(status_failed_logs[0])
