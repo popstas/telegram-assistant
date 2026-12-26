@@ -211,6 +211,34 @@ def _cli_rate_gate_optional(config: AppConfig):
         return None
 
 
+def _require_cli_not_quarantined(
+    config: AppConfig | None,
+    *,
+    dry_run: bool = False,
+    rate_gate: object | None = None,
+) -> None:
+    """Fail fast with ``AccountSafetyError`` if the selected account is quarantined.
+
+    Checks both the shared DB (``account_id="default"``) and the account-scoped DB
+    via :class:`AccountRegistry` (using ``create=False`` so missing DB files are
+    never created) plus an optional caller-provided ``rate_gate`` store.
+    """
+    if dry_run or config is None:
+        return
+    from telegram_assistant.telegram_client.errors import raise_if_quarantined
+
+    account_id = getattr(config, "account_id", None) or "default"
+    try:
+        db_path = default_database_path(config)
+    except Exception:
+        db_path = None
+    if db_path is not None:
+        registry = AccountRegistry(config, database_path=db_path)
+        raise_if_quarantined(registry, account_id)
+    if rate_gate is not None:
+        raise_if_quarantined(rate_gate, account_id)
+
+
 def _cli_member_pacer(config):
     """Build the member-moderation pacer for a CLI invocation."""
     tg = getattr(config, "telegram", None) if config is not None else None
@@ -1220,6 +1248,8 @@ def groups_create(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             group_backend, folder_backend = await open_backends()
             # Group create is gated by WRITE on the *destination folder*; the
             # authorizer only needs a resolver when the policy has chat rules.
@@ -1232,7 +1262,6 @@ def groups_create(
                 config, resolver=resolver, folder_backend=folder_backend
             )
             pacer = None
-            rate_gate = None
             min_interval = float(
                 getattr(config.telegram, "group_create_min_interval_seconds", 0.0) or 0.0
             )
@@ -1241,15 +1270,7 @@ def groups_create(
             jitter_ratio = float(getattr(config.telegram, "pacing_jitter_ratio", 0.0) or 0.0)
             if min_interval > 0.0 or hourly_limit > 0 or daily_limit > 0:
                 from telegram_assistant.messages import Pacer
-                from telegram_assistant.persistence.rate_gate import RateGateStore
 
-                try:
-                    rate_gate = RateGateStore(
-                        default_database_path(config),
-                        account_id=getattr(config, "account_id", "default"),
-                    )
-                except Exception:
-                    rate_gate = None
                 pacer = Pacer(
                     rate_gate,
                     min_interval_seconds=min_interval,
@@ -1364,6 +1385,7 @@ def groups_set_layout(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             group_backend, folder_backend = await open_backends()
             resolver = None
             if config.telegram.access is not None:
@@ -1512,6 +1534,8 @@ def groups_backfill_admins(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             group_backend, folder_backend = await open_backends()
             member_list_backend = None
             resolver = None
@@ -1529,16 +1553,6 @@ def groups_backfill_admins(
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
             )
-            rate_gate = None
-            try:
-                from telegram_assistant.persistence.rate_gate import RateGateStore
-
-                rate_gate = RateGateStore(
-                    default_database_path(config),
-                    account_id=getattr(config, "account_id", "default"),
-                )
-            except Exception:
-                rate_gate = None
             req = BackfillReserveAdminsRequest(
                 reserve_admins=list(reserve_admin) if reserve_admin else None,
                 chat_ids=list(chat_id) if chat_id else None,
@@ -1554,6 +1568,7 @@ def groups_backfill_admins(
                 member_list_backend=member_list_backend,
                 request=req,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
             )
@@ -1632,6 +1647,8 @@ def groups_backfill_bots(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             group_backend, folder_backend = await open_backends()
             member_list_backend = None
             resolver = None
@@ -1649,16 +1666,6 @@ def groups_backfill_bots(
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
             )
-            rate_gate = None
-            try:
-                from telegram_assistant.persistence.rate_gate import RateGateStore
-
-                rate_gate = RateGateStore(
-                    default_database_path(config),
-                    account_id=getattr(config, "account_id", "default"),
-                )
-            except Exception:
-                rate_gate = None
             req = BackfillReserveBotsRequest(
                 reserve_bots=list(reserve_bot) if reserve_bot else None,
                 chat_ids=list(chat_id) if chat_id else None,
@@ -1675,6 +1682,7 @@ def groups_backfill_bots(
                 member_list_backend=member_list_backend,
                 request=req,
                 authorizer=authorizer,
+                pacer=_cli_member_pacer(config),
                 rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
             )
@@ -1833,6 +1841,7 @@ def groups_rename(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             group_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -2109,6 +2118,8 @@ def topics_create(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -2133,6 +2144,8 @@ def topics_create(
                 request=request,
                 plugins=plugins,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2457,6 +2470,8 @@ def topics_bulk_create(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -2489,6 +2504,8 @@ def topics_bulk_create(
                 request=req,
                 plugins=plugins,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -2709,6 +2726,8 @@ def topics_close(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -2740,6 +2759,8 @@ def topics_close(
                 store=store,
                 request=request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2961,6 +2982,8 @@ def topics_open(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -2992,6 +3015,8 @@ def topics_open(
                 store=store,
                 request=request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -3206,6 +3231,8 @@ def topics_rename(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -3238,6 +3265,8 @@ def topics_rename(
                 store=store,
                 request=request,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -3379,6 +3408,8 @@ def topics_pin(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -3397,6 +3428,8 @@ def topics_pin(
                 pinned=pinned,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:
@@ -3453,6 +3486,8 @@ def topics_delete(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -3471,6 +3506,8 @@ def topics_delete(
                 backend=topic_backend,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:
@@ -3526,6 +3563,8 @@ def topics_toggle_general(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -3543,6 +3582,8 @@ def topics_toggle_general(
                 hidden=hidden,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:
@@ -3602,6 +3643,8 @@ def topics_edit(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             topic_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -3623,6 +3666,8 @@ def topics_edit(
                 hidden=hidden,
                 dry_run=dry_run,
                 authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
         finally:
@@ -3989,6 +4034,8 @@ def members_bulk_add(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -4032,6 +4079,8 @@ def members_bulk_add(
                 config=config.telegram,
                 plugins=build_registry(config),
                 invite_only=invite_only,
+                pacer=_cli_member_pacer(config),
+                rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
                 invite_link=invite_link,
             )
@@ -4366,15 +4415,9 @@ def members_bulk_remove(
 
     async def _run() -> dict[str, object]:
         try:
-            from telegram_assistant.telegram_client.errors import (
-                raise_if_quarantined,
-            )
-
             account_id = getattr(config, "account_id", None) or "default"
             rate_gate = _cli_rate_gate_optional(config)
-            registry = AccountRegistry(config, database_path=default_database_path(config))
-            raise_if_quarantined(registry, account_id)
-            raise_if_quarantined(rate_gate, account_id)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             member_backend, folder_backend = await open_backends()
             if not force and protected:
                 from telegram_assistant.members.service import (
@@ -4677,6 +4720,7 @@ def members_demote(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -4797,6 +4841,7 @@ def members_restrict(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -4897,6 +4942,7 @@ def members_unban(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -4992,6 +5038,7 @@ def members_promote(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -5090,6 +5137,7 @@ def members_set_rank(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             member_backend, folder_backend = await open_backends()
             resolved_chat_id, authorizer = await _cli_resolve_chat_and_authorizer(
                 manager=manager,
@@ -5431,6 +5479,7 @@ def chats_set_ttl(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             ttl_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -5575,6 +5624,7 @@ def chats_edit_about(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -5652,6 +5702,7 @@ def chats_leave(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -5741,6 +5792,7 @@ def chats_settings(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -5852,6 +5904,7 @@ def chats_default_rights(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -5950,6 +6003,7 @@ def chats_archive(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -6118,6 +6172,7 @@ def chats_transfer_ownership(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -6270,6 +6325,7 @@ def chats_set_photo(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -6346,6 +6402,7 @@ def chats_delete_photo(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -6422,6 +6479,7 @@ def chats_delete(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -6499,6 +6557,7 @@ def chats_migrate_to_supergroup(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             manage_backend, folder_backend, resolver = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -7211,6 +7270,8 @@ def messages_send(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             message_backend, topic_backend, folder_backend = await open_backends()
 
             # Build a resolver only when the policy or --entity actually needs
@@ -7240,6 +7301,8 @@ def messages_send(
                     store=store,
                     request=req,
                     authorizer=authorizer,
+                    rate_gate=rate_gate,
+                    account_id=getattr(config, "account_id", None),
                 )
                 payload = result.to_dict()
                 payload["mode"] = "mass"
@@ -7306,6 +7369,8 @@ def messages_send(
                 request=req_single,
                 authorizer=authorizer,
                 downloader=make_url_downloader() if file_urls else None,
+                rate_gate=rate_gate,
+                account_id=getattr(config, "account_id", None),
             )
             payload = result_single.to_dict()
             payload["operation_id"] = op.id
@@ -7944,6 +8009,7 @@ def messages_react(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_target(folder_backend)
             result = await set_message_reaction(
@@ -8218,6 +8284,7 @@ def messages_forward(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             src_id, src_name, tgt_id, tgt_name, authorizer = (
                 await _resolve_target(folder_backend)
@@ -8415,6 +8482,7 @@ def messages_delete(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_target(folder_backend)
             only_session = await authorizer.delete_only_session_messages(
@@ -8614,6 +8682,7 @@ def messages_edit(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_target(folder_backend)
             only_session = await authorizer.edit_only_session_messages(
@@ -8797,6 +8866,7 @@ def messages_pin(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_target(folder_backend)
             result = await pin_message(
@@ -8945,6 +9015,7 @@ def messages_unpin(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_target(folder_backend)
             result = await unpin_message(
@@ -9374,6 +9445,7 @@ def notifications_mute(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_notification_target(
                 manager=manager,
@@ -9516,6 +9588,7 @@ def notifications_unmute(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend = await open_backends()
             tid, name, authorizer = await _resolve_notification_target(
                 manager=manager,
@@ -9874,6 +9947,7 @@ def folders_add_chat(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(_config, dry_run=dry_run)
             from telegram_assistant.access import Authorizer
 
             backend = await open_backend()
@@ -10094,6 +10168,7 @@ def folders_remove_chat(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(_config, dry_run=dry_run)
             from telegram_assistant.access import Authorizer
 
             backend = await open_backend()
@@ -10687,6 +10762,7 @@ def invites_create(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -10898,6 +10974,7 @@ def invites_delete_revoked(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -10955,6 +11032,7 @@ def invites_edit(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -11010,6 +11088,7 @@ def invites_revoke(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -11094,13 +11173,15 @@ def invites_join(
 
     async def _run() -> dict[str, object]:
         try:
+            rate_gate = None if dry_run else _cli_rate_gate_optional(config)
+            _require_cli_not_quarantined(config, dry_run=dry_run, rate_gate=rate_gate)
             invite_backend, _folder_backend, _resolver = await open_backends()
             result = await join_by_invite_link(
                 link,
                 backend=invite_backend,
                 dry_run=dry_run,
                 pacer=_cli_member_pacer(config),
-                rate_gate=_cli_rate_gate_optional(config),
+                rate_gate=rate_gate,
                 account_id=getattr(config, "account_id", None),
             )
             return result if isinstance(result, dict) else result.to_dict()
@@ -11193,6 +11274,7 @@ def _cli_handle_join_request(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -11288,6 +11370,7 @@ def invites_handle_all_requests(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             invite_backend, folder_backend, resolver = await open_backends()
             authorizer = _cli_authorizer(
                 config, resolver=resolver, folder_backend=folder_backend
@@ -11407,6 +11490,7 @@ def contacts_add(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(_config, dry_run=dry_run)
             backend = await open_backend()
             result = await add_contact(
                 user_ref,
@@ -11454,6 +11538,7 @@ def contacts_delete(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(_config, dry_run=dry_run)
             backend = await open_backend()
             result = await delete_contacts(
                 user_refs,
@@ -11581,6 +11666,7 @@ def bots_add(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             bot_backend, folder_backend, resolver, _topic_backend = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id
@@ -11696,6 +11782,7 @@ def bots_bind(
 
     async def _run() -> dict[str, object]:
         try:
+            _require_cli_not_quarantined(config, dry_run=dry_run)
             bot_backend, folder_backend, resolver, topic_backend = await open_backends()
             if entity is not None:
                 resolved_chat_id = (await resolver.resolve(entity)).chat_id

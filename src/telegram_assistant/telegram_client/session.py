@@ -533,7 +533,14 @@ def configure_shared_manager(
 ) -> TelethonSessionManager:
     """Install a process-wide session manager built from ``config``."""
     global _SHARED_MANAGER
-    _SHARED_MANAGER = TelethonSessionManager(config.telegram, client_factory=client_factory)
+    from telegram_assistant.health import default_database_path
+
+    _SHARED_MANAGER = TelethonSessionManager(
+        config.telegram,
+        client_factory=client_factory,
+        account_id=getattr(config, "account_id", None) or "default",
+        database_path=default_database_path(config),
+    )
     return _SHARED_MANAGER
 
 

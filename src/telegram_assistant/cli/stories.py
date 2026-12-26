@@ -115,6 +115,7 @@ def stories_send(
 
     async def _run():
         try:
+            main._require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend, resolver = await open_ctx()
             peer_id = await _resolve_optional_peer(
                 chat_id=chat_id, entity=entity, resolver=resolver
@@ -180,6 +181,7 @@ def stories_delete(
 
     async def _run():
         try:
+            main._require_cli_not_quarantined(config, dry_run=dry_run)
             backend, folder_backend, resolver = await open_ctx()
             peer_id = await _resolve_optional_peer(
                 chat_id=chat_id, entity=entity, resolver=resolver

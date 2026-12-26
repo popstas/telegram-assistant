@@ -27,6 +27,9 @@ dialogs_app = typer.Typer(help="Inspect recent dialogs.")
 def _execute(
     config_path: Path | None,
     operation: Callable[[Any, AppConfig], Awaitable[dict[str, Any]]],
+    *,
+    check_quarantine: bool = False,
+    dry_run: bool = False,
 ) -> None:
     from telegram_assistant.cli import main
 
@@ -35,6 +38,8 @@ def _execute(
 
     async def run():
         try:
+            if check_quarantine:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
             client = await manager.get_client()
             if not await client.is_user_authorized():
                 raise RuntimeError(
@@ -49,6 +54,7 @@ def _execute(
     except typer.Exit:
         raise
     except Exception as exc:
+        main._raise_for_access_or_entity_error(exc)
         error_name = type(exc).__name__
         reasons = {
             "UsernameOccupiedError": "Username is already occupied.",
@@ -90,7 +96,7 @@ def profile_set_username(
     async def operation(client: Any, config: AppConfig) -> dict[str, Any]:
         return await set_username(client, username, dry_run=dry_run)
 
-    _execute(config_path, operation)
+    _execute(config_path, operation, check_quarantine=True, dry_run=dry_run)
 
 
 @profile_app.command("update")
@@ -112,7 +118,7 @@ def profile_update(
             dry_run=dry_run,
         )
 
-    _execute(config_path, operation)
+    _execute(config_path, operation, check_quarantine=True, dry_run=dry_run)
 
 
 @profile_app.command("set-photo")
@@ -134,7 +140,7 @@ def profile_set_photo(
             dry_run=dry_run,
         )
 
-    _execute(config_path, operation)
+    _execute(config_path, operation, check_quarantine=True, dry_run=dry_run)
 
 
 @profile_app.command("delete-photo")
@@ -152,7 +158,7 @@ def profile_delete_photo(
             dry_run=dry_run,
         )
 
-    _execute(config_path, operation)
+    _execute(config_path, operation, check_quarantine=True, dry_run=dry_run)
 
 
 @dialogs_app.command("recent")

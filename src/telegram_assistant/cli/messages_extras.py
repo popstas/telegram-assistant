@@ -254,6 +254,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, _ = await _resolve_chat_and_topic(
                     chat_id=chat_id,
@@ -322,6 +323,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, target_topic_id = await _resolve_chat_and_topic(
                     chat_id=chat_id,
@@ -406,6 +408,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, target_topic_id = await _resolve_chat_and_topic(
                     chat_id=chat_id,
@@ -500,6 +503,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, target_topic_id = await _resolve_chat_and_topic(
                     chat_id=chat_id,
@@ -587,6 +591,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, target_topic_id = await _resolve_chat_and_topic(
                     chat_id=chat_id,
@@ -672,6 +677,7 @@ def register_message_extras_commands(messages_app: typer.Typer) -> None:
 
         async def _run():
             try:
+                main._require_cli_not_quarantined(config, dry_run=dry_run)
                 backend, folder_backend, topic_backend, resolver = await open_ctx()
                 target_chat_id, target_topic_id = await _resolve_chat_and_topic(
                     chat_id=chat_id,
