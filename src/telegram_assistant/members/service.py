@@ -354,19 +354,23 @@ async def _run_paced(
     op: Callable[[], Awaitable[Any]],
     *,
     consume_budget: bool = True,
+    enforce_inline_wait: bool = True,
 ) -> Any:
     """Run ``op`` through ``pacer`` when present, supporting legacy fakes."""
     if pacer is None:
         return await op()
-    if consume_budget:
+    if consume_budget and enforce_inline_wait:
         return await pacer.run(key, op)
     params = inspect.signature(pacer.run).parameters
     accepts_varkw = any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
-    if accepts_varkw or "consume_budget" in params:
-        return await pacer.run(key, op, consume_budget=False)
-    return await pacer.run(key, op)
+    kwargs: dict[str, Any] = {}
+    if not consume_budget and (accepts_varkw or "consume_budget" in params):
+        kwargs["consume_budget"] = False
+    if not enforce_inline_wait and (accepts_varkw or "enforce_inline_wait" in params):
+        kwargs["enforce_inline_wait"] = False
+    return await pacer.run(key, op, **kwargs)
 
 
 def _mark_aborted_item_needs_review(
@@ -1506,6 +1510,31 @@ async def bulk_remove_members(
         if it.status is OperationStatus.COMPLETED
     }
 
+    existing_payload = (
+        dict(parent_op.result_payload)
+        if isinstance(parent_op.result_payload, dict)
+        else {}
+    )
+    banned_pending_unban: set[str] = {
+        str(k)
+        for k in (existing_payload.get("banned_pending_unban") or ())
+        if k
+    }
+
+    def _persist_banned_pending_unban() -> None:
+        if not hasattr(store, "update_operation_result"):
+            return
+        store.update_operation_result(
+            parent_op.id,
+            {
+                **existing_payload,
+                "telegram_chat_id": request.telegram_chat_id,
+                "mode": request.mode,
+                "operation_id": parent_op.id,
+                "banned_pending_unban": sorted(banned_pending_unban),
+            },
+        )
+
     effective_delay = float(step_delay_seconds)
     effective_jitter = float(jitter_ratio)
     pacing_key = f"member_remove:{account_id or 'default'}"
@@ -1522,27 +1551,35 @@ async def bulk_remove_members(
         user_ref = str(payload["user"])
         mode = str(payload.get("mode") or "ban_unban")
 
-        async def _do_ban() -> None:
-            await backend.ban_member(chat_id=chat_id, user=user_ref)
+        already_banned_pending_unban = (
+            mode == "ban_unban" and spec.idempotency_key in banned_pending_unban
+        )
+        if not already_banned_pending_unban:
+            async def _do_ban() -> None:
+                await backend.ban_member(chat_id=chat_id, user=user_ref)
 
-        try:
-            if pacer is not None:
-                await pacer.run(pacing_key, _do_ban)
-            else:
-                await _do_ban()
-        except AccountSafetyError as exc:
-            raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
-        except BudgetExceededError as exc:
-            raise _BudgetAbortSignal(exc, spec.idempotency_key) from exc
-        except MemberNotPresentError as exc:
-            return {
-                "status": "not_present",
-                "user": user_ref,
-                "raw_user": payload.get("raw_user"),
-                "user_kind": payload.get("user_kind"),
-                "mode": mode,
-                "error_reason": str(exc),
-            }
+            try:
+                if pacer is not None:
+                    await pacer.run(pacing_key, _do_ban)
+                else:
+                    await _do_ban()
+            except AccountSafetyError as exc:
+                raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
+            except BudgetExceededError as exc:
+                raise _BudgetAbortSignal(exc, spec.idempotency_key) from exc
+            except MemberNotPresentError as exc:
+                return {
+                    "status": "not_present",
+                    "user": user_ref,
+                    "raw_user": payload.get("raw_user"),
+                    "user_kind": payload.get("user_kind"),
+                    "mode": mode,
+                    "error_reason": str(exc),
+                }
+
+            if mode == "ban_unban":
+                banned_pending_unban.add(spec.idempotency_key)
+                _persist_banned_pending_unban()
 
         if mode == "ban_unban":
             unban_pacing_key = f"member_mod:{account_id or 'default'}"
@@ -1556,6 +1593,7 @@ async def bulk_remove_members(
                     unban_pacing_key,
                     _do_unban,
                     consume_budget=False,
+                    enforce_inline_wait=False,
                 )
             except AccountSafetyError as exc:
                 raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
@@ -1570,15 +1608,15 @@ async def bulk_remove_members(
                 # no-op rather than a failure.
                 pass
             except Exception as exc:
-                # Ban already happened. Surface the unban failure with context
-                # so the per-item failure record shows the user is on the chat
-                # blacklist and needs operator follow-up. Retry will re-attempt
-                # ban (likely MemberNotPresentError → short-circuit, leaving
-                # the unban undone), so flagging it explicitly here is the
-                # honest signal.
+                # Ban already happened and is recorded in banned_pending_unban so
+                # a retry skips ban_member and completes unban_member directly.
                 raise RuntimeError(
-                    f"user banned but unban failed: {exc}"
+                    f"user banned but unban failed (pending unban): {exc}"
                 ) from exc
+
+            if spec.idempotency_key in banned_pending_unban:
+                banned_pending_unban.discard(spec.idempotency_key)
+                _persist_banned_pending_unban()
 
         return {
             "status": "removed",
@@ -2014,6 +2052,71 @@ class ProtectedAccountError(ValueError):
     """Raised when a moderation action targets a protected account without ``force=True``."""
 
 
+class ProtectedUserNotFoundError(LookupError):
+    """Raised when a user/username reference definitely does not exist on Telegram."""
+
+
+_NOT_FOUND_USER_RPC_ERRORS = frozenset(
+    {
+        "UsernameNotOccupiedError",
+        "UsernameInvalidError",
+        "UserIdInvalidError",
+        "PeerIdInvalidError",
+    }
+)
+_NOT_FOUND_USER_RPC_CODES = frozenset(
+    {
+        "USERNAME_NOT_OCCUPIED",
+        "USERNAME_INVALID",
+        "USER_ID_INVALID",
+        "PEER_ID_INVALID",
+    }
+)
+
+
+def is_definite_user_not_found(exc: BaseException) -> bool:
+    """Return ``True`` only when ``exc`` indicates a user/username definitely does not exist.
+
+    Transient network/RPC failures (``ConnectionError``, ``TimeoutError``,
+    ``OSError``, generic ``RPCError``) must return ``False`` so protected-member
+    checks fail closed on outages while skipping stale/deleted entries.
+    """
+    if isinstance(exc, ProtectedUserNotFoundError):
+        return True
+    if isinstance(exc, (AccountSafetyError, FloodWaitError)):
+        return False
+
+    def _matches_rpc(err: BaseException) -> bool:
+        if type(err).__name__ in _NOT_FOUND_USER_RPC_ERRORS:
+            return True
+        rpc_msg = getattr(err, "message", None)
+        if (
+            isinstance(rpc_msg, str)
+            and rpc_msg.strip().upper() in _NOT_FOUND_USER_RPC_CODES
+        ):
+            return True
+        return False
+
+    if _matches_rpc(exc):
+        return True
+    cause = exc.__cause__
+    if cause is not None and _matches_rpc(cause):
+        return True
+
+    if isinstance(exc, ValueError):
+        msg = str(exc)
+        if "No user has " in msg and " as username" in msg:
+            return True
+        if msg.startswith("Cannot find any entity corresponding to "):
+            return True
+        if msg.startswith("Could not find the input entity for "):
+            return True
+        upper = msg.upper()
+        if any(code in upper for code in _NOT_FOUND_USER_RPC_CODES):
+            return True
+    return False
+
+
 async def _resolve_uid_for_protection(
     normalized: NormalizedMember,
     backend: Any | None,
@@ -2079,25 +2182,43 @@ async def check_protected_member(
             target_unverified_reason = str(exc) or type(exc).__name__
 
         if target_uid is not None:
-            protected_uids: set[int] = set()
-            for norm_entry in protected_norm:
+            numeric_entries = [e for e in protected_norm if e.kind == "user_id"]
+            resolvable_entries = [e for e in protected_norm if e.kind != "user_id"]
+
+            for norm_entry in numeric_entries:
                 try:
-                    uid = await _resolve_uid_for_protection(norm_entry, backend)
-                except (AccountSafetyError, FloodWaitError):
-                    raise
-                except Exception as exc:
-                    unverified_entries.append(
-                        (norm_entry.value, str(exc) or type(exc).__name__)
-                    )
+                    if int(norm_entry.value) == target_uid:
+                        matched = True
+                        break
+                except ValueError:
                     continue
-                if uid is None:
-                    unverified_entries.append(
-                        (norm_entry.value, "could not resolve numeric user id")
-                    )
-                    continue
-                protected_uids.add(uid)
-            if target_uid in protected_uids:
-                matched = True
+
+            if not matched:
+                for norm_entry in resolvable_entries:
+                    try:
+                        uid = await _resolve_uid_for_protection(norm_entry, backend)
+                    except (AccountSafetyError, FloodWaitError):
+                        raise
+                    except Exception as exc:
+                        if is_definite_user_not_found(exc):
+                            logger.warning(
+                                "protected_member_entry_not_found entry=%s reason=%s",
+                                norm_entry.value,
+                                str(exc) or type(exc).__name__,
+                            )
+                            continue
+                        unverified_entries.append(
+                            (norm_entry.value, str(exc) or type(exc).__name__)
+                        )
+                        continue
+                    if uid is None:
+                        unverified_entries.append(
+                            (norm_entry.value, "could not resolve numeric user id")
+                        )
+                        continue
+                    if uid == target_uid:
+                        matched = True
+                        break
 
     if matched:
         if dry_run:

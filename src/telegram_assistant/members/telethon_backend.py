@@ -23,11 +23,14 @@ from telegram_assistant.members.service import (
     MemberAlreadyPresentError,
     MemberNotPresentError,
     MemberPrivacyError,
+    ProtectedUserNotFoundError,
     coerce_user_ref,
+    is_definite_user_not_found,
     normalize_user_ref,
 )
 from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
     classify_account_safety_error,
     translate_rpc_error,
 )
@@ -139,9 +142,10 @@ class TelethonMemberBackend:
     async def resolve_user_id(self, user: str) -> int | None:
         """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id.
 
-        Propagates resolution errors instead of caching or returning ``None`` so
-        fail-closed safety checks (such as protected-member verification) can
-        refuse actions when an identity cannot be confirmed.
+        Distinguishes definite "does not exist" errors (re-raised as
+        :class:`ProtectedUserNotFoundError`) from transient/network/RPC errors,
+        which propagate as-is without being cached so fail-closed safety checks
+        can refuse actions during outages while skipping stale/deleted entries.
         """
         key = normalize_user_ref(user).value
         if key in self._resolved_user_ids:
@@ -154,6 +158,12 @@ class TelethonMemberBackend:
             entity = await self._client.get_entity(coerced)
         except Exception as exc:
             mapped = self._classify(exc)
+            if isinstance(mapped, (AccountSafetyError, FloodWaitError)):
+                raise mapped from exc
+            if is_definite_user_not_found(exc) or is_definite_user_not_found(mapped):
+                raise ProtectedUserNotFoundError(
+                    str(exc) or type(exc).__name__
+                ) from exc
             raise mapped from exc
         raw_id = getattr(entity, "id", None)
         if raw_id is None:

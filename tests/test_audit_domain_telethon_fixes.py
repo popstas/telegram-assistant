@@ -535,8 +535,9 @@ async def test_bulk_remove_unban_propagates_flood_wait_and_uses_pacer(
     )
     assert op.status is OperationStatus.COMPLETED
     assert res.removed == 1
+    assert backend.ban_calls == 1
     assert backend.unban_calls == 2
-    assert len(pacer.keys) == 4  # 2x ban_member + 2x unban_member
+    assert pacer.keys == ["member_remove:acc1", "member_mod:acc1", "member_mod:acc1"]
 
     # BudgetExceededError on unban_member aborts cleanly
     class _BudgetUnbanBackend:

@@ -686,6 +686,16 @@ def collect_sibling_protected_accounts(
         except ValueError:
             pass
 
+    def _add_uid(raw_uid: Any) -> None:
+        if raw_uid is None or isinstance(raw_uid, bool):
+            return
+        try:
+            uid_int = int(raw_uid)
+        except (TypeError, ValueError):
+            return
+        if uid_int > 0:
+            _add_ref(str(uid_int))
+
     profiles: list[Any] = [config.telegram, *config.accounts.values()]
     for profile in profiles:
         if isinstance(profile, dict):
@@ -698,10 +708,9 @@ def collect_sibling_protected_accounts(
             uid = getattr(profile, "user_id", None)
             r_admins = getattr(profile, "reserve_admins", ()) or ()
             r_members = getattr(profile, "reserve_members", ()) or ()
+        _add_uid(uid)
         if isinstance(uname, str) and uname.strip():
             _add_ref(f"@{uname.strip().lstrip('@')}")
-        if uid is not None and not isinstance(uid, bool):
-            _add_ref(str(int(uid)))
         for entry in r_admins:
             _add_ref(entry)
         for entry in r_members:
@@ -718,10 +727,9 @@ def collect_sibling_protected_accounts(
             for row in store.list_account_identities():
                 uname = row.get("username")
                 uid = row.get("user_id")
+                _add_uid(uid)
                 if isinstance(uname, str) and uname.strip():
                     _add_ref(f"@{uname.strip().lstrip('@')}")
-                if uid is not None and not isinstance(uid, bool):
-                    _add_ref(str(int(uid)))
         except (OSError, sqlite3.Error):
             pass
 

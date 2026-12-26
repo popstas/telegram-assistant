@@ -1075,10 +1075,30 @@ async def send_message(
             side_effect_started = True
             primary_id, all_ids = _normalize_message_ids(raw_id)
         except AccountSafetyError as exc:
-            store.mark_needs_review(
-                operation_id,
-                f"account safety error ({exc.code}) during message send: {exc}",
-            )
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"account safety error ({exc.code}) after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+            elif not side_effect_started:
+                if hasattr(store, "delete_operation"):
+                    store.delete_operation(operation_id)
+            else:
+                store.mark_needs_review(
+                    operation_id,
+                    f"account safety error ({exc.code}) during message send: {exc}",
+                )
             await _record_safety_incident(
                 exc,
                 rate_gate=rate_gate,
@@ -1123,6 +1143,16 @@ async def send_message(
             # unreadable — so the message may already be delivered. `failed`
             # would claim nothing happened and invite a duplicate re-send, so
             # quarantine it for an operator to check the chat first.
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids and hasattr(store, "update_operation_result"):
+                store.update_operation_result(
+                    operation_id,
+                    {
+                        "telegram_chat_id": request.telegram_chat_id,
+                        "telegram_message_ids": list(partial_sent_ids),
+                        "partial": True,
+                    },
+                )
             store.mark_needs_review(
                 operation_id, f"unconfirmed message send: {exc}"
             )
@@ -1137,6 +1167,26 @@ async def send_message(
             store.delete_operation(operation_id)
             raise
         except Exception as exc:
+            # If earlier album chunks were already delivered before this error,
+            # persist their message IDs and quarantine as needs_review so retry
+            # will not duplicate the already-sent chunks.
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"error after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+                raise MessageSendNeedsReview(str(exc)) from exc
             # Includes MediaConversionError (ffmpeg present but a .gif fails to
             # convert — corrupt input or the 120s timeout): deliberately
             # `failed`, not `needs_review`/dropped, because nothing reached

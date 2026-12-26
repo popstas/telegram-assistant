@@ -169,13 +169,16 @@ class Pacer:
         op: Callable[[], Awaitable[T]],
         *,
         consume_budget: bool = True,
+        enforce_inline_wait: bool = True,
     ) -> T:
         """Pace, enforce budgets, run ``op``, and retry through FLOOD_WAIT pauses.
 
         Pass ``consume_budget=False`` for paired follow-up actions (such as the
         unban half of a ``ban_unban`` removal) that must still respect slot
         pacing and FLOOD_WAIT handling without being blocked by or consuming
-        hourly/daily quota.
+        hourly/daily quota. Pass ``enforce_inline_wait=False`` when such a
+        follow-up action should wait through waits up to ``max_flood_wait_seconds``
+        even when ``max_inline_wait_seconds`` is configured on the pacer.
         """
         # Non-consuming pre-check prevents advancing the pacing gate when the
         # quota is already exhausted, while waiting for the slot BEFORE
@@ -185,6 +188,9 @@ class Pacer:
         attempts = 0
         budget_consumed = False
         inline_waited = 0.0
+        effective_max_inline = (
+            self._max_inline_wait if enforce_inline_wait else None
+        )
         while True:
             # Re-taken on *every* attempt, not just the first. The retry sleep
             # below backs this caller off, and `block_until` tells the others to
@@ -195,14 +201,15 @@ class Pacer:
             # prevent, on the one chat Telegram just flood-waited. Reserving
             # again makes the retry queue behind whoever booked in the meantime.
             remaining_inline = (
-                max(self._max_inline_wait - inline_waited, 0.0)
-                if self._max_inline_wait is not None
+                max(effective_max_inline - inline_waited, 0.0)
+                if effective_max_inline is not None
                 else None
             )
             slot_wait = await self._wait_for_slot(
                 key,
                 attempts=attempts,
                 remaining_inline_wait=remaining_inline,
+                enforce_inline_wait=enforce_inline_wait,
             )
             inline_waited += slot_wait
             if consume_budget and not budget_consumed:
@@ -231,9 +238,9 @@ class Pacer:
                             "rate_gate_block_until_failed", key=key, error=str(gate_exc)
                         )
                 exceeds_inline = False
-                if self._max_inline_wait is not None:
-                    remaining_budget = max(self._max_inline_wait - inline_waited, 0.0)
-                    if pause > self._max_inline_wait + 1e-9 or pause > remaining_budget + 1e-9:
+                if effective_max_inline is not None:
+                    remaining_budget = max(effective_max_inline - inline_waited, 0.0)
+                    if pause > effective_max_inline + 1e-9 or pause > remaining_budget + 1e-9:
                         exceeds_inline = True
                 if (
                     attempts >= self._max_retries
@@ -292,6 +299,7 @@ class Pacer:
         *,
         attempts: int = 0,
         remaining_inline_wait: float | None = None,
+        enforce_inline_wait: bool = True,
     ) -> float:
         if self._gate is None or self._min_interval <= 0:
             return 0.0
@@ -302,11 +310,14 @@ class Pacer:
         # min-interval wait would otherwise exceed the cap, so every paced call
         # would fail with a flood-wait error Telegram never sent.
         cap = max(self._max_wait, interval, self._min_interval)
-        effective_inline_cap = (
-            remaining_inline_wait
-            if remaining_inline_wait is not None
-            else self._max_inline_wait
-        )
+        if not enforce_inline_wait:
+            effective_inline_cap = None
+        else:
+            effective_inline_cap = (
+                remaining_inline_wait
+                if remaining_inline_wait is not None
+                else self._max_inline_wait
+            )
         reserve_cap = (
             min(cap, effective_inline_cap)
             if effective_inline_cap is not None

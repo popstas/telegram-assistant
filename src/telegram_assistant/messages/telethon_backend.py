@@ -31,7 +31,6 @@ from telegram_assistant.telegram_client.errors import (
     classify_account_safety_error,
     translate_rpc_error,
 )
-from telegram_assistant.worker.queue import FloodWaitError
 
 _log = get_logger(__name__)
 
@@ -180,6 +179,22 @@ class TelethonMessageReadBackend:
         except Exception as exc:
             raise translate_rpc_error(exc) from exc
         return out
+
+
+def _attach_partial_sent_ids(
+    exc: BaseException, partial_sent_ids: list[int]
+) -> BaseException:
+    """Attach ``partial_sent_ids`` onto ``exc``, wrapping only if attributes are read-only."""
+    ids = list(partial_sent_ids)
+    if not ids:
+        return exc
+    try:
+        exc.partial_sent_ids = ids  # type: ignore[attr-defined]
+        return exc
+    except (AttributeError, TypeError):
+        wrapped = RuntimeError(str(exc) or type(exc).__name__)
+        wrapped.partial_sent_ids = ids  # type: ignore[attr-defined]
+        return wrapped
 
 
 def _message_id(sent: Any) -> int:
@@ -717,8 +732,10 @@ class TelethonMessageBackend:
                                 all_sent_ids.append(chunk_ids)
                     except Exception as exc:
                         translated = translate_rpc_error(exc)
-                        if all_sent_ids and isinstance(translated, FloodWaitError):
-                            translated.partial_sent_ids = list(all_sent_ids)  # type: ignore[attr-defined]
+                        if all_sent_ids:
+                            translated = _attach_partial_sent_ids(
+                                translated, all_sent_ids
+                            )
                         if translated is not exc:
                             raise translated from exc
                         raise
@@ -750,7 +767,13 @@ class TelethonMessageBackend:
                     lambda target: self._client.send_message(target, text, **kwargs),
                 )
         except Exception as exc:
-            raise translate_rpc_error(exc) from exc
+            translated = translate_rpc_error(exc)
+            partial_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_ids and not getattr(translated, "partial_sent_ids", None):
+                translated = _attach_partial_sent_ids(translated, list(partial_ids))
+            if translated is not exc:
+                raise translated from exc
+            raise
         finally:
             for tmp in temp_paths:
                 tmp.unlink(missing_ok=True)
@@ -1010,8 +1033,8 @@ class TelethonMessageBackend:
                 )
         except Exception as exc:
             translated = translate_rpc_error(exc)
-            if all_sent_ids and isinstance(translated, FloodWaitError):
-                translated.partial_sent_ids = list(all_sent_ids)  # type: ignore[attr-defined]
+            if all_sent_ids:
+                translated = _attach_partial_sent_ids(translated, all_sent_ids)
             if translated is not exc:
                 raise translated from exc
             raise

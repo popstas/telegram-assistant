@@ -302,7 +302,8 @@ async def test_topics_and_messages_record_quarantine_on_safety_error_and_http_tr
         )
         assert r_unauth.status_code == 401
 
-        # 4. Clear quarantine, then verify POST /telegram/messages records quarantine + needs_review
+        # 4. Clear quarantine, then verify POST /telegram/messages records quarantine
+        #    and deletes the pre-side-effect pending row so retry after quarantine works.
         gate.clear_quarantine("default")
         r_msg = await client.post(
             "/telegram/messages",
@@ -314,8 +315,7 @@ async def test_topics_and_messages_record_quarantine_on_safety_error_and_http_tr
         op = app.state.operation_store.find_by_idempotency_key(
             "message_send:chat=-1001:topic=-:id=msg-pf-1"
         )
-        assert op is not None
-        assert op.status is OperationStatus.NEEDS_REVIEW
+        assert op is None
 
 
 @pytest.mark.asyncio

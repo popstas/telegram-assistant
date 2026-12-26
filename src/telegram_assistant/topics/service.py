@@ -570,15 +570,19 @@ async def create_topic(
             on_topic_created=_on_topic_created,
         )
     except AccountSafetyError as exc:
-        topic_suffix = (
-            f" (topic_id={created_topic_id})"
-            if created_topic_id is not None
-            else ""
-        )
-        store.mark_needs_review(
-            operation_id,
-            f"account safety error ({exc.code}) during topic create{topic_suffix}: {exc}",
-        )
+        if not side_effect_started:
+            if hasattr(store, "delete_operation"):
+                store.delete_operation(operation_id)
+        else:
+            topic_suffix = (
+                f" (topic_id={created_topic_id})"
+                if created_topic_id is not None
+                else ""
+            )
+            store.mark_needs_review(
+                operation_id,
+                f"account safety error ({exc.code}) during topic create{topic_suffix}: {exc}",
+            )
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,
@@ -1185,10 +1189,8 @@ async def close_topic(
             topic_id=request.telegram_topic_id,
         )
     except AccountSafetyError as exc:
-        store.mark_needs_review(
-            operation_id,
-            f"account safety error ({exc.code}) during topic close: {exc}",
-        )
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,
@@ -1264,10 +1266,8 @@ async def open_topic(
             topic_id=request.telegram_topic_id,
         )
     except AccountSafetyError as exc:
-        store.mark_needs_review(
-            operation_id,
-            f"account safety error ({exc.code}) during topic open: {exc}",
-        )
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,
@@ -1423,10 +1423,8 @@ async def rename_topic(
             title=request.new_title.strip(),
         )
     except AccountSafetyError as exc:
-        store.mark_needs_review(
-            operation_id,
-            f"account safety error ({exc.code}) during topic rename: {exc}",
-        )
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,

@@ -1245,15 +1245,19 @@ async def create_group(
         raise
     except AccountSafetyError as exc:
         created_chat_id = side_effect_state.get("chat_id")
-        chat_suffix = (
-            f" (chat_id={created_chat_id})"
-            if created_chat_id is not None
-            else ""
-        )
-        store.mark_needs_review(
-            operation_id,
-            f"account safety error ({exc.code}) during group create{chat_suffix}: {exc}",
-        )
+        if not side_effect_state["started"]:
+            if hasattr(store, "delete_operation"):
+                store.delete_operation(operation_id)
+        else:
+            chat_suffix = (
+                f" (chat_id={created_chat_id})"
+                if created_chat_id is not None
+                else ""
+            )
+            store.mark_needs_review(
+                operation_id,
+                f"account safety error ({exc.code}) during group create{chat_suffix}: {exc}",
+            )
         await _record_safety_incident(
             exc,
             rate_gate=rate_gate,
