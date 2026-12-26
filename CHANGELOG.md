@@ -1,75 +1,47 @@
 # Changelog
 
 
-## Unreleased
+## v1.0.0 - 2026-12-15
 
 ### Features
 
-- config: Expose telegram.http_max_inline_wait_seconds for HTTP pacer 429 cutoff
-- Add voice/video notes, send options, polls/locations/contacts/stickers/transcribe/scheduled/mark-read, profile editing, and stories
-- groups,chats,members,bots: Add basic_group fallbacks, migrate-to-supergroup, layer 228 flags, member ranks, and channel settings
+- accounts: Add concurrent multi-account runtime (`--account` / `X-Telegram-Account` / `account_id`), local management (`accounts list|add|enable|disable|remove|set-default|assign-role|unassign-role`), and offline staged imports (`telethon`, `pyrogram`, `tdata`, `auth-key`)
+- roles: Add ordered role pools (`--role` / `X-Telegram-Role` / `role`) with failover, sticky write assignment, and snapshot-hashed bulk idempotency
+- profile: Add `profile get`, `profile set-username`, `profile update` (`first_name`/`last_name`/`about`), `profile set-photo` (photo/video avatar), `profile delete-photo`, `dialogs recent`, and `stories` (`list|send|delete`) across CLI, HTTP, and MCP
+- safety: Add `telegram.invite_only`, `add_admins=True` for `reserve_admins`, `groups backfill-admins`, `missing_invitees` detection, jittered pacing and hourly/daily budgets, `AccountSafetyError` quarantine, interprocess `<session>.lock`, passive multi-account `/health`, and delayed Planfix cleanup
+- domains: Add `bots` (`add`, `bind`), `groups backfill-bots`, `members promote` (19 granular `ChatAdminRights`), `members set-rank`, `invites` (`primary`, `create`, `list --admin/--all-admins`, `importers`, `edit`, `revoke`, `delete-revoked`, `check`, `join`, `requests`, `approve`/`decline`, `handle-all-requests`), `contacts` (`@username`/user ID only), `topics` (`list|edit|pin|delete|toggle-general`), `chats` (`edit-about|leave|settings` with `participants_hidden`/`antispam`/`join_to_send`/`join_request`/`forum_enabled`/`view_forum_as_messages`/`signatures_enabled`/`profiles_enabled`/`discussion_group`/`unlink_discussion_group`|`default-rights` with 22 flags|`archive`|`admin-log`|`set-ttl`|`transfer-ownership`|`future-creator`|`set-photo`|`delete-photo`|`delete`|`migrate-to-supergroup`), `messages` (`send` options `--voice`/`--video-note`/`--parse-mode`/`--silent`/`--no-link-preview`/`--force-document`/`--spoiler`/`--invert-media`, plus `transcribe`, `scheduled-list`, `scheduled-delete`, `mark-read`, `send-poll`, `send-location`, `send-contact`, `send-sticker`), basic-group (`InputPeerChat`) fallbacks for `members`, `bots`, and `groups rename`, optional `admin_rights`/`banned_rights`/`rank` on `members list`, HTTP/MCP `folders unread`, and `members demote|restrict|unban` (22 restriction flags) with protected-account guards (94 MCP tools total)
+- watcher: Add zero-spam continuous event collector (`failover` and `multi_active`), `events.Raw` pipeline, `silence_probe_seconds`, SQLite v2 + FTS5 + `watcher ack`, SSE `/watcher/stream`, transactional HMAC webhook outbox, offline CLI `watcher events`, and MCP watcher tools
 
 ### Bug Fixes
 
-- cli: Skip pacer creation during groups backfill --dry-run
-- folders,chats: Guard multi-dash numeric refs and update HTTP 429 group tests
-- members: Wire protected-account guard and --force into CLI and MCP promote
-- cli: Enforce dual-scope quarantine checks and wire rate_gate/pacer across mutating commands
-- ops,pacing: Resolve sibling FloodWait, pacing, entity, auth, and album bugs
-- downloads: Reject explicit port 0 and normalize IDNA pinned_ips keys
-- watcher: Guard shared failover status on stale errors and shut down DB executor before disconnect
-- http,entities: Wire max_inline_wait into pin pacer and guard None entity id
-- security-api: Gate HTTP self stories, block file_url SSRF, redact 2FA validation errors, and forbid unknown MCP restrict flags
-- watcher: Serialize per-account updates on dedicated DB executor and drain on shutdown
-- auth,cli: Persist identities, guard quarantines, quote YAML 1.1, pace bulk-remove, and configure session lock timeout
-- pacing,ops,entities,members: Resolve PR #31 review round 2 issues
-- bots: Translate BOT_ACCESS_RESTRICTED and UserIdInvalidError to structured 403/400 errors
-- Resolve uncached bare chat IDs, invite importer 500, empty folder error, and pacer 429 wording
-- pr31: Resolve 7 cross-module regressions, safe template defaults, and README
-- cli: Protect sibling technical accounts in member moderation commands
-- guards,restrict: Enforce PR #31 safety guards and restrict_* surface names
-- pr31: Inline wait cap, flood threshold, bg cleanup, identity cache, and ruamel yaml
-- integration: Wire authenticated /accounts/health, MCP rate_gate, and CLI bulk-remove UID guard
-- security,telethon: Harden media inputs, member guards, pacing, and TL calls
-- watcher: Resolve all 12 PR #31 Part 3 watcher reliability and concurrency issues
-- Enforce quarantine, safe group/bot defaults, role probe, and CLI safety fixes
-- accounts: Use AsyncFileLock for concurrent add_account and refresh PR docs
-- Resolve domain, Telethon, HTTP/MCP/CLI, multi-account, and watcher bugs; upgrade Python 3.12 deps
+- security & reliability: Enforce `AccessLevel.DELETE` on `chats delete` and `AccessLevel.WRITE` on `discussion_group` target in `chats settings`, redact raw group-creation request bodies in HTTP logs, prevent `FileLock` deadlock on concurrent async `add_account` calls via `AsyncFileLock`, preserve existing `default_banned_rights` on `groups create`, default Layer 152+ granular restriction flags to `None`, guard Telethon rights constructor kwargs, route bulk member/topic safety aborts through pacing and quarantine, fix Telethon `Frozen*Error` / `SlowModeWaitError` / `FloodPremiumWaitError` classification, fix `topics list` cursor pagination, fix basic-group (`InputPeerChat`) edge cases, fix HTTP/MCP/CLI error status mapping and `SessionLockError` failover, and harden watcher reconnect, FTS5/prune batching, SSE drain, and webhook outbox retry handling
+
+### Dependencies
+
+- Upgrade Python 3.12+ dependencies (`telethon>=1.46,<2.0`, `filelock>=4.3,<5`, `structlog>=24.1,<27.0`, `python-socks[asyncio]>=2.4,<4.0`, `pytest>=8.0,<10.0`, `pytest-asyncio>=0.23,<2.0`)
 
 ### Documentation
 
-- skill: Document single-account default and --role/--request-id selectors
+- Add `docs/accounts.md`, `docs/config.safe-2account.example.yml`, and `docs/config.safe-multiaccount.example.yml`
+- Update `README.md`, `CLAUDE.md`, `skills/telegram-assistant/SKILL.md`, and `skills/telegram-assistant/references/*.md` (16 reference files covering all CLI commands)
 
-### Miscellaneous
+### Testing & CI
 
-- Merge origin/master (v0.13.0 and skill split) into PR branch
-
-### Testing
-
-- watcher: Wait for fast webhook SQLite commit before cancelling dispatch_once
-- watcher: Widen quarantine window in multi_active resume test for Windows CI
+- Expand `.github/workflows/ci.yml` with `ubuntu-latest` + `windows-latest` matrix (`.[dev,tdata]`) and `docker-smoke` job
 
 ## v0.13.0 - 2026-12-10
 
 ### Features
 
-- chats: Add ownership transfer, future creator, chat photo, delete, and forum view
-- Add bots domain, granular promote, supergroup settings, and extended invites
-- Multi-account runtime, anti-ban safety controls, domain expansion, and zero-spam watcher (v0.13.0)
-- folders: Add read-only `folders unread` CLI command
+- folders: Add read-only `folders unread` command
 
 ### Bug Fixes
 
-- persistence: Make folder cache invalidation fence fail-closed on coarse clocks
-- ci: Resolve docker-smoke permissions, ANSI CLI output, and Windows test compatibility
 - messages: Send audio --file as a playable track with ffprobe duration
 
 ### Documentation
 
 - skill: Split SKILL.md into references/
-- skill: Harden guardrails, document CLI defaults, and add reference TOCs
-- skill: Port upstream references/ split and document all fork commands
-- Update README, CLAUDE.md, and CHANGELOG for v0.13.0
 
 ## v0.12.1 - 2026-11-25
 
