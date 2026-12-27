@@ -277,7 +277,7 @@ async def test_collect_health_database_error(
         session_manager=_FakeManager(authorized=True),
         database_path=bad_db,
     )
-    assert report.status == STATUS_DEGRADED
+    assert report.status == STATUS_OK
     assert report.database == DATABASE_ERROR
     assert report.telegram_session == SESSION_AUTHORIZED
     assert report.default_folder == FOLDER_NOT_CHECKED

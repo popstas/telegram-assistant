@@ -407,9 +407,7 @@ class AccountRuntime:
             ):
                 session_status = SESSION_TIMEOUT
             db_ok = bool(reports) and all(report.database == DATABASE_OK for report in reports)
-            overall_status = (
-                STATUS_DEGRADED if (any_timeout or not db_ok) else STATUS_OK
-            )
+            overall_status = STATUS_DEGRADED if any_timeout else STATUS_OK
             payload = {
                 "status": overall_status,
                 "telegram_session": session_status,
@@ -478,9 +476,7 @@ class AccountRuntime:
         else:
             session_status = "unauthorized"
         db_val = db_status if results else "error"
-        overall_status = (
-            STATUS_DEGRADED if (any_timeout or db_val != DATABASE_OK) else STATUS_OK
-        )
+        overall_status = STATUS_DEGRADED if any_timeout else STATUS_OK
         payload = {
             "status": overall_status,
             "telegram_session": session_status,

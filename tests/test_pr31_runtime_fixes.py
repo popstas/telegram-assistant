@@ -926,3 +926,57 @@ def test_route_dry_run_modes_handles_prefix_mounts_and_ignores_unrelated_mounts(
         parent, {"type": "http", "method": "POST", "path": "/other/telegram/action"}
     ) == (False, True)
 
+
+@pytest.mark.asyncio
+async def test_health_database_error_keeps_liveness_ok_while_timeout_is_degraded(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from telegram_assistant import health as health_mod
+    from telegram_assistant.health import DATABASE_ERROR
+    from telegram_assistant.telegram_client.session import SessionState
+
+    config = load_config_from_text(minimal_config_yaml)
+
+    async def _db_error(_path: Path) -> str:
+        return DATABASE_ERROR
+
+    monkeypatch.setattr(health_mod, "probe_database", _db_error)
+
+    class _UnauthManager:
+        async def state(self, *, quiet: bool = False) -> Any:
+            return SessionState(
+                authorized=False,
+                account_label="test",
+                session_path="/tmp/test.session",
+                me=None,
+            )
+
+    app_db_err = create_app(
+        config,
+        session_manager=_UnauthManager(),  # type: ignore[arg-type]
+        database_path=tmp_path / "state.db",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_db_err), base_url="http://test"
+    ) as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == STATUS_OK
+    assert body["database"] == DATABASE_ERROR
+    assert body["telegram_session"] == SESSION_UNAUTHORIZED
+
+    class _HangingManager:
+        async def state(self, *, quiet: bool = False) -> Any:
+            await asyncio.sleep(10)
+
+    timed_out = await collect_health(
+        config,
+        session_manager=_HangingManager(),  # type: ignore[arg-type]
+        database_path=tmp_path / "state.db",
+        telegram_probe_timeout_seconds=0.01,
+    )
+    assert timed_out.status == STATUS_DEGRADED
+    assert timed_out.telegram_session == SESSION_TIMEOUT
+    assert timed_out.database == DATABASE_ERROR
+

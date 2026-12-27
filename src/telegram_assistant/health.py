@@ -229,11 +229,10 @@ async def collect_health(
 ) -> HealthReport:
     """Run the three probes concurrently-safe and bundle their results.
 
-    `status` is ``ok`` when the database is reachable and the Telegram probe
-    completes (even if the session is ``unauthorized`` or ``disconnected``, so
-    HTTP liveness stays reachable during initial setup before ``auth``).
-    `status` is ``degraded`` when the Telegram session probe times out
-    (``telegram_session == "timeout"``) or the database probe fails.
+    `status` is ``ok`` so HTTP liveness stays reachable during startup even
+    when Telegram is unauthorized/disconnected or the database probe fails —
+    individual fields carry that detail. `status` is ``degraded`` when the
+    Telegram session probe times out (``telegram_session == "timeout"``).
     """
     db_path = database_path if database_path is not None else default_database_path(config)
     database_status = await (
@@ -285,9 +284,7 @@ async def collect_health(
             folder_status = FOLDER_MISSING
 
     overall_status = (
-        STATUS_DEGRADED
-        if session_status == SESSION_TIMEOUT or database_status == DATABASE_ERROR
-        else STATUS_OK
+        STATUS_DEGRADED if session_status == SESSION_TIMEOUT else STATUS_OK
     )
     return HealthReport(
         status=overall_status,
