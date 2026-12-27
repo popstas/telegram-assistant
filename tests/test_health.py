@@ -17,11 +17,15 @@ from telegram_assistant.config import load_config_from_text
 from telegram_assistant.health import (
     DATABASE_ERROR,
     DATABASE_OK,
+    DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS,
     FOLDER_MISSING,
     FOLDER_NOT_CHECKED,
     FOLDER_OK,
     SESSION_AUTHORIZED,
+    SESSION_TIMEOUT,
     SESSION_UNAUTHORIZED,
+    STATUS_DEGRADED,
+    STATUS_OK,
     HealthReport,
     collect_health,
     default_database_path,
@@ -219,9 +223,13 @@ async def test_collect_health_times_out_slow_session_probe(
         )
 
     assert "telegram health session state timeout" in caplog.text
-    assert report.status == "ok"
-    assert report.telegram_session == SESSION_UNAUTHORIZED
+    assert report.status == STATUS_DEGRADED
+    assert report.telegram_session == SESSION_TIMEOUT
     assert report.default_folder == FOLDER_NOT_CHECKED
+
+
+def test_default_telegram_probe_timeout_handles_cold_connects() -> None:
+    assert DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS >= 10.0
 
 
 async def test_collect_health_does_not_probe_default_folder(
@@ -269,6 +277,7 @@ async def test_collect_health_database_error(
         session_manager=_FakeManager(authorized=True),
         database_path=bad_db,
     )
+    assert report.status == STATUS_DEGRADED
     assert report.database == DATABASE_ERROR
     assert report.telegram_session == SESSION_AUTHORIZED
     assert report.default_folder == FOLDER_NOT_CHECKED
@@ -438,7 +447,7 @@ def test_cli_health_emits_json_payload(
     result = runner.invoke(cli_main.app, ["health", "--config", str(config_file)])
     assert result.exit_code == 0, result.stdout
     payload = json.loads(result.stdout.strip().splitlines()[-1])
-    assert payload["status"] == "ok"
+    assert payload["status"] == STATUS_OK
     assert payload["telegram_session"] == expected_session
     assert payload["default_folder"] == expected_folder
     assert payload["database"] == DATABASE_OK

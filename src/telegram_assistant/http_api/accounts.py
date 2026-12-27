@@ -9,10 +9,13 @@ import time
 from contextlib import AsyncExitStack
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from fastapi import HTTPException, Request
+from fastapi.routing import APIRoute
+from pydantic import BaseModel
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 
 from telegram_assistant.http_api.auth import require_bearer_token
 from telegram_assistant.telegram_client.accounts import (
@@ -29,7 +32,10 @@ from telegram_assistant.telegram_client.roles import (
     _sanitize_fingerprint_value,
     request_fingerprint,
 )
-from telegram_assistant.telegram_client.session import SessionLockError
+from telegram_assistant.telegram_client.session import (
+    SessionLockError,
+    TelethonSessionManager,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 _READ_ONLY_POST_PATHS = frozenset(
@@ -45,8 +51,99 @@ async def _const_async(value: str) -> str:
     return value
 
 
-async def _read_dry_run_and_replay(request: Request, receive):
-    """Read request body once, check ``dry_run is True``, and return a replay receiver."""
+_TRUTHY_QUERY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _type_declares_dry_run(annotation: Any) -> bool:
+    if annotation is None:
+        return False
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return "dry_run" in annotation.model_fields
+    return any(_type_declares_dry_run(arg) for arg in get_args(annotation))
+
+
+def _dependant_dry_run_modes(dependant: Any) -> tuple[bool, bool]:
+    if dependant is None:
+        return False, False
+    supports_query = any(
+        getattr(param, "alias", None) == "dry_run" or getattr(param, "name", None) == "dry_run"
+        for param in getattr(dependant, "query_params", ())
+    )
+    supports_body = any(
+        getattr(param, "alias", None) == "dry_run"
+        or getattr(param, "name", None) == "dry_run"
+        or _type_declares_dry_run(getattr(getattr(param, "field_info", None), "annotation", None))
+        for param in getattr(dependant, "body_params", ())
+    )
+    for sub_dep in getattr(dependant, "dependencies", ()):
+        sub_q, sub_b = _dependant_dry_run_modes(sub_dep)
+        supports_query = supports_query or sub_q
+        supports_body = supports_body or sub_b
+    return supports_query, supports_body
+
+
+def _match_api_route(routes: Any, scope: dict[str, Any]) -> APIRoute | None:
+    for route in routes:
+        if isinstance(route, APIRoute):
+            match, _ = route.matches(scope)
+            if match == Match.FULL:
+                return route
+        elif hasattr(route, "_match"):
+            match, child_scope, inner, _ = route._match(dict(scope))
+            if match == Match.FULL:
+                if isinstance(inner, APIRoute):
+                    return inner
+                if inner is not None:
+                    next_scope = {**scope, **child_scope} if child_scope else scope
+                    if hasattr(inner, "_match"):
+                        found = _match_api_route([inner], next_scope)
+                        if found is not None:
+                            return found
+                    elif hasattr(inner, "routes"):
+                        found = _match_api_route(inner.routes, next_scope)
+                        if found is not None:
+                            return found
+        elif hasattr(route, "routes"):
+            if hasattr(route, "matches"):
+                match, child_scope = route.matches(dict(scope))
+                if match != Match.FULL:
+                    continue
+                next_scope = {**scope, **child_scope} if child_scope else scope
+            else:
+                next_scope = scope
+            found = _match_api_route(route.routes, next_scope)
+            if found is not None:
+                return found
+    return None
+
+
+def _route_dry_run_modes(app: Any, scope: dict[str, Any]) -> tuple[bool, bool]:
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return False, False
+    matched = _match_api_route(routes, scope)
+    if matched is None:
+        return False, False
+    return _dependant_dry_run_modes(getattr(matched, "dependant", None))
+
+
+async def _read_dry_run_and_replay(
+    request: Request,
+    receive,
+    *,
+    supports_query: bool = False,
+    supports_body: bool = False,
+):
+    """Check whether a request invokes a route's declared ``dry_run`` parameter."""
+    if not supports_query and not supports_body:
+        return False, receive
+    if supports_query:
+        raw_query = request.query_params.get("dry_run")
+        if isinstance(raw_query, str) and raw_query.strip().lower() in _TRUTHY_QUERY_VALUES:
+            return True, receive
+    if not supports_body:
+        return False, receive
+
     body = await request.body()
     is_dry_run = False
     try:
@@ -119,9 +216,32 @@ class AccountRuntime:
             return self._legacy_app.state.session_manager
         return self.registry.get_manager(account_id)
 
+    async def _refresh_sibling_protection(self) -> None:
+        refreshed = collect_sibling_protected_accounts(
+            self.registry.config, self.database_path
+        )
+        async with self._lock:
+            for existing_child in self._apps.values():
+                existing_child.state.extra_protected_accounts = refreshed
+
     async def _probe(self, account_id: str) -> bool:
         manager = self.get_manager(account_id)
-        return manager is not None and await probe_role_manager(manager)
+        if manager is None:
+            return False
+        had_identity = (
+            manager.has_recorded_identity()
+            if hasattr(manager, "has_recorded_identity")
+            else True
+        )
+        ok = await probe_role_manager(manager)
+        if (
+            ok
+            and not had_identity
+            and hasattr(manager, "has_recorded_identity")
+            and manager.has_recorded_identity()
+        ):
+            await self._refresh_sibling_protection()
+        return ok
 
     async def role_assignment(self, request_id: str, *, role: str | None = None) -> RoleAssignment:
         self._check_available()
@@ -139,11 +259,34 @@ class AccountRuntime:
         if not has_account_registry(config) and self._legacy_app is not None:
             return self._legacy_app
         manager = self.registry.get_manager(selected)
+        identity_newly_recorded = False
         if connect:
+            had_identity = (
+                manager.has_recorded_identity()
+                if hasattr(manager, "has_recorded_identity")
+                else True
+            )
             try:
-                client = await manager.get_client()
+                if isinstance(manager, TelethonSessionManager):
+                    client = await manager.get_client(record_identity=False)
+                else:
+                    client = await manager.get_client()
                 authorized = await client.is_user_authorized()
-                manager.record_authorized(bool(authorized))
+                if authorized:
+                    ensure_fn = getattr(manager, "ensure_identity_recorded", None)
+                    if callable(ensure_fn):
+                        await ensure_fn(client, authorized=True)
+                    manager.record_authorized(True)
+                    if (
+                        not had_identity
+                        and hasattr(manager, "has_recorded_identity")
+                        and manager.has_recorded_identity()
+                    ):
+                        identity_newly_recorded = True
+                else:
+                    manager.record_authorized(False)
+            except SessionLockError:
+                raise
             except Exception as exc:
                 raise HTTPException(
                     503,
@@ -176,6 +319,12 @@ class AccountRuntime:
                 )
                 await self._lifespans.enter_async_context(child.router.lifespan_context(child))
                 self._apps[selected] = child
+            if identity_newly_recorded:
+                refreshed = collect_sibling_protected_accounts(
+                    self.registry.config, self.database_path
+                )
+                for existing_child in self._apps.values():
+                    existing_child.state.extra_protected_accounts = refreshed
             return self._apps[selected]
 
     async def get_state(self, account_id=None, *, connect: bool = True):
@@ -192,6 +341,9 @@ class AccountRuntime:
             DATABASE_OK,
             SESSION_AUTHORIZED,
             SESSION_DISCONNECTED,
+            SESSION_TIMEOUT,
+            STATUS_DEGRADED,
+            STATUS_OK,
             collect_health,
             default_database_path,
             probe_database,
@@ -244,15 +396,24 @@ class AccountRuntime:
                 for account in enabled
             )
             quarantined_count = sum(1 for _, _, q in probed if q)
+            any_timeout = any(
+                report.telegram_session == SESSION_TIMEOUT for report in reports
+            )
             session_status = "unauthorized"
             if authorized:
                 session_status = SESSION_AUTHORIZED if authorized == len(reports) else "partial"
+            elif reports and all(
+                report.telegram_session == SESSION_TIMEOUT for report in reports
+            ):
+                session_status = SESSION_TIMEOUT
+            db_ok = bool(reports) and all(report.database == DATABASE_OK for report in reports)
+            overall_status = (
+                STATUS_DEGRADED if (any_timeout or not db_ok) else STATUS_OK
+            )
             payload = {
-                "status": "ok",
+                "status": overall_status,
                 "telegram_session": session_status,
-                "database": DATABASE_OK
-                if reports and all(report.database == DATABASE_OK for report in reports)
-                else "error",
+                "database": DATABASE_OK if db_ok else "error",
                 "default_folder": "not_checked",
                 "account_count": len(enabled),
                 "connected_accounts": connected,
@@ -301,6 +462,7 @@ class AccountRuntime:
         connected = sum(1 for _, is_conn, _, _ in results if is_conn)
         authorized = sum(1 for _, _, status, _ in results if status == SESSION_AUTHORIZED)
         quarantined_count = sum(1 for _, _, _, q in results if q)
+        any_timeout = any(status == SESSION_TIMEOUT for _, _, status, _ in results)
         if not results:
             session_status = "unauthorized"
         elif authorized == len(results):
@@ -309,12 +471,20 @@ class AccountRuntime:
             session_status = "partial"
         elif connected == 0:
             session_status = SESSION_DISCONNECTED
+        elif any_timeout and all(
+            status == SESSION_TIMEOUT for _, is_conn, status, _ in results if is_conn
+        ):
+            session_status = SESSION_TIMEOUT
         else:
             session_status = "unauthorized"
+        db_val = db_status if results else "error"
+        overall_status = (
+            STATUS_DEGRADED if (any_timeout or db_val != DATABASE_OK) else STATUS_OK
+        )
         payload = {
-            "status": "ok",
+            "status": overall_status,
             "telegram_session": session_status,
-            "database": db_status if results else "error",
+            "database": db_val,
             "default_folder": "not_checked",
             "account_count": len(enabled),
             "connected_accounts": connected,
@@ -445,8 +615,12 @@ class AccountDispatchMiddleware:
                             headers=exc.headers,
                         )(scope, receive, send)
                         return
+                    supports_query, supports_body = _route_dry_run_modes(self.parent, scope)
                     is_dry_run, replay_receive = await _read_dry_run_and_replay(
-                        request, receive
+                        request,
+                        receive,
+                        supports_query=supports_query,
+                        supports_body=supports_body,
                     )
                     if not is_dry_run:
                         await self._quarantine_response(selected_legacy, quarantine)(
@@ -515,8 +689,15 @@ class AccountDispatchMiddleware:
                 if check_quarantine:
                     quarantine = await self._active_quarantine(runtime, selected)
                     if quarantine is not None:
+                        target_app = runtime._apps.get(selected, self.parent)
+                        supports_query, supports_body = _route_dry_run_modes(
+                            target_app, scope
+                        )
                         is_dry_run, replay_receive = await _read_dry_run_and_replay(
-                            request, receive
+                            request,
+                            receive,
+                            supports_query=supports_query,
+                            supports_body=supports_body,
                         )
                         if not is_dry_run:
                             await self._quarantine_response(selected, quarantine)(

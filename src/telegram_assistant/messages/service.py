@@ -695,6 +695,7 @@ class SendMessageRequest:
     force_document: bool = False
     spoiler: bool = False
     invert_media: bool = False
+    dry_run: bool = False
 
     @property
     def attachment_refs(self) -> tuple[str, ...]:
@@ -801,6 +802,7 @@ class SendMessageResult:
     scheduled: bool = False
     schedule_at: str | None = None
     warnings: tuple[str, ...] = ()
+    dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -819,6 +821,7 @@ class SendMessageResult:
             "scheduled": self.scheduled,
             "schedule_at": self.schedule_at,
             "warnings": list(self.warnings),
+            "dry_run": self.dry_run,
         }
 
     @classmethod
@@ -847,6 +850,7 @@ class SendMessageResult:
             schedule_at=payload.get("schedule_at"),
             # Rows written before warnings existed simply carry none.
             warnings=tuple(payload.get("warnings") or ()),
+            dry_run=bool(payload.get("dry_run", False)),
         )
 
 
@@ -861,7 +865,7 @@ async def send_message(
     rate_gate: Any | None = None,
     alert_sink: Any | None = None,
     account_id: str | None = None,
-) -> tuple[SendMessageResult, OperationRecord]:
+) -> tuple[SendMessageResult, OperationRecord | None]:
     """Send a single message (or service command), or replay the saved result.
 
     State machine matches the other domain functions:
@@ -982,10 +986,32 @@ async def send_message(
             max_bytes=request.base64_max_bytes,
         )
 
-    raise_if_quarantined(rate_gate, account_id)
+    if not request.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
 
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
+
+    if request.dry_run:
+        return (
+            SendMessageResult(
+                telegram_chat_id=request.telegram_chat_id,
+                telegram_topic_id=request.telegram_topic_id,
+                telegram_message_id=None,
+                is_service_command=is_service_command(request.text),
+                chat_name=request.chat_name,
+                topic_name=request.topic_name,
+                scheduled=request.schedule_at is not None,
+                schedule_at=(
+                    request.schedule_at.isoformat()
+                    if request.schedule_at is not None
+                    else None
+                ),
+                warnings=warnings,
+                dry_run=True,
+            ),
+            None,
+        )
 
     key = idempotency.message_send_key(
         telegram_chat_id=request.telegram_chat_id,
@@ -1473,6 +1499,7 @@ class MassSendRequest:
     text: str
     folder_id: int | None = None
     operation_id: str | None = None
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -1522,6 +1549,7 @@ class MassSendResult:
     failed: int
     items: list[MassSendItemResult]
     is_service_command: bool = False
+    dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1532,6 +1560,7 @@ class MassSendResult:
             "skipped": self.skipped,
             "failed": self.failed,
             "is_service_command": self.is_service_command,
+            "dry_run": self.dry_run,
             "items": [it.to_dict() for it in self.items],
         }
 
@@ -1584,7 +1613,8 @@ async def mass_send_message(
     if not request.topic_name.strip():
         raise ValueError("mass send requires non-empty topic_name")
 
-    raise_if_quarantined(rate_gate, account_id)
+    if not request.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
 
     snapshot = await resolve_folder(
         folder_backend,
@@ -1673,6 +1703,19 @@ async def mass_send_message(
             )
             continue
 
+        if request.dry_run:
+            items.append(
+                MassSendItemResult(
+                    status="would_send",
+                    telegram_chat_id=chat.chat_id,
+                    chat_name=chat.title,
+                    topic_name=match.title,
+                    telegram_topic_id=match.topic_id,
+                    telegram_message_id=None,
+                )
+            )
+            continue
+
         # Each chat gets its own idempotency anchor so a mass send is
         # restart-safe: a partial run resumes by replaying the chats already
         # sent and re-attempting the rest.
@@ -1754,6 +1797,7 @@ async def mass_send_message(
         failed=failed,
         items=items,
         is_service_command=service,
+        dry_run=request.dry_run,
     )
 
 

@@ -192,6 +192,7 @@ class MessageSendBody(BaseModel):
     force_document: bool = False
     spoiler: bool = False
     invert_media: bool = False
+    dry_run: bool = False
 
     @model_validator(mode="after")
     def _shape(self) -> MessageSendBody:
@@ -843,6 +844,7 @@ def build_router() -> APIRouter:
                         text=body.text,
                         folder_id=body.folder_id,
                         operation_id=body.operation_id,
+                        dry_run=body.dry_run,
                     ),
                     authorizer=authorizer,
                     sent_registry=sent_message_registry(request),
@@ -1006,6 +1008,7 @@ def build_router() -> APIRouter:
             force_document=body.force_document,
             spoiler=body.spoiler,
             invert_media=body.invert_media,
+            dry_run=body.dry_run,
         )
 
         try:
@@ -1021,7 +1024,7 @@ def build_router() -> APIRouter:
                             request.app.state, "attachment_fetcher", None
                         )
                     )
-                    if file_urls
+                    if file_urls and not body.dry_run
                     else None
                 ),
                 rate_gate=rate_gate,
@@ -1068,8 +1071,8 @@ def build_router() -> APIRouter:
             ) from exc
 
         payload = result.to_dict()
-        payload["operation_id"] = op.id
-        payload["operation_status"] = op.status.value
+        payload["operation_id"] = op.id if op is not None else None
+        payload["operation_status"] = op.status.value if op is not None else "dry_run"
         payload["mode"] = "targeted"
         return payload
 

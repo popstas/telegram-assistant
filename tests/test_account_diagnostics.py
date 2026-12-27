@@ -50,7 +50,9 @@ async def test_mcp_health_reports_unauthorized_account(account_app):
             pass
 
     app.state.account_runtime.registry = AccountRegistry(
-        config, client_factory=lambda *args, **kwargs: Client()
+        config,
+        client_factory=lambda *args, **kwargs: Client(),
+        database_path=app.state.account_runtime.database_path,
     )
     server = make_server(config, account_runtime=app.state.account_runtime)
     try:
@@ -78,7 +80,9 @@ async def test_http_health_reports_connected_profiles(account_app):
             pass
 
     app.state.account_runtime.registry = AccountRegistry(
-        config, client_factory=lambda *args, **kwargs: Client()
+        config,
+        client_factory=lambda *args, **kwargs: Client(),
+        database_path=app.state.account_runtime.database_path,
     )
     try:
         async with httpx.AsyncClient(
@@ -92,10 +96,12 @@ async def test_http_health_reports_connected_profiles(account_app):
             assert idle.json()["authorized_accounts"] == 0
             assert calls == []
 
-            # Once profiles are connected, /health reports cached authorization
-            # without calling get_me() on every probe.
+            # First connect populates account_identities once per account;
+            # subsequent /health calls report cached authorization without calling get_me().
             await app.state.account_runtime.get_state("sales")
             await app.state.account_runtime.get_state("finance")
+            assert calls.count("get_me") == 2
+            calls.clear()
             result = await client.get("/health")
         assert result.status_code == 200
         assert result.json()["telegram_session"] == "authorized"
@@ -117,7 +123,9 @@ async def test_connection_failure_returns_503_with_safe_account_context(account_
             pass
 
     app.state.account_runtime.registry = AccountRegistry(
-        config, client_factory=lambda *args, **kwargs: Client()
+        config,
+        client_factory=lambda *args, **kwargs: Client(),
+        database_path=app.state.account_runtime.database_path,
     )
     try:
         async with httpx.AsyncClient(

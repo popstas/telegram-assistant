@@ -46,7 +46,7 @@ from telegram_assistant.telegram_client.session import (
 from telegram_assistant.telegram_client.session_import import session_file_path
 
 logger = logging.getLogger(__name__)
-ROLE_PROBE_TIMEOUT_SECONDS = 5.0
+ROLE_PROBE_TIMEOUT_SECONDS = 15.0
 AUTO_CLEAR_QUARANTINE_REASONS: tuple[str, ...] = ("account_banned",)
 RoleProbe = Callable[[str], Awaitable[bool]]
 
@@ -138,7 +138,10 @@ async def probe_role_manager(manager: TelethonSessionManager) -> bool:
     session_file = session_file_path(manager.session_path)
     import_lock = session_file.with_name(session_file.name + ".import-lock")
     try:
-        client = await manager.get_client(quiet=True)
+        if isinstance(manager, TelethonSessionManager):
+            client = await manager.get_client(quiet=True, record_identity=False)
+        else:
+            client = await manager.get_client(quiet=True)
     except RuntimeError as exc:
         # A local import can start between selecting the account and opening it.
         if import_lock.exists():
@@ -147,8 +150,17 @@ async def probe_role_manager(manager: TelethonSessionManager) -> bool:
     if isinstance(client, TelegramClient):
         # Telethon's cached is_user_authorized() treats any RPCError as unauthorized.
         await client(GetStateRequest(), flood_sleep_threshold=0)
-        return True
-    return bool(await client.is_user_authorized())
+        authorized = True
+    else:
+        authorized = bool(await client.is_user_authorized())
+    if authorized:
+        ensure_fn = getattr(manager, "ensure_identity_recorded", None)
+        if callable(ensure_fn):
+            await ensure_fn(client, authorized=True)
+        record_fn = getattr(manager, "record_authorized", None)
+        if callable(record_fn):
+            record_fn(True)
+    return authorized
 
 
 class AccountRegistry:
@@ -191,6 +203,7 @@ class AccountRegistry:
                     identity_recorder=lambda uid, uname, _acc=selected: self.record_account_identity(
                         _acc, user_id=uid, username=uname
                     ),
+                    identity_checker=lambda _acc=selected: self.has_account_identity(_acc),
                 )
             return self._managers[selected]
 
@@ -368,6 +381,21 @@ class AccountRegistry:
         if store is None:
             return []
         return store.list_account_identities()
+
+    def has_account_identity(
+        self,
+        account_id: str,
+        *,
+        database_path: Path | None = None,
+    ) -> bool:
+        """Return ``True`` if ``account_id`` already has a persisted numeric user_id."""
+        try:
+            for row in self.list_account_identities(database_path=database_path):
+                if row["account_id"] == account_id and row.get("user_id") is not None:
+                    return True
+        except (OSError, sqlite3.Error):
+            pass
+        return False
 
     def list_accounts(self) -> list[dict[str, object]]:
         accounts = _accounts(self.config)

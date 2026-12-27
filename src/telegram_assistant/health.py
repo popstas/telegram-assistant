@@ -21,15 +21,18 @@ SessionProbe = Callable[[], Awaitable[str]]
 DatabaseProbe = Callable[[], Awaitable[str]]
 FolderProbe = Callable[[], Awaitable[str]]
 
+STATUS_OK = "ok"
+STATUS_DEGRADED = "degraded"
 SESSION_AUTHORIZED = "authorized"
 SESSION_UNAUTHORIZED = "unauthorized"
 SESSION_DISCONNECTED = "disconnected"
+SESSION_TIMEOUT = "timeout"
 DATABASE_OK = "ok"
 DATABASE_ERROR = "error"
 FOLDER_OK = "ok"
 FOLDER_MISSING = "missing"
 FOLDER_NOT_CHECKED = "not_checked"
-DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS = 2.0
+DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS = 10.0
 DEFAULT_HEALTH_AUTH_CACHE_TTL_SECONDS = 60.0
 
 
@@ -56,11 +59,13 @@ def default_database_path(config: AppConfig) -> Path:
 
 
 async def probe_telegram_session(manager: TelethonSessionManager | None) -> str:
-    """Return ``authorized``/``unauthorized`` without raising."""
+    """Return ``authorized``/``unauthorized``/``timeout`` without raising."""
     if manager is None:
         return SESSION_UNAUTHORIZED
     try:
         state = await manager.state(quiet=True)
+    except TimeoutError:
+        return SESSION_TIMEOUT
     except Exception:
         return SESSION_UNAUTHORIZED
     return SESSION_AUTHORIZED if state.authorized else SESSION_UNAUTHORIZED
@@ -172,7 +177,7 @@ async def _probe_session_only(
                     "telegram health cached session state timeout timeout_seconds=%s",
                     timeout_seconds,
                 )
-                return SESSION_UNAUTHORIZED, FOLDER_NOT_CHECKED
+                return SESSION_TIMEOUT, FOLDER_NOT_CHECKED
             except Exception as exc:
                 logger.warning(
                     "telegram health cached session state failed error_type=%s error=%s",
@@ -194,7 +199,7 @@ async def _probe_session_only(
             "telegram health session state timeout timeout_seconds=%s",
             timeout_seconds,
         )
-        return SESSION_UNAUTHORIZED, FOLDER_NOT_CHECKED
+        return SESSION_TIMEOUT, FOLDER_NOT_CHECKED
     except Exception as exc:
         logger.warning(
             "telegram health session state failed error_type=%s error=%s",
@@ -224,8 +229,11 @@ async def collect_health(
 ) -> HealthReport:
     """Run the three probes concurrently-safe and bundle their results.
 
-    `status` is always ``ok`` so the service stays reachable during startup
-    even when Telegram is unauthorized — individual fields carry the detail.
+    `status` is ``ok`` when the database is reachable and the Telegram probe
+    completes (even if the session is ``unauthorized`` or ``disconnected``, so
+    HTTP liveness stays reachable during initial setup before ``auth``).
+    `status` is ``degraded`` when the Telegram session probe times out
+    (``telegram_session == "timeout"``) or the database probe fails.
     """
     db_path = database_path if database_path is not None else default_database_path(config)
     database_status = await (
@@ -260,6 +268,8 @@ async def collect_health(
                 else probe_telegram_session(session_manager),
                 timeout=telegram_probe_timeout_seconds,
             )
+        except TimeoutError:
+            session_status = SESSION_TIMEOUT
         except Exception:
             session_status = SESSION_UNAUTHORIZED
         try:
@@ -274,8 +284,13 @@ async def collect_health(
         except Exception:
             folder_status = FOLDER_MISSING
 
+    overall_status = (
+        STATUS_DEGRADED
+        if session_status == SESSION_TIMEOUT or database_status == DATABASE_ERROR
+        else STATUS_OK
+    )
     return HealthReport(
-        status="ok",
+        status=overall_status,
         telegram_session=session_status,
         database=database_status,
         default_folder=folder_status,

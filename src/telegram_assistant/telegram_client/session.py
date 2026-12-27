@@ -126,6 +126,7 @@ class TelethonSessionManager:
         account_id: str | None = None,
         database_path: Path | None = None,
         identity_recorder: Callable[[int | None, str | None], None] | None = None,
+        identity_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._config = telegram_config
         self._factory: ClientFactory = client_factory or _default_factory
@@ -147,6 +148,8 @@ class TelethonSessionManager:
         self._account_id = account_id
         self._database_path = Path(database_path) if database_path is not None else None
         self._identity_recorder = identity_recorder
+        self._identity_checker = identity_checker
+        self._identity_recorded = False
         self._session_file_lock: FileLock | None = None
         self._last_authorized: bool | None = None
         self._last_auth_checked_at: float = 0.0
@@ -182,9 +185,9 @@ class TelethonSessionManager:
                 return False
         return True
 
-    def _record_identity(self, me: Any) -> None:
+    def _record_identity(self, me: Any) -> bool:
         if me is None:
-            return
+            return False
         raw_id = getattr(me, "id", None)
         user_id = (
             int(raw_id)
@@ -198,21 +201,102 @@ class TelethonSessionManager:
             else None
         )
         if user_id is None and username is None:
-            return
+            return False
         try:
             if self._identity_recorder is not None:
                 self._identity_recorder(user_id, username)
-                return
-            if self._database_path is not None:
+            elif self._database_path is not None:
                 from telegram_assistant.persistence.rate_gate import RateGateStore
 
-                RateGateStore(self._database_path).record_account_identity(
+                RateGateStore(
+                    self._database_path, account_id="default"
+                ).record_account_identity(
                     self._account_id or "default",
                     user_id=user_id,
                     username=username,
                 )
+            else:
+                return False
         except Exception:
             logger.debug("failed to persist account identity", exc_info=True)
+            return False
+        if user_id is not None:
+            self._identity_recorded = True
+        return True
+
+    def has_recorded_identity(self) -> bool:
+        """Return ``True`` when a numeric user_id for this account is already persisted."""
+        if self._identity_recorded:
+            return True
+        if self._identity_checker is not None:
+            try:
+                if self._identity_checker():
+                    self._identity_recorded = True
+                    return True
+            except Exception:
+                logger.debug("failed to check account identity cache", exc_info=True)
+            return False
+        if self._database_path is None:
+            # No persistence target configured (e.g. standalone in-memory manager).
+            return self._identity_recorder is None
+        if not self._database_path.exists():
+            return False
+        try:
+            from telegram_assistant.persistence.rate_gate import RateGateStore
+
+            target = self._account_id or "default"
+            for row in RateGateStore(
+                self._database_path, account_id="default"
+            ).list_account_identities():
+                if row["account_id"] == target and row.get("user_id") is not None:
+                    self._identity_recorded = True
+                    return True
+        except Exception:
+            logger.debug("failed to check persisted account identities", exc_info=True)
+        return False
+
+    async def ensure_identity_recorded(
+        self,
+        client: _TelethonLike | None = None,
+        *,
+        authorized: bool | None = None,
+    ) -> Any | None:
+        """Fetch and persist ``get_me()`` once when no stored user_id exists."""
+        if self.has_recorded_identity():
+            return self._last_me
+        target = client if client is not None else self._client
+        if target is None or authorized is False:
+            return None
+        if authorized is None:
+            is_auth_fn = getattr(target, "is_user_authorized", None)
+            if not callable(is_auth_fn):
+                return None
+            try:
+                authorized = bool(await is_auth_fn())
+            except Exception:
+                logger.debug(
+                    "skipping identity lookup; authorization check failed account_id=%s",
+                    self._account_id,
+                    exc_info=True,
+                )
+                return None
+            if not authorized:
+                return None
+        get_me_fn = getattr(target, "get_me", None)
+        if not callable(get_me_fn):
+            return None
+        try:
+            me = await get_me_fn()
+        except Exception:
+            logger.debug(
+                "failed to fetch account identity via get_me account_id=%s",
+                self._account_id,
+                exc_info=True,
+            )
+            return None
+        if me is not None:
+            self.record_authorized(True, me=me)
+        return me
 
     def record_authorized(
         self,
@@ -314,7 +398,12 @@ class TelethonSessionManager:
     def __del__(self) -> None:
         self._release_session_file_lock()
 
-    async def get_client(self, *, quiet: bool = False) -> _TelethonLike:
+    async def get_client(
+        self,
+        *,
+        quiet: bool = False,
+        record_identity: bool = True,
+    ) -> _TelethonLike:
         """Return a connected client, creating one on first use.
 
         If ``connect()`` raises, the cached client is dropped so a later call
@@ -394,6 +483,8 @@ class TelethonSessionManager:
                 session_path,
                 int((time.perf_counter() - started) * 1000),
             )
+            if record_identity:
+                await self.ensure_identity_recorded(client)
             return client
 
     async def disconnect(self) -> None:
@@ -401,6 +492,7 @@ class TelethonSessionManager:
             client = self._client
             self._client = None
             self._connected = False
+            self._identity_recorded = False
             self._last_authorized = None
             self._last_auth_checked_at = 0.0
             self._last_me = None
@@ -427,7 +519,7 @@ class TelethonSessionManager:
         """
         state_log = logger.debug if quiet else logger.info
         state_log("telethon state start account_label=%s", self.account_label)
-        client = await self.get_client(quiet=quiet)
+        client = await self.get_client(quiet=quiet, record_identity=False)
         authorized = await client.is_user_authorized()
         state_log(
             "telethon state authorization account_label=%s authorized=%s",
@@ -525,7 +617,7 @@ class TelethonSessionManager:
                 tz_offset=getattr(self._config, "tz_offset", None),
             )
 
-        client = await self.get_client()
+        client = await self.get_client(record_identity=False)
         if await client.is_user_authorized():
             me = await client.get_me()
             self.record_authorized(True, me=me)

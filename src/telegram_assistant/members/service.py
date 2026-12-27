@@ -2251,7 +2251,7 @@ async def check_protected_member(
     if matched:
         if dry_run:
             return [
-                f"{normalized.value} is a protected account; force=True is required to {action}"
+                f"{normalized.value} is a protected account; force=True is required to {action} this account"
             ]
         raise ProtectedAccountError(
             f"refusing to {action} protected account {normalized.value} without force=True"
@@ -2261,7 +2261,7 @@ async def check_protected_member(
         msg = (
             f"cannot verify whether {normalized.value} is a protected account "
             f"(failed to resolve target: {target_unverified_reason}); "
-            f"refusing to {action} without force=True"
+            f"refusing to {action} this account without force=True"
         )
         if dry_run:
             return [msg]
@@ -2271,7 +2271,7 @@ async def check_protected_member(
         details = ", ".join(f"{ref} ({err})" for ref, err in unverified_entries)
         msg = (
             f"cannot verify {normalized.value} against protected account(s) "
-            f"[{details}]; refusing to {action} without force=True"
+            f"[{details}]; refusing to {action} this account without force=True"
         )
         if dry_run:
             return [msg]
