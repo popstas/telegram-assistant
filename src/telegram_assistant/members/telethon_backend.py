@@ -26,6 +26,7 @@ from telegram_assistant.members.service import (
     ProtectedUserNotFoundError,
     coerce_user_ref,
     is_definite_user_not_found,
+    is_invalid_username_ref,
     normalize_user_ref,
 )
 from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
@@ -143,14 +144,18 @@ class TelethonMemberBackend:
     async def resolve_user_id(self, user: str) -> int | None:
         """Resolve a user reference (``@username``, phone, or numeric id) to a numeric user id.
 
-        Distinguishes definite username-not-found errors (cached per backend
-        instance and re-raised as :class:`ProtectedUserNotFoundError`) from
-        phone lookup misses, session-cache misses, and transient/network/RPC
-        errors, which propagate uncached so fail-closed safety checks refuse
-        actions when an identity cannot be verified.
+        Distinguishes definite username-not-found errors (including
+        syntactically invalid usernames rejected by
+        ``telethon.utils.parse_username``, cached per backend instance and
+        re-raised as :class:`ProtectedUserNotFoundError`) from phone lookup
+        misses, session-cache misses, and transient/network/RPC errors, which
+        propagate uncached so fail-closed safety checks refuse actions when an
+        identity cannot be verified.
         """
+        raw_text = str(user).strip()
         norm = normalize_user_ref(user)
-        key = norm.value
+        is_self_alias = raw_text.lower() in ("me", "self")
+        key = f"alias:{raw_text.lower()}" if is_self_alias else norm.value
         if key in self._resolved_user_ids:
             return self._resolved_user_ids[key]
         if key in self._not_found_users:
@@ -159,14 +164,23 @@ class TelethonMemberBackend:
         if isinstance(coerced, int):
             self._resolved_user_ids[key] = coerced
             return coerced
+        if is_invalid_username_ref(user):
+            reason = f"invalid Telegram username format: {key}"
+            self._not_found_users[key] = reason
+            raise ProtectedUserNotFoundError(reason)
         try:
             entity = await self._client.get_entity(coerced)
         except Exception as exc:
             mapped = self._classify(exc)
             if isinstance(mapped, (AccountSafetyError, FloodWaitError)):
                 raise mapped from exc
-            if norm.kind == "username" and (
-                is_definite_user_not_found(exc) or is_definite_user_not_found(mapped)
+            if (
+                norm.kind == "username"
+                and not is_self_alias
+                and (
+                    is_definite_user_not_found(exc, user=user)
+                    or is_definite_user_not_found(mapped, user=user)
+                )
             ):
                 reason = str(exc) or type(exc).__name__
                 self._not_found_users[key] = reason

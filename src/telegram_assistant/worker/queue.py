@@ -17,7 +17,9 @@ handlers here; the queue takes care of:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+import contextlib
+import contextvars
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +59,64 @@ class BulkItemSpec:
 OperationHandler = Callable[[], Awaitable[dict[str, Any]]]
 ItemHandler = Callable[[BulkItemSpec], Awaitable[dict[str, Any]]]
 SleepFn = Callable[[float], Awaitable[None]]
+
+
+class BudgetRetryTracker:
+    """Per-item/per-operation tracker of pacing budgets already consumed.
+
+    Bound via ``budget_retry_scope`` for the lifetime of a single
+    ``WorkerQueue.run_operation`` or ``WorkerQueue._run_item`` retry loop.
+    When a handler consumes hourly/daily budget via ``Pacer.run`` and then
+    hits a long ``FloodWaitError`` / ``PacedFloodWaitError`` that the queue
+    sleeps through and retries, subsequent attempts for the same item see the
+    consumed budget slot(s) and skip re-consuming quota while still enforcing
+    slot pacing.
+    """
+
+    def __init__(self) -> None:
+        self._consumed_by_key: dict[object, int] = {}
+        self._attempt_seen_by_key: dict[object, int] = {}
+
+    def begin_attempt(self) -> None:
+        """Reset per-attempt call cursors before invoking the handler again."""
+        self._attempt_seen_by_key.clear()
+
+    def claim_consumed(self, key: object) -> bool:
+        """Return ``True`` if this call's budget was already consumed on an earlier attempt."""
+        seen = self._attempt_seen_by_key.get(key, 0)
+        consumed = self._consumed_by_key.get(key, 0)
+        if seen < consumed:
+            self._attempt_seen_by_key[key] = seen + 1
+            return True
+        return False
+
+    def record_consumed(self, key: object) -> None:
+        """Record that a fresh budget unit was just consumed for ``key``."""
+        seen = self._attempt_seen_by_key.get(key, 0) + 1
+        self._attempt_seen_by_key[key] = seen
+        if seen > self._consumed_by_key.get(key, 0):
+            self._consumed_by_key[key] = seen
+
+
+_ACTIVE_BUDGET_TRACKER: contextvars.ContextVar[BudgetRetryTracker | None] = (
+    contextvars.ContextVar("telegram_assistant_budget_retry_tracker", default=None)
+)
+
+
+def get_active_budget_tracker() -> BudgetRetryTracker | None:
+    """Return the active per-item/per-operation budget retry tracker, if any."""
+    return _ACTIVE_BUDGET_TRACKER.get()
+
+
+@contextlib.contextmanager
+def budget_retry_scope() -> Iterator[BudgetRetryTracker]:
+    """Bind a fresh ``BudgetRetryTracker`` for one queued item/operation retry loop."""
+    tracker = BudgetRetryTracker()
+    token = _ACTIVE_BUDGET_TRACKER.set(tracker)
+    try:
+        yield tracker
+    finally:
+        _ACTIVE_BUDGET_TRACKER.reset(token)
 
 
 class WorkerQueue:
@@ -108,49 +168,51 @@ class WorkerQueue:
         ``max_flood_wait_retries`` consecutive FLOOD_WAIT pauses, the operation
         is moved to `needs_review` so it does not pin the request forever.
         """
-        fw_attempts = 0
-        while True:
-            async with self._semaphore:
-                try:
-                    result = await handler()
-                except FloodWaitError as fw:
-                    # When this queue enforces an inline-wait cap (HTTP/MCP),
-                    # re-raise PacedFloodWaitError or waits past the cap
-                    # immediately so callers return 429 + Retry-After. When
-                    # max_inline_wait_seconds is unset (CLI / background
-                    # worker), sleep for retry_after_seconds (or seconds +
-                    # safety margin) and retry instead of aborting the batch.
-                    retry_after = getattr(fw, "retry_after_seconds", None)
-                    if retry_after is not None:
-                        if self._max_inline_wait is not None:
-                            raise
-                        pause = max(float(retry_after), 0.0)
+        with budget_retry_scope() as budget_tracker:
+            fw_attempts = 0
+            while True:
+                async with self._semaphore:
+                    budget_tracker.begin_attempt()
+                    try:
+                        result = await handler()
+                    except FloodWaitError as fw:
+                        # When this queue enforces an inline-wait cap (HTTP/MCP),
+                        # re-raise PacedFloodWaitError or waits past the cap
+                        # immediately so callers return 429 + Retry-After. When
+                        # max_inline_wait_seconds is unset (CLI / background
+                        # worker), sleep for retry_after_seconds (or seconds +
+                        # safety margin) and retry instead of aborting the batch.
+                        retry_after = getattr(fw, "retry_after_seconds", None)
+                        if retry_after is not None:
+                            if self._max_inline_wait is not None:
+                                raise
+                            pause = max(float(retry_after), 0.0)
+                        else:
+                            # Release the semaphore so other queued operations can
+                            # proceed while this one waits out the FLOOD_WAIT window.
+                            pause = max(fw.seconds, 0.0) + self._fw_margin
+                            if (
+                                self._max_inline_wait is not None
+                                and pause > self._max_inline_wait + 1e-9
+                            ):
+                                raise
+                        fw_attempts += 1
+                        if fw_attempts >= self._max_fw_retries:
+                            return self._store.mark_needs_review(
+                                operation_id,
+                                (
+                                    f"FLOOD_WAIT exceeded retry budget "
+                                    f"({self._max_fw_retries} attempts, last "
+                                    f"pause={fw.seconds:.0f}s)"
+                                ),
+                            )
+                    except NeedsReviewError as exc:
+                        return self._store.mark_needs_review(operation_id, str(exc))
+                    except Exception as exc:
+                        return self._store.fail_operation(operation_id, str(exc))
                     else:
-                        # Release the semaphore so other queued operations can
-                        # proceed while this one waits out the FLOOD_WAIT window.
-                        pause = max(fw.seconds, 0.0) + self._fw_margin
-                        if (
-                            self._max_inline_wait is not None
-                            and pause > self._max_inline_wait + 1e-9
-                        ):
-                            raise
-                    fw_attempts += 1
-                    if fw_attempts >= self._max_fw_retries:
-                        return self._store.mark_needs_review(
-                            operation_id,
-                            (
-                                f"FLOOD_WAIT exceeded retry budget "
-                                f"({self._max_fw_retries} attempts, last "
-                                f"pause={fw.seconds:.0f}s)"
-                            ),
-                        )
-                except NeedsReviewError as exc:
-                    return self._store.mark_needs_review(operation_id, str(exc))
-                except Exception as exc:
-                    return self._store.fail_operation(operation_id, str(exc))
-                else:
-                    return self._store.complete_operation(operation_id, result)
-            await self._sleep(pause)
+                        return self._store.complete_operation(operation_id, result)
+                await self._sleep(pause)
 
     async def run_bulk(
         self,
@@ -197,48 +259,50 @@ class WorkerQueue:
         spec: BulkItemSpec,
         handler: ItemHandler,
     ) -> OperationItemRecord:
-        fw_attempts = 0
-        while True:
-            async with self._semaphore:
-                try:
-                    result = await handler(spec)
-                except FloodWaitError as fw:
-                    # When max_inline_wait_seconds is set (HTTP/MCP), fast-fail
-                    # PacedFloodWaitError or long waits so callers return 429 +
-                    # Retry-After. When unset (CLI / background worker), sleep
-                    # for retry_after_seconds (or seconds + margin) and retry so
-                    # long FLOOD_WAIT pauses do not abort bulk operations.
-                    retry_after = getattr(fw, "retry_after_seconds", None)
-                    if retry_after is not None:
-                        if self._max_inline_wait is not None:
-                            raise
-                        pause = max(float(retry_after), 0.0)
+        with budget_retry_scope() as budget_tracker:
+            fw_attempts = 0
+            while True:
+                async with self._semaphore:
+                    budget_tracker.begin_attempt()
+                    try:
+                        result = await handler(spec)
+                    except FloodWaitError as fw:
+                        # When max_inline_wait_seconds is set (HTTP/MCP), fast-fail
+                        # PacedFloodWaitError or long waits so callers return 429 +
+                        # Retry-After. When unset (CLI / background worker), sleep
+                        # for retry_after_seconds (or seconds + margin) and retry so
+                        # long FLOOD_WAIT pauses do not abort bulk operations.
+                        retry_after = getattr(fw, "retry_after_seconds", None)
+                        if retry_after is not None:
+                            if self._max_inline_wait is not None:
+                                raise
+                            pause = max(float(retry_after), 0.0)
+                        else:
+                            # Release the semaphore so concurrent items can keep
+                            # progressing while this one sleeps off the FLOOD_WAIT.
+                            pause = max(fw.seconds, 0.0) + self._fw_margin
+                            if (
+                                self._max_inline_wait is not None
+                                and pause > self._max_inline_wait + 1e-9
+                            ):
+                                raise
+                        fw_attempts += 1
+                        if fw_attempts >= self._max_fw_retries:
+                            return self._store.mark_item_needs_review(
+                                item_id,
+                                (
+                                    f"FLOOD_WAIT exceeded retry budget "
+                                    f"({self._max_fw_retries} attempts, last "
+                                    f"pause={fw.seconds:.0f}s)"
+                                ),
+                            )
+                    except NeedsReviewError as exc:
+                        return self._store.mark_item_needs_review(item_id, str(exc))
+                    except Exception as exc:
+                        return self._store.fail_item(item_id, str(exc))
                     else:
-                        # Release the semaphore so concurrent items can keep
-                        # progressing while this one sleeps off the FLOOD_WAIT.
-                        pause = max(fw.seconds, 0.0) + self._fw_margin
-                        if (
-                            self._max_inline_wait is not None
-                            and pause > self._max_inline_wait + 1e-9
-                        ):
-                            raise
-                    fw_attempts += 1
-                    if fw_attempts >= self._max_fw_retries:
-                        return self._store.mark_item_needs_review(
-                            item_id,
-                            (
-                                f"FLOOD_WAIT exceeded retry budget "
-                                f"({self._max_fw_retries} attempts, last "
-                                f"pause={fw.seconds:.0f}s)"
-                            ),
-                        )
-                except NeedsReviewError as exc:
-                    return self._store.mark_item_needs_review(item_id, str(exc))
-                except Exception as exc:
-                    return self._store.fail_item(item_id, str(exc))
-                else:
-                    return self._store.complete_item(item_id, result)
-            await self._sleep(pause)
+                        return self._store.complete_item(item_id, result)
+                await self._sleep(pause)
 
     async def resume_bulk(
         self,

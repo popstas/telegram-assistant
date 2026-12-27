@@ -34,7 +34,10 @@ from typing import Protocol, TypeVar
 from telegram_assistant.entities.service import EntityRef
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.telegram_client.errors import BudgetExceededError
-from telegram_assistant.worker.queue import FloodWaitError
+from telegram_assistant.worker.queue import (
+    FloodWaitError,
+    get_active_budget_tracker,
+)
 
 _log = get_logger(__name__)
 
@@ -180,10 +183,28 @@ class Pacer:
         follow-up action should wait through waits up to ``max_flood_wait_seconds``
         even when ``max_inline_wait_seconds`` is configured on the pacer.
         """
+        # If this call is a WorkerQueue FLOOD_WAIT retry of an item/operation
+        # whose earlier attempt already consumed budget for this key, reuse
+        # that budget slot (equivalent to consume_budget=False) while still
+        # enforcing slot pacing.
+        tracker = (
+            get_active_budget_tracker()
+            if consume_budget and self._has_budget_limits()
+            else None
+        )
+        tracker_key = self._budget_tracker_key(key) if tracker is not None else None
+        effective_consume_budget = consume_budget
+        if (
+            tracker is not None
+            and tracker_key is not None
+            and tracker.claim_consumed(tracker_key)
+        ):
+            effective_consume_budget = False
+
         # Non-consuming pre-check prevents advancing the pacing gate when the
         # quota is already exhausted, while waiting for the slot BEFORE
         # consuming ensures an inline-wait 429 rejection never burns quota.
-        if consume_budget:
+        if effective_consume_budget:
             self._check_budget_available(key)
         attempts = 0
         budget_consumed = False
@@ -212,9 +233,11 @@ class Pacer:
                 enforce_inline_wait=enforce_inline_wait,
             )
             inline_waited += slot_wait
-            if consume_budget and not budget_consumed:
-                self._check_budget(key)
-                budget_consumed = True
+            if effective_consume_budget and not budget_consumed:
+                if self._check_budget(key):
+                    budget_consumed = True
+                    if tracker is not None and tracker_key is not None:
+                        tracker.record_consumed(tracker_key)
             try:
                 return await op()
             except FloodWaitError as exc:
@@ -263,12 +286,21 @@ class Pacer:
                 await self._sleep(pause)
                 inline_waited += pause
 
-    def _call_budget_fn(self, key: str, method_name: str) -> None:
+    def _has_budget_limits(self) -> bool:
+        return self._gate is not None and (
+            self._hourly_limit > 0 or self._daily_limit > 0
+        )
+
+    def _budget_tracker_key(self, key: str) -> tuple[str | None, str]:
+        gate_path = getattr(self._gate, "_database_path", None)
+        return (str(gate_path) if gate_path is not None else None, key)
+
+    def _call_budget_fn(self, key: str, method_name: str) -> bool:
         if self._gate is None or (self._hourly_limit <= 0 and self._daily_limit <= 0):
-            return
+            return False
         fn = getattr(self._gate, method_name, None)
         if fn is None:
-            return
+            return False
         try:
             fn(
                 key,
@@ -276,16 +308,18 @@ class Pacer:
                 daily_limit=self._daily_limit,
                 now=self._clock(),
             )
+            return True
         except BudgetExceededError:
             raise
         except Exception as gate_exc:
             _log.warning("rate_gate_budget_check_failed", key=key, error=str(gate_exc))
+            return False
 
     def _check_budget_available(self, key: str) -> None:
         self._call_budget_fn(key, "check_budget")
 
-    def _check_budget(self, key: str) -> None:
-        self._call_budget_fn(key, "check_and_consume_budget")
+    def _check_budget(self, key: str) -> bool:
+        return self._call_budget_fn(key, "check_and_consume_budget")
 
     def _effective_interval(self) -> float:
         if self._min_interval <= 0.0 or self._jitter_ratio <= 0.0:

@@ -2098,17 +2098,158 @@ _NOT_FOUND_USER_RPC_CODES = frozenset(
         "USERNAME_INVALID",
     }
 )
+_FALLBACK_USERNAME_RE = re.compile(
+    r"@|(?:https?://)?(?:www\.)?(?:telegram\.(?:me|dog)|t\.me)/(@|\+|joinchat/)?",
+    re.IGNORECASE,
+)
+_FALLBACK_TG_JOIN_RE = re.compile(r"tg://(join)\?invite=", re.IGNORECASE)
+_FALLBACK_VALID_USERNAME_RE = re.compile(
+    r"^[a-z](?:(?!__)\w){1,30}[a-z\d]$", re.IGNORECASE
+)
+_TELETHON_PHONE_STRIP_RE = re.compile(r"[+()\s-]")
+_CANNOT_FIND_ENTITY_RE = re.compile(
+    r'^Cannot find any entity corresponding to "([^"]+)"$'
+)
 
 
-def is_definite_user_not_found(exc: BaseException) -> bool:
+def _fallback_parse_username(username: str) -> tuple[str | None, bool]:
+    """Mirror ``telethon.utils.parse_username`` when Telethon is unavailable."""
+    text = username.strip()
+    match = _FALLBACK_USERNAME_RE.match(text) or _FALLBACK_TG_JOIN_RE.match(text)
+    if match:
+        text = text[match.end() :]
+        if bool(match.group(1)):
+            return text, True
+        text = text.rstrip("/")
+    if _FALLBACK_VALID_USERNAME_RE.match(text):
+        return text.lower(), False
+    return None, False
+
+
+def _parse_telethon_phone(value: str) -> str | None:
+    """Mirror ``telethon.utils.parse_phone`` with a Telethon-free fallback."""
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        from telethon.utils import parse_phone
+    except ImportError:
+        stripped = _TELETHON_PHONE_STRIP_RE.sub("", text)
+        return stripped if stripped.isdigit() else None
+    return parse_phone(text)
+
+
+def _is_phone_like_ref(raw: str) -> bool:
+    """Return ``True`` when ``raw`` matches Telethon's phone grammar or a ``t.me`` phone link.
+
+    Unlike :func:`looks_like_phone` (which strips arbitrary non-digits and
+    requires 10–15 digits), this only accepts phone-formatted strings composed
+    of digits and ``[+()\\s-]`` (matching ``telethon.utils.parse_phone``,
+    including 7–9 digit international numbers like ``+298 123456``) or explicit
+    ``t.me/+<digits>`` links, so invalid usernames containing digits (such as
+    ``@ops-12345678901`` or ``@12345678901``) are never misclassified as phones.
+    """
+    text = str(raw).strip()
+    if not text:
+        return False
+    if _parse_telethon_phone(text) is not None:
+        return True
+    if _TME_PHONE_RE.search(text):
+        return True
+    if text.startswith("@") and text[1:].lstrip().startswith("+"):
+        if _parse_telethon_phone(text[1:]) is not None:
+            return True
+    return False
+
+
+def is_valid_telegram_username(value: str) -> bool:
+    """Return ``True`` when ``value`` parses as a syntactically valid Telegram username.
+
+    Delegates to ``telethon.utils.parse_username`` lazily so :mod:`service`
+    remains importable without Telethon installed, falling back to Telethon's
+    exact username parser otherwise. Invite links (``is_join_chat=True``) are
+    not usernames and return ``False``.
+    """
+    text = str(value).strip()
+    if not text:
+        return False
+    try:
+        from telethon.utils import parse_username
+    except ImportError:
+        parsed, is_join_chat = _fallback_parse_username(text)
+        return parsed is not None and not is_join_chat
+    parsed, is_join_chat = parse_username(text)
+    return parsed is not None and not is_join_chat
+
+
+def is_invalid_username_ref(ref: str | NormalizedMember) -> bool:
+    """Return ``True`` when ``ref`` is a username whose format Telegram rejects.
+
+    Returns ``False`` for numeric user IDs, phone numbers matching Telethon's
+    phone grammar (including 7–9 digit formatted phones like ``+298 123456`` and
+    ``+7-999-000-11-22``), valid ``t.me/`` username URLs, and Telethon's
+    ``me``/``self`` aliases so unresolved phones and valid/special references
+    remain fail-closed.
+    """
+    if isinstance(ref, NormalizedMember):
+        norm = ref
+    else:
+        raw_input = str(ref).strip()
+        if raw_input.lower() in ("me", "self"):
+            return False
+        try:
+            norm = normalize_user_ref(raw_input)
+        except ValueError:
+            return False
+    if norm.kind != "username":
+        return False
+    raw = norm.raw.strip()
+    if raw.lower() in ("me", "self"):
+        return False
+    if _is_phone_like_ref(raw):
+        return False
+    return not is_valid_telegram_username(raw)
+
+
+def _protection_lookup_ref(normalized: NormalizedMember) -> str:
+    """Return the reference string to pass to ``backend.resolve_user_id``.
+
+    Preserves ``me``/``self`` aliases, valid ``t.me/`` username URLs, and
+    formatted phone numbers (so Telethon resolves them rather than seeing a
+    spurious leading ``@``), while keeping ordinary usernames in canonical
+    lowercased ``@username`` form.
+    """
+    raw = normalized.raw.strip()
+    if normalized.kind == "username":
+        if raw.lower() in ("me", "self"):
+            return raw.lower()
+        if _is_phone_like_ref(raw):
+            if raw.startswith("@") and raw[1:].lstrip().startswith("+"):
+                return raw[1:].strip()
+            return raw
+        if not is_valid_telegram_username(normalized.value) and is_valid_telegram_username(raw):
+            return raw
+    return normalized.value
+
+
+def is_definite_user_not_found(
+    exc: BaseException,
+    *,
+    user: str | NormalizedMember | None = None,
+) -> bool:
     """Return ``True`` only when ``exc`` indicates a username definitely does not exist.
+
+    Also treats Telethon's ``Cannot find any entity corresponding to ...``
+    ``ValueError`` as definite "not found" when the referenced username fails
+    ``telethon.utils.parse_username`` (e.g. ``@ops-backup`` or ``@ab``), where
+    Telethon skips the network RPC and raises locally.
 
     Phone lookups absent from contacts (``Cannot find any entity corresponding to``),
     local session-cache misses (``Could not find the input entity for``), and
     transient network/RPC failures (``ConnectionError``, ``TimeoutError``,
     ``OSError``, generic ``RPCError``) must return ``False`` so protected-member
     checks fail closed unless Telegram definitively reports a nonexistent/invalid
-    username.
+    username or the username format itself is invalid.
     """
     if isinstance(exc, ProtectedUserNotFoundError):
         return True
@@ -2139,6 +2280,12 @@ def is_definite_user_not_found(exc: BaseException) -> bool:
         upper = msg.upper()
         if any(code in upper for code in _NOT_FOUND_USER_RPC_CODES):
             return True
+        if "Cannot find any entity corresponding to " in msg:
+            if user is not None and is_invalid_username_ref(user):
+                return True
+            match = _CANNOT_FIND_ENTITY_RE.match(msg.strip())
+            if match is not None and is_invalid_username_ref(match.group(1)):
+                return True
     return False
 
 
@@ -2156,7 +2303,7 @@ async def _resolve_uid_for_protection(
     resolve_fn = getattr(backend, "resolve_user_id", None)
     if not callable(resolve_fn):
         return None
-    res = await resolve_fn(normalized.value)
+    res = await resolve_fn(_protection_lookup_ref(normalized))
     return int(res) if res is not None else None
 
 
@@ -2176,19 +2323,20 @@ async def check_protected_member(
         user if isinstance(user, NormalizedMember) else normalize_user_ref(user)
     )
     protected_norm: list[NormalizedMember] = []
-    protected_values: set[str] = set()
+    protected_keys: set[str] = set()
     for entry in protected_users:
         try:
             norm_entry = normalize_user_ref(entry)
         except ValueError:
             continue
-        if norm_entry.value not in protected_values:
-            protected_values.add(norm_entry.value)
+        entry_key = _protection_lookup_ref(norm_entry).lower()
+        if entry_key not in protected_keys:
+            protected_keys.add(entry_key)
             protected_norm.append(norm_entry)
-    if not protected_values:
+    if not protected_keys:
         return []
 
-    matched = normalized.value in protected_values
+    matched = _protection_lookup_ref(normalized).lower() in protected_keys
     target_unverified_reason: str | None = None
     unverified_entries: list[tuple[str, str]] = []
     if (
@@ -2220,6 +2368,13 @@ async def check_protected_member(
 
             if not matched:
                 for norm_entry in resolvable_entries:
+                    if is_invalid_username_ref(norm_entry):
+                        logger.warning(
+                            "protected_member_entry_not_found entry=%s reason=%s",
+                            norm_entry.value,
+                            "invalid Telegram username format",
+                        )
+                        continue
                     try:
                         uid = await _resolve_uid_for_protection(norm_entry, backend)
                     except (AccountSafetyError, FloodWaitError):
@@ -2227,7 +2382,7 @@ async def check_protected_member(
                     except Exception as exc:
                         if (
                             norm_entry.kind == "username"
-                            and is_definite_user_not_found(exc)
+                            and is_definite_user_not_found(exc, user=norm_entry)
                         ):
                             logger.warning(
                                 "protected_member_entry_not_found entry=%s reason=%s",

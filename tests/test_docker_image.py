@@ -13,6 +13,7 @@ it needs the Docker daemon. The assertions here keep the Dockerfile and
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from telegram_assistant.health import DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
@@ -92,6 +95,62 @@ def test_compose_mounts_data_and_publishes_8085() -> None:
     assert test_clause, "compose service must declare a healthcheck"
     joined = " ".join(test_clause) if isinstance(test_clause, list) else test_clause
     assert "/health" in joined
+
+
+def _parse_compose_duration_seconds(value: str | int | float) -> float:
+    """Parse a Docker Compose duration string (e.g. ``20s``, ``1m30s``) into seconds."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = value.strip()
+    unit_seconds = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    tokens = list(re.finditer(r"(\d+(?:\.\d+)?)(ms|s|m|h)", text))
+    assert tokens and "".join(m.group(0) for m in tokens) == text, (
+        f"unsupported Docker Compose duration: {value!r}"
+    )
+    return sum(float(m.group(1)) * unit_seconds[m.group(2)] for m in tokens)
+
+
+def test_compose_healthcheck_timeouts_exceed_telegram_probe_timeout() -> None:
+    """Healthcheck timeouts must leave headroom above ``DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS``.
+
+    When Telegram hangs, ``/health`` waits up to ``DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS``
+    (single-account probe or concurrent ``asyncio.gather`` in multi-account mode) and then
+    returns HTTP 200 with ``status == "degraded"``. Both the ``urlopen`` timeout and Docker's
+    ``healthcheck.timeout`` must exceed that threshold so the container is not falsely marked
+    unhealthy while the HTTP service itself is alive.
+    """
+    payload = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
+    healthcheck = payload["services"]["telegram-assistant"]["healthcheck"]
+    test_clause = healthcheck["test"]
+    joined = " ".join(test_clause) if isinstance(test_clause, list) else test_clause
+
+    match = re.search(r"urlopen\([^)]*timeout\s*=\s*(\d+(?:\.\d+)?)", joined)
+    assert match is not None, f"could not find urlopen(..., timeout=...) in {joined!r}"
+    urlopen_timeout = float(match.group(1))
+    compose_timeout = _parse_compose_duration_seconds(healthcheck["timeout"])
+    compose_interval = _parse_compose_duration_seconds(healthcheck["interval"])
+
+    assert urlopen_timeout > DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS, (
+        f"compose healthcheck urlopen timeout ({urlopen_timeout}s) must exceed "
+        f"DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS ({DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS}s)"
+    )
+    assert urlopen_timeout >= DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS + 2.0, (
+        f"compose healthcheck urlopen timeout ({urlopen_timeout}s) needs headroom above "
+        f"DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS ({DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS}s) "
+        "so HTTP 200 degraded can be returned"
+    )
+    assert compose_timeout > DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS, (
+        f"compose healthcheck.timeout ({compose_timeout}s) must exceed "
+        f"DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS ({DEFAULT_TELEGRAM_PROBE_TIMEOUT_SECONDS}s)"
+    )
+    assert compose_timeout > urlopen_timeout, (
+        f"compose healthcheck.timeout ({compose_timeout}s) must exceed urlopen timeout "
+        f"({urlopen_timeout}s) for Python startup and HTTP round-trip headroom"
+    )
+    assert compose_interval > compose_timeout, (
+        f"compose healthcheck.interval ({compose_interval}s) must exceed "
+        f"healthcheck.timeout ({compose_timeout}s)"
+    )
 
 
 def test_smoke_script_is_present_and_executable() -> None:
