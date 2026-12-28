@@ -2106,6 +2106,12 @@ _FALLBACK_TG_JOIN_RE = re.compile(r"tg://(join)\?invite=", re.IGNORECASE)
 _FALLBACK_VALID_USERNAME_RE = re.compile(
     r"^[a-z](?:(?!__)\w){1,30}[a-z\d]$", re.IGNORECASE
 )
+# A bare handle, a ``t.me/<handle>`` link or an invite link, with nothing else.
+_HANDLE_LIKE_RE = re.compile(
+    r"@?(?:(?:https?://)?(?:www\.)?(?:telegram\.(?:me|dog)|t\.me)/(?:\+|joinchat/)?"
+    r"|tg://join\?invite=)?[a-z0-9_-]+/?",
+    re.IGNORECASE | re.ASCII,
+)
 _TELETHON_PHONE_STRIP_RE = re.compile(r"[+()\s-]")
 _CANNOT_FIND_ENTITY_RE = re.compile(
     r'^Cannot find any entity corresponding to "([^"]+)"$'
@@ -2183,7 +2189,13 @@ def is_valid_telegram_username(value: str) -> bool:
 
 
 def is_invalid_username_ref(ref: str | NormalizedMember) -> bool:
-    """Return ``True`` when ``ref`` is a username whose format Telegram rejects.
+    """Return ``True`` when ``ref`` cannot name any Telegram user.
+
+    Only a plain handle Telegram rejects (``@ops-backup``, ``@ab``,
+    ``t.me/bad-name``) or an invite link qualifies. Links with extra path or
+    query parts, ``tg://`` user URLs, dotted phones and typos such as
+    ``@alice,`` still point at a real person, so they return ``False`` and
+    protected-member checks fail closed until the entry is fixed.
 
     Returns ``False`` for numeric user IDs, phone numbers matching Telethon's
     phone grammar (including 7–9 digit formatted phones like ``+298 123456`` and
@@ -2208,7 +2220,9 @@ def is_invalid_username_ref(ref: str | NormalizedMember) -> bool:
         return False
     if _is_phone_like_ref(raw):
         return False
-    return not is_valid_telegram_username(raw)
+    if is_valid_telegram_username(raw) or is_valid_telegram_username(norm.value):
+        return False
+    return _HANDLE_LIKE_RE.fullmatch(norm.value) is not None
 
 
 def _protection_lookup_ref(normalized: NormalizedMember) -> str:

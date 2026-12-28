@@ -1,7 +1,13 @@
 # Changelog
 
 
-## v1.0.0 - 2026-12-15
+## v1.0.1 - 2026-12-28
+
+### Bug Fixes
+
+- members: Fail closed on malformed but identifiable protected entries (links with path or query, `tg://` URLs, dotted phones, typos) instead of skipping them
+
+## v1.0.0 - 2026-12-28
 
 ### Features
 
