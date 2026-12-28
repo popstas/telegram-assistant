@@ -1,8 +1,25 @@
 # `groups` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`groups` / `create`](#groups--create)
+  - [`groups` / `set-layout`](#groups--set-layout)
+  - [`groups` / `get-layout`](#groups--get-layout)
+  - [`groups` / `rename`](#groups--rename)
+  - [`groups` / `backfill-admins`](#groups--backfill-admins)
+  - [`groups` / `backfill-bots`](#groups--backfill-bots)
+- [Scenarios](#scenarios)
+  - [`groups create`](#groups-create)
+  - [`groups set-layout`](#groups-set-layout)
+  - [`groups get-layout`](#groups-get-layout)
+  - [`groups rename`](#groups-rename)
+  - [`groups backfill-admins` / `groups backfill-bots`](#groups-backfill-admins--groups-backfill-bots)
 
 ## Extraction and flag rules
 
@@ -12,7 +29,10 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   lists (`--manager` is an alias for `--member` — same regular-member
   role, just a separate bucket), optional `--contact "<phone>|<name>"`
   entries (repeatable) for users only reachable by phone, optional
-  `--about`, optional
+  `--about`, optional `--reserve-admin` / `--reserve-member` / `--no-reserve`,
+  optional `--no-invite-link`, `--no-topics`, `--skip-folder`,
+  optional `--invite-only` / `--no-invite-only` (anti-ban mode: skip direct
+  phone imports/invites and rely on invite links), optional
   `--topics-layout` (`list` or `tabs`) when the human names how topics
   should open. `--external-ref` is the generic idempotency anchor;
   `--planfix-task-id` is a backward-compat alias that maps onto it.
@@ -42,14 +62,15 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   formats like `89222222222`, `+7-922-222-22-22`, and `t.me` phone
   links all collapse to `+<digits>`); the dry-run plan shows the
   canonical phone. Each contact is imported into the technical account's
-  Telegram contacts (so the user becomes resolvable) and then added as a
-  regular member — a phone with no Telegram account is recorded in
-  `skipped`/`contacts_imported` and the group is still created.
+  Telegram contacts (unless `--invite-only` / `invite_only` config is active)
+  and then added as a regular member — a phone with no Telegram account is
+  recorded in `skipped`/`contacts_imported` and the group is still created.
 - Confirmation: required after dry-run.
 - Typical errors: `group create requires external_ref or non-empty
   title`, `invalid --contact ...: expected "<phone>|<name>"`,
   `invalid phone reference: ...` (un-normalisable phone), folder errors
-  from `resolve_folder`, `GroupCreateFailed`, `GroupCreateNeedsReview`.
+  from `resolve_folder`, `GroupCreateFailed`, `GroupCreateNeedsReview`,
+  `InviteOnlyViolationError`, `PeerFloodAccountError`.
 
 #### `groups` / `set-layout`
 
@@ -89,9 +110,11 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
 - Required flags: exactly one chat reference and `--new-title`.
 - From config: `--folder-name` default when resolving `--chat-name`.
 - Temp file: no.
-- Automation: none — WRITE-gated state change. Run `--dry-run` first
-  (resolves + validates without renaming), show the plan, wait for
-  confirmation, then run without `--dry-run`. Map «переименуй чат X в
+- Automation: none — WRITE-gated state change (supports both
+  supergroups/channels via `channels.EditTitleRequest` and legacy `basic_group`
+  chats via `messages.EditChatTitleRequest`). Run `--dry-run` first (resolves
+  + validates without renaming), show the plan,
+  wait for confirmation, then run without `--dry-run`. Map «переименуй чат X в
   "Новое название"» → `--entity X --new-title "Новое название"`. The
   operation is idempotent on the target title — replaying the same rename
   completes immediately; a different title is a fresh operation.
@@ -101,6 +124,39 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   `GroupRenameFailed` (Telethon error captured on the operation row),
   `access denied ...` (exit code 3), entity not-found / ambiguous (exit
   code 2).
+
+#### `groups` / `backfill-admins`
+
+- Extract: optional `--chat-id` (repeatable; defaults to all stored groups),
+  optional `--reserve-admin` (repeatable), optional `--rank`,
+  `--step-delay`, `--group-delay`.
+- Required flags: none when `telegram.reserve_admins` is configured;
+  otherwise at least one `--reserve-admin`.
+- From config: reserve admins default from `telegram.reserve_admins`; pacing
+  delays from safety defaults.
+- Temp file: no.
+- Automation: bulk operation — ensures configured reserve pool admins are
+  present and promoted with `add_admins=True` across groups. Always run
+  `--dry-run` first and show the target group count and reserve admin list.
+- Confirmation: required (bucket 3 — bulk).
+- Typical errors: no reserve admins configured, `PeerFloodAccountError`
+  (aborts immediately and quarantines account), `access denied ...` (exit 3).
+
+#### `groups` / `backfill-bots`
+
+- Extract: optional `--chat-id` (repeatable; defaults to stored groups),
+  optional `--reserve-bot` (repeatable, e.g. `@planfix_bot`), optional
+  `--as-admin`, `--rank`, `--step-delay`, `--group-delay`.
+- Required flags: none when reserve bots are configured; otherwise at least
+  one `--reserve-bot`.
+- From config: reserve bots/members default from config (`telegram.reserve_members`).
+- Temp file: no.
+- Automation: bulk operation — ensures configured bots are present (and
+  optionally promoted with `--as-admin`) across groups. Always run
+  `--dry-run` first and show the group count and bot list.
+- Confirmation: required (bucket 3 — bulk).
+- Typical errors: no bots supplied/configured, `PeerFloodAccountError`,
+  `access denied ...` (exit 3).
 
 
 ## Scenarios
@@ -205,3 +261,26 @@ Request: «Переименуй чат Клиент / проект в "Клие�
    `--dry-run`. On `needs_review` (FLOOD_WAIT) point the human at
    `operations retry`; do not auto-retry.
 
+### `groups backfill-admins` / `groups backfill-bots`
+
+Request: «Проверь, что @manager_username есть админом во всех группах, и докинь @planfix_bot куда не хватает.»
+
+1. Resource/action: `groups` / `backfill-admins` (or `groups` / `backfill-bots`).
+2. Dry-run first:
+
+   ```bash
+   telegram-assistant groups backfill-admins \
+     --reserve-admin @manager_username \
+     --dry-run
+   ```
+
+   ```bash
+   telegram-assistant groups backfill-bots \
+     --reserve-bot @planfix_bot \
+     --as-admin \
+     --dry-run
+   ```
+
+3. Show how many groups will be processed, which reserve accounts/bots are
+   targeted, and any pacing delays.
+4. Wait for explicit confirmation, then re-run without `--dry-run`.

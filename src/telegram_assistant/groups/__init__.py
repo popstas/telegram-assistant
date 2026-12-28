@@ -1,6 +1,11 @@
 """Group-creation domain shared by HTTP, CLI, and the worker."""
 
 from telegram_assistant.groups.service import (
+    BackfillGroupEntry,
+    BackfillReserveAdminsRequest,
+    BackfillReserveAdminsResult,
+    BackfillReserveBotsRequest,
+    BackfillReserveBotsResult,
     ContactSpec,
     GroupBackend,
     GroupCreateFailed,
@@ -19,6 +24,8 @@ from telegram_assistant.groups.service import (
     GroupRenameResult,
     LayoutSetRequest,
     LayoutSetResult,
+    backfill_reserve_admins,
+    backfill_reserve_bots,
     create_group,
     destination_folder,
     get_topics_layout,
@@ -27,6 +34,11 @@ from telegram_assistant.groups.service import (
 )
 
 __all__ = [
+    "BackfillGroupEntry",
+    "BackfillReserveAdminsRequest",
+    "BackfillReserveAdminsResult",
+    "BackfillReserveBotsRequest",
+    "BackfillReserveBotsResult",
     "ContactSpec",
     "GroupBackend",
     "GroupCreateFailed",
@@ -45,6 +57,8 @@ __all__ = [
     "GroupRenameResult",
     "LayoutSetRequest",
     "LayoutSetResult",
+    "backfill_reserve_admins",
+    "backfill_reserve_bots",
     "create_group",
     "destination_folder",
     "get_topics_layout",

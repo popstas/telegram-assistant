@@ -21,6 +21,7 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.notifications import (
@@ -33,10 +34,7 @@ from telegram_assistant.worker.queue import FloodWaitError
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail={"error": "needs_review", "message": str(exc)},
-    )
+    return translate_flood_wait_http(exc)
 
 
 class _TargetBody(BaseModel):
@@ -154,6 +152,8 @@ async def _resolve_target(
         )
     except FolderError as exc:
         raise _translate_folder_error(exc) from exc
+    except FloodWaitError as exc:
+        raise _translate_flood_wait(exc) from exc
     return chat.chat_id, chat.title
 
 

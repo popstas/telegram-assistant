@@ -55,6 +55,11 @@ logging:
   level: INFO
 YAML
 
+# Container runs as uid 1000 (`app`) while `mktemp -d` creates mode 0700 owned
+# by the host runner user, so relax directory/config permissions for read/write.
+chmod 777 "${DATA_DIR}"
+chmod 644 "${DATA_DIR}/config.yml"
+
 echo ">>> building image ${IMAGE_TAG}"
 docker build -t "${IMAGE_TAG}" "${REPO_ROOT}"
 

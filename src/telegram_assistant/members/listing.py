@@ -42,9 +42,12 @@ class Participant:
     last_name: str | None
     is_bot: bool
     role: str
+    admin_rights: dict[str, bool] | None = None
+    banned_rights: dict[str, bool] | None = None
+    rank: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "user_id": self.user_id,
             "username": self.username,
             "first_name": self.first_name,
@@ -52,6 +55,13 @@ class Participant:
             "is_bot": self.is_bot,
             "role": self.role,
         }
+        if self.admin_rights is not None:
+            payload["admin_rights"] = dict(self.admin_rights)
+        if self.banned_rights is not None:
+            payload["banned_rights"] = dict(self.banned_rights)
+        if self.rank is not None:
+            payload["rank"] = self.rank
+        return payload
 
 
 @dataclass(frozen=True)

@@ -43,6 +43,9 @@ class AlertType(StrEnum):
     OPERATION_NEEDS_REVIEW = "operation_needs_review"
     DEFAULT_FOLDER_UNAVAILABLE = "default_folder_unavailable"
     ERROR_RATE_ABOVE_THRESHOLD = "error_rate_above_threshold"
+    ACCOUNT_FROZEN = "account_frozen"
+    ACCOUNT_BANNED = "account_banned"
+    ACCOUNT_PEER_FLOOD = "account_peer_flood"
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@ with ``--dry-run``. This file:
   ``--dry-run`` (``members bulk-remove``), so the contract has at least
   one passing reference implementation before Tasks 2..4 wire it into
   the remaining commands;
-- pins the audit decision that read-only commands (``auth``, ``health``,
+- pins the audit decision that read-only commands (``accounts list``, ``health``,
   ``folders inspect``, ``operations status``, ``version``) must NOT
   expose ``--dry-run``.
 """
@@ -45,7 +45,7 @@ DRY_RUN_REQUIRED_KEYS: tuple[str, ...] = (
 
 # Commands that must NOT expose --dry-run (read-only by design).
 READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
-    ("auth",),
+    ("accounts", "list"),
     ("health",),
     ("version",),
     ("folders", "inspect"),

@@ -18,7 +18,6 @@ import pytest
 
 from telegram_assistant.groups.service import (
     GroupLayoutSetFailed,
-    GroupLayoutSetNeedsReview,
     LayoutSetRequest,
     _layout_to_tabs,
     _tabs_to_layout,
@@ -308,16 +307,38 @@ async def test_chat_exists_false_on_known_gone_errors(exc_name: str) -> None:
 
 @pytest.mark.asyncio
 async def test_chat_exists_false_when_entity_unresolvable() -> None:
-    # ``get_input_entity`` raises ValueError when it cannot resolve the peer.
-    class _Unresolvable:
+    from telethon.errors import ChatIdInvalidError
+    from telethon.tl.functions.messages import GetFullChatRequest
+
+    # Marked supergroup ID: ``get_input_entity`` raises ValueError and no RPC runs.
+    class _UnresolvableMarked:
         async def get_input_entity(self, chat_id: int) -> Any:
             raise ValueError("Cannot find any entity corresponding to ...")
 
         async def __call__(self, request: Any) -> Any:  # pragma: no cover
             raise AssertionError("request should not run after resolve failure")
 
-    backend = TelethonGroupBackend(_Unresolvable())
-    assert await backend.chat_exists(chat_id=1) is False
+    assert await TelethonGroupBackend(_UnresolvableMarked()).chat_exists(chat_id=-1001) is False
+
+    # Bare positive ID: fallback GetFullChatRequest reports ChatIdInvalidError
+    # (GetFullChannelRequest must not run) and chat_exists returns False.
+    class _UnresolvableBare:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def get_input_entity(self, chat_id: int) -> Any:
+            raise ValueError("Cannot find any entity corresponding to ...")
+
+        async def __call__(self, request: Any) -> Any:
+            self.calls.append(request)
+            if isinstance(request, GetFullChatRequest):
+                raise ChatIdInvalidError(request=request)
+            raise AssertionError(f"unexpected request: {request!r}")
+
+    bare_client = _UnresolvableBare()
+    assert await TelethonGroupBackend(bare_client).chat_exists(chat_id=1) is False
+    assert len(bare_client.calls) == 1
+    assert isinstance(bare_client.calls[0], GetFullChatRequest)
 
 
 @pytest.mark.asyncio
@@ -493,21 +514,21 @@ async def test_set_topics_layout_distinct_keys_per_layout(
 
 
 @pytest.mark.asyncio
-async def test_set_topics_layout_flood_wait_marks_needs_review(
+async def test_set_topics_layout_flood_wait_deletes_row_and_reraises(
     store: OperationStore,
 ) -> None:
     backend = _FakeGroupBackend(set_error=FloodWaitError(seconds=12.0))
     request = LayoutSetRequest(telegram_chat_id=-100, layout="tabs")
 
-    with pytest.raises(GroupLayoutSetNeedsReview):
+    with pytest.raises(FloodWaitError):
         await set_topics_layout(backend=backend, store=store, request=request)
 
-    # Replay raises NeedsReview, not FloodWaitError, and never hits the
-    # backend again.
+    # Pending row was deleted so a subsequent retry succeeds cleanly.
     backend2 = _FakeGroupBackend()
-    with pytest.raises(GroupLayoutSetNeedsReview):
-        await set_topics_layout(backend=backend2, store=store, request=request)
-    assert backend2.set_calls == []
+    result, op = await set_topics_layout(backend=backend2, store=store, request=request)
+    assert op.status is OperationStatus.COMPLETED
+    assert result.layout == "tabs"
+    assert backend2.set_calls == [(-100, True)]
 
 
 @pytest.mark.asyncio

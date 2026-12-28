@@ -437,7 +437,9 @@ def test_swap_builds_rate_gate_when_pacing_enabled(
     )
 
     with TestClient(app):
-        assert app.state.rate_gate_store is None
+        # RateGateStore is always initialized best-effort (even with pin_interval=0)
+        # so TTL pacing and safety quarantine persistence remain available.
+        assert app.state.rate_gate_store is not None
         _swap(
             app,
             cfg_path,

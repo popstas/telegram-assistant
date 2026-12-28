@@ -10,11 +10,21 @@ is a flag on ``Channel``, not on ``ChannelFull``, which is why
 
 from __future__ import annotations
 
+import inspect
+import io
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
-from telegram_assistant.chats.service import ChatInfo
-from telegram_assistant.telegram_client.errors import translate_flood_wait
+from telegram_assistant.chats.service import (
+    DEFAULT_BANNED_RIGHT_FIELDS,
+    AdminLogEntry,
+    ChatInfo,
+)
+from telegram_assistant.members.service import BasicGroupUnsupportedError
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
+from telegram_assistant.telegram_client.errors import translate_rpc_error
+from telegram_assistant.telegram_client.rights import build_rights
 
 #: Never leaves the process: a peer credential, not metadata.
 _REDACTED_RAW_KEYS = frozenset({"access_hash"})
@@ -229,14 +239,14 @@ class TelethonChatInspectBackend:
 
     async def inspect_chat(self, *, chat_id: int, raw: bool) -> ChatInfo:
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             # Same shape as the two GetFull* branches below: re-raise the
             # original untouched when there is nothing to translate.
             # ``translate_flood_wait`` returns the *same object* then, so an
             # unconditional ``raise translated from exc`` would set
             # ``exc.__cause__ is exc``.
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -261,7 +271,7 @@ class TelethonChatInspectBackend:
                 functions.channels.GetFullChannelRequest(channel=peer)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # The peer resolved (get_input_entity succeeded) but Telegram
@@ -352,7 +362,7 @@ class TelethonChatInspectBackend:
                 functions.messages.GetFullChatRequest(chat_id=peer.chat_id)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Same shape as the channel branch above: the peer resolved but
@@ -407,7 +417,7 @@ class TelethonChatInspectBackend:
             # As above: re-raise the original untouched rather than
             # ``raise exc from exc``. There is no forbidden-peer branch here —
             # a user's Full fetch has no ChannelPrivateError analogue.
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -474,9 +484,9 @@ class TelethonChatTtlBackend:
 
     async def _peer(self, chat_id: int) -> tuple[Any, str]:
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             raise
@@ -510,7 +520,7 @@ class TelethonChatTtlBackend:
         try:
             result = await self._client(request)
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Mirrors the inspect adapter's two forbidden-Full-fetch branches
@@ -534,7 +544,7 @@ class TelethonChatTtlBackend:
                 functions.messages.SetHistoryTTLRequest(peer=peer, period=period)
             )
         except Exception as exc:
-            translated = translate_flood_wait(exc)
+            translated = translate_rpc_error(exc)
             if translated is not exc:
                 raise translated from exc
             # Proven live 2026-08-05 (Migragate): Telegram answered with a
@@ -548,4 +558,695 @@ class TelethonChatTtlBackend:
             raise
 
 
-__all__ = ["TelethonChatInspectBackend", "TelethonChatTtlBackend"]
+def _is_not_modified_error(exc: BaseException, *markers: str) -> bool:
+    name = type(exc).__name__
+    msg = str(getattr(exc, "message", "") or exc)
+    return name in markers or any(marker in msg for marker in markers)
+
+
+def _summarize_admin_log_action(action: Any) -> str:
+    """Produce a short human-readable summary for one Telethon admin log action."""
+    if action is None:
+        return "unknown"
+    action_type = type(action).__name__
+    prev_val = getattr(action, "prev_value", None)
+    new_val = getattr(action, "new_value", None)
+    if prev_val is not None and new_val is not None:
+        return f"{action_type}: {prev_val!r} -> {new_val!r}"
+    if new_val is not None:
+        return f"{action_type}: {new_val!r}"
+
+    new_topic = getattr(action, "new_topic", None) or getattr(action, "topic", None)
+    if new_topic is not None:
+        tid = getattr(new_topic, "id", None)
+        title = getattr(new_topic, "title", None)
+        return f"{action_type}: topic_id={tid} title={title!r}"
+
+    msg = getattr(action, "new_message", None) or getattr(action, "message", None)
+    if msg is not None:
+        mid = getattr(msg, "id", None)
+        return f"{action_type}: message_id={mid}"
+
+    participant = getattr(action, "new_participant", None) or getattr(
+        action, "participant", None
+    )
+    if participant is not None:
+        uid = getattr(participant, "user_id", None)
+        return f"{action_type}: user_id={uid}"
+
+    if hasattr(action, "new_banned_rights") or hasattr(action, "prev_banned_rights"):
+        return f"{action_type}: updated default banned rights"
+
+    return action_type
+
+
+class TelethonChatManageBackend:
+    """Adapter from Telethon ``TelegramClient`` to :class:`ChatManageBackend`."""
+
+    def __init__(self, client: Any, *, account_id: str | None = None) -> None:
+        self._client = client
+        self._account_id = account_id
+
+    def _raise_translated(self, exc: BaseException) -> NoReturn:
+        translated = translate_rpc_error(exc, account_id=self._account_id)
+        if translated is not exc:
+            raise translated from exc
+        raise exc
+
+    async def _peer(self, chat_id: int) -> Any:
+        try:
+            return await resolve_chat_input_entity(self._client, chat_id)
+        except Exception as exc:
+            self._raise_translated(exc)
+
+    async def _call_rpc(
+        self,
+        request: Any,
+        *,
+        not_modified_markers: tuple[str, ...] = (
+            "ChatNotModifiedError",
+            "CHAT_NOT_MODIFIED",
+        ),
+    ) -> Any:
+        try:
+            return await self._client(request)
+        except Exception as exc:
+            if not_modified_markers and _is_not_modified_error(
+                exc, *not_modified_markers
+            ):
+                return None
+            self._raise_translated(exc)
+
+    async def inspect_chat(self, *, chat_id: int, raw: bool = False) -> ChatInfo:
+        return await TelethonChatInspectBackend(self._client).inspect_chat(
+            chat_id=chat_id, raw=raw
+        )
+
+    async def get_chat_about(self, *, chat_id: int) -> str | None:
+        info = await self.inspect_chat(chat_id=chat_id, raw=False)
+        return info.about
+
+    async def edit_chat_about(self, *, chat_id: int, about: str) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.messages.EditChatAboutRequest(peer=peer, about=about),
+            not_modified_markers=(
+                "ChatAboutNotModifiedError",
+                "CHAT_ABOUT_NOT_MODIFIED",
+            ),
+        )
+
+    async def _require_channel_peer(self, chat_id: int, *, operation: str) -> Any:
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChat":
+            raise BasicGroupUnsupportedError(
+                f"Telegram basic groups do not support {operation}; "
+                "run `chats migrate-to-supergroup` first"
+            )
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support {operation} "
+                f"(resolved to {kind}); supergroup/channel required"
+            )
+        return peer
+
+    async def leave_chat(self, *, chat_id: int) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot be left as a group/channel (resolved to {kind})"
+            )
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.DeleteChatUserRequest(
+                chat_id=peer.chat_id,
+                user_id=types.InputUserSelf(),
+            )
+        else:
+            request = functions.channels.LeaveChannelRequest(channel=peer)
+        await self._call_rpc(request, not_modified_markers=())
+
+    async def set_slowmode(self, *, chat_id: int, seconds: int) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="slowmode")
+        await self._call_rpc(
+            functions.channels.ToggleSlowModeRequest(channel=peer, seconds=seconds)
+        )
+
+    async def set_noforwards(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        await self._call_rpc(
+            functions.messages.ToggleNoForwardsRequest(peer=peer, enabled=enabled)
+        )
+
+    async def set_hidden_prehistory(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="hidden_prehistory")
+        await self._call_rpc(
+            functions.channels.TogglePreHistoryHiddenRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
+    async def set_participants_hidden(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(
+            chat_id, operation="participants_hidden"
+        )
+        await self._call_rpc(
+            functions.channels.ToggleParticipantsHiddenRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
+    async def set_antispam(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="antispam")
+        await self._call_rpc(
+            functions.channels.ToggleAntiSpamRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_join_to_send(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="join_to_send")
+        await self._call_rpc(
+            functions.channels.ToggleJoinToSendRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_join_request(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="join_request")
+        await self._call_rpc(
+            functions.channels.ToggleJoinRequestRequest(channel=peer, enabled=enabled)
+        )
+
+    async def set_forum_enabled(self, *, chat_id: int, enabled: bool) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(chat_id, operation="forum_enabled")
+        toggle_cls = functions.channels.ToggleForumRequest
+        params = inspect.signature(toggle_cls.__init__).parameters
+        kwargs: dict[str, Any] = {"channel": peer, "enabled": enabled}
+        if "tabs" in params:
+            kwargs["tabs"] = bool(enabled)
+        if "sidebar" in params:
+            kwargs["sidebar"] = False
+        try:
+            req = toggle_cls(**kwargs)
+        except TypeError:
+            req = toggle_cls(channel=peer, enabled=enabled)
+        await self._call_rpc(req)
+
+    async def set_view_forum_as_messages(
+        self, *, chat_id: int, enabled: bool
+    ) -> None:
+        from telethon.tl import functions
+
+        peer = await self._require_channel_peer(
+            chat_id, operation="view_forum_as_messages"
+        )
+        await self._call_rpc(
+            functions.channels.ToggleViewForumAsMessagesRequest(
+                channel=peer, enabled=enabled
+            )
+        )
+
+    async def set_signatures(
+        self,
+        *,
+        chat_id: int,
+        signatures_enabled: bool | None = None,
+        profiles_enabled: bool | None = None,
+    ) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerChat", "InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support channel signatures "
+                f"(resolved to {kind}); supergroup/channel required"
+            )
+
+        eff_signatures = signatures_enabled
+        eff_profiles = profiles_enabled
+        if (eff_signatures is None) != (eff_profiles is None):
+            fetched = await self._call_rpc(
+                functions.channels.GetFullChannelRequest(channel=peer),
+                not_modified_markers=(),
+            )
+            full = getattr(fetched, "full_chat", None)
+            entity = (
+                _shallow_for(fetched, full, "chats")
+                if full is not None
+                else next(iter(getattr(fetched, "chats", None) or ()), None)
+            )
+            if eff_signatures is None:
+                eff_signatures = bool(getattr(entity, "signatures", False))
+            if eff_profiles is None:
+                eff_profiles = bool(getattr(entity, "signature_profiles", False))
+
+        await self._call_rpc(
+            functions.channels.ToggleSignaturesRequest(
+                channel=peer,
+                signatures_enabled=bool(eff_signatures),
+                profiles_enabled=bool(eff_profiles),
+            )
+        )
+
+    async def set_discussion_group(
+        self, *, chat_id: int, group_ref: str | int | None
+    ) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerChat", "InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot configure a discussion group "
+                f"(resolved to {kind}); channel required"
+            )
+
+        if group_ref is None:
+            group_peer: Any = types.InputChannelEmpty()
+        else:
+            ref: str | int = group_ref
+            if isinstance(ref, str):
+                stripped = ref.strip()
+                digits = stripped[1:] if stripped.startswith("-") else stripped
+                if digits.isdigit():
+                    ref = int(stripped)
+            try:
+                group_peer = await resolve_chat_input_entity(self._client, ref)
+            except Exception as exc:
+                self._raise_translated(exc)
+            group_kind = type(group_peer).__name__
+            if group_kind == "InputPeerChat":
+                raise ValueError(
+                    "discussion group must be a supergroup, not a basic group; "
+                    "run `chats migrate-to-supergroup` first"
+                )
+            if group_kind in {"InputPeerUser", "InputPeerSelf"}:
+                raise ValueError(
+                    f"discussion group {group_ref!r} is not a supergroup "
+                    f"(resolved to {group_kind})"
+                )
+
+        await self._call_rpc(
+            functions.channels.SetDiscussionGroupRequest(
+                broadcast=peer,
+                group=group_peer,
+            )
+        )
+
+    async def migrate_to_supergroup(self, *, chat_id: int) -> int:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChannel":
+            raise ValueError(
+                f"chat {chat_id} is already a supergroup or channel (resolved to {kind})"
+            )
+        if kind != "InputPeerChat":
+            raise ValueError(
+                f"chat {chat_id} is not a basic group and cannot be migrated "
+                f"(resolved to {kind})"
+            )
+
+        result = await self._call_rpc(
+            functions.messages.MigrateChatRequest(chat_id=peer.chat_id),
+            not_modified_markers=(),
+        )
+        chats = list(getattr(result, "chats", None) or ())
+        target = next(
+            (
+                c
+                for c in chats
+                if type(c).__name__ == "Channel" and getattr(c, "id", None) is not None
+            ),
+            None,
+        )
+        if target is None:
+            target = next(
+                (
+                    c
+                    for c in chats
+                    if getattr(c, "id", None) is not None
+                    and (
+                        getattr(c, "megagroup", False)
+                        or getattr(c, "access_hash", None) is not None
+                    )
+                ),
+                None,
+            )
+        if target is None:
+            target = next(
+                (
+                    c
+                    for c in chats
+                    if getattr(c, "id", None) is not None
+                    and not getattr(c, "deactivated", False)
+                    and int(getattr(c, "id", 0)) != int(peer.chat_id)
+                ),
+                None,
+            )
+        if target is None:
+            raise RuntimeError(
+                f"Telegram did not return a migrated supergroup channel for chat {chat_id}"
+            )
+        return int(f"-100{abs(int(target.id))}")
+
+    async def set_default_banned_rights(
+        self, *, chat_id: int, allowed: Mapping[str, bool]
+    ) -> dict[str, Any] | None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no default_banned_rights (resolved to {kind})"
+            )
+
+        if kind == "InputPeerChat":
+            fetch_req: Any = functions.messages.GetFullChatRequest(chat_id=peer.chat_id)
+        else:
+            fetch_req = functions.channels.GetFullChannelRequest(channel=peer)
+        fetched = await self._call_rpc(fetch_req, not_modified_markers=())
+
+        full = getattr(fetched, "full_chat", None)
+        entity = (
+            _shallow_for(fetched, full, "chats")
+            if full is not None
+            else next(iter(getattr(fetched, "chats", None) or ()), None)
+        )
+        current_rights = getattr(entity, "default_banned_rights", None)
+
+        rights_cls = types.ChatBannedRights
+        params = inspect.signature(rights_cls.__init__).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        explicit_flags = [
+            name for name in params if name not in {"self", "until_date", "kwargs"}
+        ]
+        if has_var_kw and not explicit_flags:
+            candidate_flags = list(
+                dict.fromkeys((*DEFAULT_BANNED_RIGHT_FIELDS, *allowed.keys()))
+            )
+        else:
+            candidate_flags = list(dict.fromkeys((*explicit_flags, *allowed.keys())))
+
+        rights_kwargs: dict[str, Any] = {
+            "until_date": getattr(current_rights, "until_date", None)
+        }
+        for flag in candidate_flags:
+            if flag in allowed:
+                rights_kwargs[flag] = not bool(allowed[flag])
+            elif current_rights is not None and hasattr(current_rights, flag):
+                val = getattr(current_rights, flag)
+                if val is not None:
+                    rights_kwargs[flag] = val
+
+        rights = build_rights(
+            rights_cls,
+            rights_kwargs,
+            required_flags=allowed.keys(),
+        )
+        await self._call_rpc(
+            functions.messages.EditChatDefaultBannedRightsRequest(
+                peer=peer, banned_rights=rights
+            )
+        )
+        return _rights(rights)
+
+    async def set_chat_archived(self, *, chat_id: int, archived: bool) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        folder_id = 1 if archived else 0
+        await self._call_rpc(
+            functions.folders.EditPeerFoldersRequest(
+                folder_peers=[types.InputFolderPeer(peer=peer, folder_id=folder_id)]
+            )
+        )
+
+    async def get_admin_log(
+        self, *, chat_id: int, query: str = "", limit: int = 50
+    ) -> list[AdminLogEntry]:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind == "InputPeerChat":
+            return []
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no admin log (resolved to {kind})"
+            )
+
+        result = await self._call_rpc(
+            functions.channels.GetAdminLogRequest(
+                channel=peer,
+                q=query,
+                max_id=0,
+                min_id=0,
+                limit=limit,
+            ),
+            not_modified_markers=(),
+        )
+        users_by_id = {
+            int(getattr(u, "id", 0)): u
+            for u in (getattr(result, "users", None) or ())
+            if getattr(u, "id", None) is not None
+        }
+        entries: list[AdminLogEntry] = []
+        for ev in getattr(result, "events", None) or ():
+            ev_id = int(getattr(ev, "id", 0))
+            uid_raw = getattr(ev, "user_id", None)
+            user_id = int(uid_raw) if uid_raw is not None else None
+            user = users_by_id.get(user_id) if user_id is not None else None
+            username = getattr(user, "username", None) if user is not None else None
+            action = getattr(ev, "action", None)
+            action_type = type(action).__name__ if action is not None else "unknown"
+            entries.append(
+                AdminLogEntry(
+                    id=ev_id,
+                    date=getattr(ev, "date", None),
+                    user_id=user_id,
+                    username=username,
+                    action_type=action_type,
+                    summary=_summarize_admin_log_action(action),
+                )
+            )
+        return entries
+
+    async def _resolve_input_user(self, user_ref: str | int) -> tuple[Any, dict[str, Any]]:
+        from telethon.tl import types
+
+        ref: str | int = user_ref
+        if isinstance(ref, str):
+            stripped = ref.strip()
+            if stripped.isdigit():
+                ref = int(stripped)
+            else:
+                ref = stripped
+
+        try:
+            raw_peer = await self._client.get_input_entity(ref)
+        except Exception as exc:
+            self._raise_translated(exc)
+
+        kind = type(raw_peer).__name__
+        if kind == "InputPeerUser":
+            input_user: Any = types.InputUser(
+                user_id=raw_peer.user_id, access_hash=raw_peer.access_hash
+            )
+            uid = int(raw_peer.user_id)
+        elif kind == "InputUser":
+            input_user = raw_peer
+            uid = int(raw_peer.user_id)
+        else:
+            raise ValueError(
+                f"target {user_ref!r} is not a user account (resolved to {kind})"
+            )
+
+        username: str | None = None
+        is_bot = False
+        get_entity = getattr(self._client, "get_entity", None)
+        if callable(get_entity):
+            try:
+                ent = await get_entity(raw_peer)
+                username = getattr(ent, "username", None)
+                is_bot = bool(getattr(ent, "bot", False))
+            except Exception:
+                pass
+        if is_bot:
+            raise ValueError(f"cannot transfer ownership to a bot account ({user_ref!r})")
+        return input_user, {"user_id": uid, "username": username}
+
+    async def transfer_ownership(
+        self, *, chat_id: int, user_ref: str | int, password: str
+    ) -> dict[str, Any]:
+        from telethon.password import compute_check
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support ownership transfer (resolved to {kind})"
+            )
+
+        input_user, user_meta = await self._resolve_input_user(user_ref)
+
+        pwd_info = await self._call_rpc(
+            functions.account.GetPasswordRequest(),
+            not_modified_markers=(),
+        )
+        if not getattr(pwd_info, "has_password", True):
+            raise ValueError(
+                "current owner account does not have Telegram 2FA cloud password enabled"
+            )
+        try:
+            srp = compute_check(pwd_info, password)
+        except Exception as exc:
+            raise ValueError("failed to compute Telegram 2FA SRP password check") from exc
+
+        edit_creator_cls = getattr(functions.messages, "EditChatCreatorRequest", None)
+        if edit_creator_cls is not None:
+            request: Any = edit_creator_cls(
+                peer=peer, user_id=input_user, password=srp
+            )
+        else:
+            legacy_cls = getattr(functions.channels, "EditCreatorRequest", None)
+            if legacy_cls is None:
+                raise RuntimeError(
+                    "installed Telethon version lacks EditChatCreatorRequest / EditCreatorRequest"
+                )
+            request = legacy_cls(channel=peer, user_id=input_user, password=srp)
+
+        try:
+            await self._call_rpc(request, not_modified_markers=())
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if err_name in {"PasswordHashInvalidError", "PasswordMissingError"}:
+                raise ValueError("invalid Telegram 2FA password") from exc
+            raise
+        return user_meta
+
+    async def get_future_creator_after_leave(
+        self, *, chat_id: int
+    ) -> dict[str, Any] | None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} has no future creator candidate (resolved to {kind})"
+            )
+
+        req_cls = getattr(
+            functions.messages, "GetFutureChatCreatorAfterLeaveRequest", None
+        )
+        if req_cls is None:
+            raise RuntimeError(
+                "installed Telethon version does not support GetFutureChatCreatorAfterLeaveRequest"
+            )
+        result = await self._call_rpc(req_cls(peer=peer), not_modified_markers=())
+        if result is None or getattr(result, "id", None) is None:
+            return None
+        return {
+            "user_id": int(result.id),
+            "username": getattr(result, "username", None),
+            "first_name": getattr(result, "first_name", None),
+            "last_name": getattr(result, "last_name", None),
+            "is_bot": bool(getattr(result, "bot", False)),
+        }
+
+    async def set_chat_photo(
+        self, *, chat_id: int, photo_bytes: bytes, filename: str
+    ) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support setting a group photo (resolved to {kind})"
+            )
+
+        buf = io.BytesIO(photo_bytes)
+        buf.name = filename
+        try:
+            uploaded = await self._client.upload_file(buf, file_name=filename)
+        except Exception as exc:
+            self._raise_translated(exc)
+
+        photo = types.InputChatUploadedPhoto(file=uploaded)
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.EditChatPhotoRequest(
+                chat_id=peer.chat_id, photo=photo
+            )
+        else:
+            request = functions.channels.EditPhotoRequest(channel=peer, photo=photo)
+        await self._call_rpc(request)
+
+    async def delete_chat_photo(self, *, chat_id: int) -> None:
+        from telethon.tl import functions, types
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} does not support deleting a group photo (resolved to {kind})"
+            )
+
+        empty_photo = types.InputChatPhotoEmpty()
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.EditChatPhotoRequest(
+                chat_id=peer.chat_id, photo=empty_photo
+            )
+        else:
+            request = functions.channels.EditPhotoRequest(
+                channel=peer, photo=empty_photo
+            )
+        await self._call_rpc(request)
+
+    async def delete_chat(self, *, chat_id: int) -> None:
+        from telethon.tl import functions
+
+        peer = await self._peer(chat_id)
+        kind = type(peer).__name__
+        if kind in {"InputPeerUser", "InputPeerSelf"}:
+            raise ValueError(
+                f"chat {chat_id} cannot be deleted as a group/channel (resolved to {kind})"
+            )
+
+        if kind == "InputPeerChat":
+            request: Any = functions.messages.DeleteChatRequest(chat_id=peer.chat_id)
+        else:
+            request = functions.channels.DeleteChannelRequest(channel=peer)
+        await self._call_rpc(request, not_modified_markers=())
+
+
+__all__ = [
+    "TelethonChatInspectBackend",
+    "TelethonChatManageBackend",
+    "TelethonChatTtlBackend",
+]

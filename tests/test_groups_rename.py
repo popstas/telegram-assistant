@@ -21,7 +21,6 @@ from telegram_assistant.config.models import AccessConfig, AccessRule
 from telegram_assistant.entities import ResolvedEntity
 from telegram_assistant.groups.service import (
     GroupRenameFailed,
-    GroupRenameNeedsReview,
     GroupRenameRequest,
     GroupRenameResult,
     rename_group,
@@ -313,18 +312,19 @@ async def test_rename_group_write_allowed(store: OperationStore) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rename_group_flood_wait_marks_needs_review(store: OperationStore) -> None:
+async def test_rename_group_flood_wait_deletes_row_and_reraises(store: OperationStore) -> None:
     backend = _FakeGroupBackend(set_error=FloodWaitError(seconds=12.0))
     request = GroupRenameRequest(telegram_chat_id=-100, new_title="Renamed")
 
-    with pytest.raises(GroupRenameNeedsReview):
+    with pytest.raises(FloodWaitError):
         await rename_group(backend=backend, store=store, request=request)
 
-    # Replay raises NeedsReview, not FloodWaitError, and never hits the backend.
+    # Pending row was deleted so retrying the same rename succeeds cleanly.
     backend2 = _FakeGroupBackend()
-    with pytest.raises(GroupRenameNeedsReview):
-        await rename_group(backend=backend2, store=store, request=request)
-    assert backend2.set_title_calls == []
+    result, op = await rename_group(backend=backend2, store=store, request=request)
+    assert op.status is OperationStatus.COMPLETED
+    assert result.new_title == "Renamed"
+    assert backend2.set_title_calls == [(-100, "Renamed")]
 
 
 @pytest.mark.asyncio

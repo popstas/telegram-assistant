@@ -318,7 +318,7 @@ class _PagingTopicsClient:
         self.calls += 1
         start = request.offset_topic
         page = [t for t in self._topics if t.id > start][: request.limit]
-        return type("Result", (), {"topics": page})()
+        return type("Result", (), {"topics": page, "count": len(self._topics)})()
 
 
 class _IterMessagesClient:

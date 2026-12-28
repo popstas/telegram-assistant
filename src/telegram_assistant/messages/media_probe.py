@@ -298,3 +298,48 @@ def convert_gif_to_mp4(path: Path | str) -> Path:
             detail = stderr[-500:] or f"ffmpeg exited with {completed.returncode}"
         raise MediaConversionError(f"{path}: GIF to mp4 conversion failed: {detail}")
     return target_path
+
+
+def convert_audio_to_voice_ogg(path: Path | str) -> Path | None:
+    """Convert an audio file to a mono 48 kHz Opus OGG temp file for Telegram voice notes.
+
+    Returns ``None`` when ``ffmpeg`` is unavailable or conversion fails so callers
+    can fall back to sending the original file with ``voice_note=True``.
+    The caller owns the returned path and must unlink it.
+    """
+    if not ffmpeg_available():
+        return None
+    handle, target = tempfile.mkstemp(prefix="tg-voice-", suffix=".ogg")
+    os.close(handle)
+    target_path = Path(target)
+    completed = _run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "48k",
+            str(target_path),
+        ],
+        timeout=CONVERT_TIMEOUT_SECONDS,
+    )
+    failed = (
+        completed is None
+        or completed.returncode != 0
+        or not target_path.exists()
+        or target_path.stat().st_size == 0
+    )
+    if failed:
+        target_path.unlink(missing_ok=True)
+        return None
+    return target_path

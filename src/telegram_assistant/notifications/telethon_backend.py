@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import translate_flood_wait
 
 # Telegram represents an indefinite mute with a far-future expiry rather than a
@@ -37,7 +38,7 @@ class TelethonNotificationBackend:
 
         until = mute_until if mute_until is not None else _MUTE_FOREVER_UNTIL
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             await self._client(
                 UpdateNotifySettingsRequest(
                     peer=InputNotifyPeer(peer),
@@ -52,7 +53,7 @@ class TelethonNotificationBackend:
         from telethon.tl.types import InputNotifyPeer, InputPeerNotifySettings
 
         try:
-            peer = await self._client.get_input_entity(chat_id)
+            peer = await resolve_chat_input_entity(self._client, chat_id)
             await self._client(
                 UpdateNotifySettingsRequest(
                     peer=InputNotifyPeer(peer),

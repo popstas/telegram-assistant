@@ -27,7 +27,6 @@ from telegram_assistant.persistence import (
 )
 from telegram_assistant.topics.service import (
     TopicRenameFailed,
-    TopicRenameNeedsReview,
     TopicRenameRequest,
     TopicRenameResult,
     rename_topic,
@@ -367,20 +366,21 @@ async def test_rename_topic_write_allowed(store: OperationStore) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rename_topic_flood_wait_marks_needs_review(store: OperationStore) -> None:
+async def test_rename_topic_flood_wait_deletes_row_and_reraises(store: OperationStore) -> None:
     backend = _FakeTopicBackend(rename_error=FloodWaitError(seconds=12.0))
     request = TopicRenameRequest(
         telegram_chat_id=-100, telegram_topic_id=42, new_title="Renamed"
     )
 
-    with pytest.raises(TopicRenameNeedsReview):
+    with pytest.raises(FloodWaitError):
         await rename_topic(backend=backend, store=store, request=request)
 
-    # Replay raises NeedsReview, not FloodWaitError, and never hits the backend.
+    # Pending row was deleted so retrying the same rename succeeds cleanly.
     backend2 = _FakeTopicBackend()
-    with pytest.raises(TopicRenameNeedsReview):
-        await rename_topic(backend=backend2, store=store, request=request)
-    assert backend2.rename_calls == []
+    result, op = await rename_topic(backend=backend2, store=store, request=request)
+    assert op.status is OperationStatus.COMPLETED
+    assert result.new_title == "Renamed"
+    assert backend2.rename_calls == [(-100, 42, "Renamed")]
 
 
 @pytest.mark.asyncio

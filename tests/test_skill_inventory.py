@@ -225,8 +225,8 @@ def test_rich_send_flags_exist_in_cli() -> None:
 def test_rich_send_flags_documented_in_skill(skill_bundle_text: str) -> None:
     missing = [flag for flag in RICH_SEND_FLAGS if flag not in skill_bundle_text]
     assert not missing, (
-        "rich-send flags missing from SKILL.md — the agent cannot use a flag "
-        f"it has never read about: {missing}"
+        "rich-send flags missing from SKILL.md / references/ — the agent cannot "
+        f"use a flag it has never read about: {missing}"
     )
 
 
@@ -240,6 +240,50 @@ def test_skill_documents_the_media_grouping_dialogue(skill_bundle_text: str) -> 
     # a question for the human instead of a silent default.
     for marker in ("rich_markdown_groups", "AskUserQuestion", "Slideshow"):
         assert marker in skill_bundle_text, (
-            f"SKILL.md no longer documents the media-grouping dialogue ({marker!r} "
+            f"SKILL.md / references/ no longer documents the media-grouping dialogue ({marker!r} "
             "missing) — a rich send with media runs would be grouped without asking"
         )
+
+
+def test_skill_reference_links_exist(skill_text: str) -> None:
+    links = re.findall(r"\((references/[A-Za-z0-9_.-]+\.md)\)", skill_text)
+    assert links, "SKILL.md must index reference files under references/"
+    missing = [rel for rel in links if not (SKILL_PATH.parent / rel).exists()]
+    assert not missing, f"SKILL.md links to missing reference files: {missing}"
+    on_disk = {
+        f"references/{p.name}"
+        for p in sorted((SKILL_PATH.parent / "references").glob("*.md"))
+    }
+    orphans = sorted(on_disk - set(links))
+    assert not orphans, f"Unindexed reference files under references/: {orphans}"
+
+
+def test_skill_progressive_disclosure_budgets(skill_text: str) -> None:
+    line_count = len(skill_text.splitlines())
+    assert line_count <= 500, (
+        f"SKILL.md should stay <= 500 lines for progressive disclosure (got {line_count})"
+    )
+    missing_toc: list[str] = []
+    for ref in sorted((SKILL_PATH.parent / "references").glob("*.md")):
+        ref_text = ref.read_text(encoding="utf-8")
+        if len(ref_text.splitlines()) > 100 and "## Contents" not in ref_text:
+            missing_toc.append(ref.name)
+    assert not missing_toc, (
+        "Reference files longer than 100 lines must include a `## Contents` TOC: "
+        f"{missing_toc}"
+    )
+
+
+def test_every_skill_catalog_entry_has_per_pair_section(
+    skill_catalog: set[str], skill_bundle_text: str
+) -> None:
+    missing: list[str] = []
+    for row in sorted(skill_catalog):
+        resource, _, action = row.partition(" ")
+        header = f"#### `{resource}` / `{action}`"
+        if header not in skill_bundle_text:
+            missing.append(header)
+    assert not missing, (
+        "Catalog entries missing per-pair extraction sections in SKILL.md / references/: "
+        f"{missing}"
+    )

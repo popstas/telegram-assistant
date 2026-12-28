@@ -580,9 +580,9 @@ def test_http_chats_inspect_maps_flood_wait_to_502_with_retry_after() -> None:
         "/telegram/chats/inspect", params={"chat_id": CHAT_ID}, headers=AUTH
     )
 
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
     assert detail["retry_after_seconds"] == 30.0
     assert detail["retry_at"] > 0
     assert resp.headers["Retry-After"] == "30"
@@ -607,9 +607,9 @@ def test_http_chats_inspect_flood_wait_while_resolving_an_entity_keeps_retry_aft
         "/telegram/chats/inspect", params={"entity": "@clientchat"}, headers=AUTH
     )
 
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
     assert detail["retry_after_seconds"] == 30.0
     assert detail["retry_at"] > 0
     assert resp.headers["Retry-After"] == "30"
@@ -631,9 +631,9 @@ def test_http_chats_inspect_flood_wait_while_resolving_a_chat_name_keeps_retry_a
         headers=AUTH,
     )
 
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
-    assert detail["error"] == "needs_review"
+    assert detail["error"] == "flood_wait"
     assert detail["retry_after_seconds"] == 30.0
     assert detail["retry_at"] > 0
     assert resp.headers["Retry-After"] == "30"
@@ -658,7 +658,7 @@ def test_http_chats_inspect_does_not_clobber_a_paced_flood_waits_own_retry_after
         "/telegram/chats/inspect", params={"chat_id": CHAT_ID}, headers=AUTH
     )
 
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
     detail = resp.json()["detail"]
     assert detail["retry_after_seconds"] == 7.5
     assert detail["retry_at"] == 1_900_000_000.0
@@ -932,8 +932,8 @@ def test_mcp_chats_inspect_maps_flood_wait_to_needs_review(
 
     assert result["isError"] is True, result
     error = _error_payload(result)
-    assert error["error"] == "needs_review"
-    assert error["status"] == 502
+    assert error["error"] == "rate_limited"
+    assert error["status"] == 429
     assert error["detail"]["retry_after_seconds"] == 30.0
 
 
@@ -961,8 +961,8 @@ def test_mcp_chats_inspect_flood_wait_while_resolving_keeps_retry_after(
 
     assert result["isError"] is True, result
     error = _error_payload(result)
-    assert error["error"] == "needs_review"
-    assert error["status"] == 502
+    assert error["error"] == "rate_limited"
+    assert error["status"] == 429
     assert error["detail"]["retry_after_seconds"] == 30.0
     assert backend.calls == []
 

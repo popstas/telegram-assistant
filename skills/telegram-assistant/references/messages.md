@@ -1,8 +1,32 @@
 # `messages` (recent, react, forward, delete, edit, pin, unpin, download, search) — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`messages` / `recent`](#messages--recent)
+  - [`messages` / `react`](#messages--react)
+  - [`messages` / `forward`](#messages--forward)
+  - [`messages` / `delete`](#messages--delete)
+  - [`messages` / `edit`](#messages--edit)
+  - [`messages` / `pin`](#messages--pin)
+  - [`messages` / `unpin`](#messages--unpin)
+  - [`messages` / `download`](#messages--download)
+  - [`messages` / `search`](#messages--search)
+  - [`messages` / `transcribe`](#messages--transcribe)
+  - [`messages` / `scheduled-list`](#messages--scheduled-list)
+  - [`messages` / `scheduled-delete`](#messages--scheduled-delete)
+  - [`messages` / `mark-read`](#messages--mark-read)
+  - [`messages` / `send-poll`](#messages--send-poll)
+  - [`messages` / `send-location`](#messages--send-location)
+  - [`messages` / `send-contact`](#messages--send-contact)
+  - [`messages` / `send-sticker`](#messages--send-sticker)
+- [Scenarios](#scenarios)
+  - [`messages recent`](#messages-recent)
 
 ## Extraction and flag rules
 
@@ -255,6 +279,64 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   from_date/to_date range, not both`, `exactly one of --chat-id, --chat-name, or
   --entity must be supplied` (all exit code 2), `access denied ...`
   (exit code 3), entity not-found / ambiguous (exit code 2).
+
+
+#### `messages` / `transcribe`
+
+- Extract: `--message-id` and one chat reference (`--chat-id` / `--chat-name` / `--entity`).
+- Required flags: `--message-id` and one chat reference.
+- Automation: read-only (`READ`-gated). Calls Telegram's `TranscribeAudioRequest` for a voice note or video note.
+- Confirmation: not required (`read`).
+- Typical errors: `Audio transcription requires Telegram Premium or remaining free quota` (exit code 1), `access denied` (exit code 3).
+
+#### `messages` / `scheduled-list`
+
+- Extract: one chat reference (`--chat-id` / `--chat-name` / `--entity`), optional `--topic-id` / `--topic-name`.
+- Required flags: one chat reference.
+- Automation: read-only (`READ`-gated). Lists queued scheduled messages in the chat/topic.
+- Confirmation: not required (`read`).
+
+#### `messages` / `scheduled-delete`
+
+- Extract: repeatable `--message-id` and one chat reference.
+- Required flags: `--message-id` (at least one) and one chat reference.
+- Automation: destructive (`DELETE`-gated); run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
+
+#### `messages` / `mark-read`
+
+- Extract: one chat reference, optional `--topic-id` / `--topic-name`, `--max-id`, `--clear-mentions`, `--clear-reactions`.
+- Required flags: one chat reference.
+- Automation: `WRITE`-gated; run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
+
+#### `messages` / `send-poll`
+
+- Extract: `--question` (1..255 chars), repeatable `--option` (2..10 items), one chat reference, optional `--anonymous`/`--public-voters`, `--multiple-choice`, `--quiz`, `--correct-option` (0-based, quiz only), `--solution` (quiz only), `--close-period` (5..600s), `--topic-id`/`--topic-name`, `--reply-to`, `--silent`, `--schedule-at`/`--delay`.
+- Required flags: `--question`, at least 2 `--option` values, one chat reference.
+- Automation: `WRITE`-gated; run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
+
+#### `messages` / `send-location`
+
+- Extract: `--lat`, `--lon`, optional `--title` + `--address` (both required together for a venue), one chat reference, optional topic/reply/silent/schedule flags.
+- Required flags: `--lat`, `--lon`, one chat reference.
+- Automation: `WRITE`-gated; run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
+
+#### `messages` / `send-contact`
+
+- Extract: `--phone`, `--first-name`, optional `--last-name`, `--vcard`, one chat reference, optional topic/reply/silent/schedule flags.
+- Required flags: `--phone`, `--first-name`, one chat reference.
+- Automation: `WRITE`-gated; run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
+
+#### `messages` / `send-sticker`
+
+- Extract: either `--file <path>` OR `--sticker-set <short_name>` (with optional `--index` or `--emoji`), one chat reference, optional topic/reply/silent/schedule flags.
+- Required flags: exactly one of `--file` or `--sticker-set`, plus one chat reference.
+- Automation: `WRITE`-gated; run `--dry-run` first.
+- Confirmation: required after `--dry-run`.
 
 
 ## Scenarios

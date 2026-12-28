@@ -8,6 +8,7 @@ only implements what it cares about, and an empty registry is a perfect no-op.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -73,8 +74,23 @@ class Plugin(Protocol):
 class PluginRegistry:
     """Aggregates active plugins behind one façade used by domain services."""
 
-    def __init__(self, plugins: Sequence[Plugin] = ()) -> None:
+    def __init__(
+        self,
+        plugins: Sequence[Plugin] = (),
+        *,
+        background_tasks: set[asyncio.Task[Any]] | None = None,
+    ) -> None:
         self._plugins: tuple[Plugin, ...] = tuple(plugins)
+        self._background_tasks = background_tasks
+        if background_tasks is not None:
+            self.set_background_tasks(background_tasks)
+
+    def set_background_tasks(self, tasks: set[asyncio.Task[Any]] | None) -> None:
+        self._background_tasks = tasks
+        for plugin in self._plugins:
+            setter = getattr(plugin, "set_background_tasks", None)
+            if callable(setter):
+                setter(tasks)
 
     @property
     def active(self) -> tuple[Plugin, ...]:
@@ -155,7 +171,11 @@ class PluginRegistry:
         return sent
 
 
-def build_registry(config: AppConfig) -> PluginRegistry:
+def build_registry(
+    config: AppConfig,
+    *,
+    background_tasks: set[asyncio.Task[Any]] | None = None,
+) -> PluginRegistry:
     """Construct the active plugin registry from app config.
 
     Concrete plugins are imported lazily so the core never imports a plugin
@@ -165,5 +185,10 @@ def build_registry(config: AppConfig) -> PluginRegistry:
     if config.plugins.planfix.enabled:
         from telegram_assistant.plugins.planfix import PlanfixPlugin
 
-        plugins.append(PlanfixPlugin(config.plugins.planfix))
-    return PluginRegistry(plugins)
+        plugins.append(
+            PlanfixPlugin(
+                config.plugins.planfix,
+                background_tasks=background_tasks,
+            )
+        )
+    return PluginRegistry(plugins, background_tasks=background_tasks)

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import math
+import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
+from functools import wraps
 from types import SimpleNamespace
 from typing import Any, Literal, NoReturn
 
@@ -12,10 +17,34 @@ from fastapi import HTTPException, status
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from telegram_assistant import __version__
 from telegram_assistant.access import AccessDenied, AccessLevel
+from telegram_assistant.bots import add_bot_to_chat, bind_bot_command
+from telegram_assistant.chats import (
+    SetTtlRequest,
+    decode_chat_photo_base64,
+    delete_chat,
+    delete_chat_photo,
+    edit_chat_about,
+    get_admin_log,
+    get_future_creator_after_leave,
+    leave_chat,
+    migrate_chat_to_supergroup,
+    parse_ttl,
+    set_chat_archived,
+    set_chat_photo,
+    set_chat_settings,
+    set_chat_ttl,
+    set_default_banned_rights,
+    transfer_chat_ownership,
+)
+from telegram_assistant.contacts import (
+    add_contact,
+    delete_contacts,
+    list_contacts,
+)
 from telegram_assistant.entities import AmbiguousEntityError, EntityNotFoundError
 from telegram_assistant.folders import (
     AmbiguousChatNameError,
@@ -25,6 +54,7 @@ from telegram_assistant.folders import (
     FolderNotFoundError,
     FolderPeerFailureError,
     add_chat_to_folder,
+    folder_unread,
     inspect_folder,
     remove_chat_from_folder,
     resolve_chat_in_folder,
@@ -48,21 +78,66 @@ from telegram_assistant.groups import (
     rename_group,
     set_topics_layout,
 )
+from telegram_assistant.groups.service import (
+    BackfillReserveAdminsRequest,
+    BackfillReserveBotsRequest,
+    backfill_reserve_admins,
+    backfill_reserve_bots,
+)
 from telegram_assistant.health import collect_health
 from telegram_assistant.http_api.access import (
     build_authorizer,
     delete_only_session_messages_default,
     edit_only_session_messages_default,
     resolve_entity_chat_id,
+    resolver_optional,
     sent_message_registry,
     translate_access_error,
     translate_entity_error,
 )
-from telegram_assistant.http_api.chats import inspect_chat_for_request
+from telegram_assistant.http_api.bots import (
+    BotAddBody,
+    BotBindBody,
+    _bot_backend_or_503,
+)
+from telegram_assistant.http_api.chats import (
+    ChatAboutBody,
+    ChatArchiveBody,
+    ChatDefaultRightsBody,
+    ChatDeleteBody,
+    ChatLeaveBody,
+    ChatMigrateBody,
+    ChatPhotoDeleteBody,
+    ChatPhotoSetBody,
+    ChatSettingsBody,
+    ChatTransferOwnershipBody,
+    ChatTtlBody,
+    _build_ttl_pacer,
+    _chat_manage_backend_or_503,
+    _chat_ttl_backend_or_503,
+    inspect_chat_for_request,
+    validate_chat_inspect_args,
+)
+from telegram_assistant.http_api.chats import (
+    _folder_backend_optional as _chat_folder_backend_optional,
+)
+from telegram_assistant.http_api.contacts import (
+    ContactAddBody,
+    ContactDeleteBody,
+    _contacts_backend_or_503,
+)
+from telegram_assistant.http_api.contacts import (
+    _folder_backend_optional as _contacts_folder_backend_optional,
+)
 from telegram_assistant.http_api.folders import AddChatRequest
 from telegram_assistant.http_api.groups import (
+    BackfillAdminsBody,
+    BackfillBotsBody,
     ContactBody,
     GroupCreateBody,
+    _bound_backfill_delays,
+    _build_group_pacer,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.groups import (
     _backends_or_503 as _group_backends_or_503,
@@ -70,14 +145,38 @@ from telegram_assistant.http_api.groups import (
 from telegram_assistant.http_api.groups import (
     _store_or_503 as _group_store_or_503,
 )
+from telegram_assistant.http_api.invites import (
+    HandleAllJoinRequestsBody,
+    HandleJoinRequestBody,
+    InviteCheckBody,
+    InviteCreateBody,
+    InviteDeleteRevokedBody,
+    InviteEditBody,
+    InviteJoinBody,
+    InviteRevokeBody,
+    _build_invite_pacer,
+    _invite_backend_or_503,
+)
+from telegram_assistant.http_api.invites import (
+    _folder_backend_optional as _invite_folder_backend_optional,
+)
+from telegram_assistant.http_api.mcp.watcher_tools import register_watcher_mcp_tools
 from telegram_assistant.http_api.members import (
     BulkMemberAddBody,
     BulkMemberItemBody,
     BulkMemberRemoveBody,
     BulkMemberRemoveItemBody,
+    MemberDemoteBody,
+    MemberPromoteBody,
+    MemberRestrictBody,
+    MemberSetRankBody,
+    MemberUnbanBody,
+    _build_member_pacer,
     _member_backend_or_503,
     _member_list_backend_or_503,
     _member_remove_backend_or_503,
+    _protected_users_for_request,
+    translate_member_error,
 )
 from telegram_assistant.http_api.members import (
     _folder_backend_optional as _member_folder_backend_optional,
@@ -137,15 +236,23 @@ from telegram_assistant.http_api.notifications import (
 from telegram_assistant.http_api.notifications import (
     _resolve_target as _notification_resolve_target,
 )
+from telegram_assistant.http_api.stories import require_account_level_access
 from telegram_assistant.http_api.topics import (
     BulkTopicItemBody,
     TopicCloseBody,
     TopicCreateBody,
+    TopicEditBody,
     TopicOpenBody,
+    TopicPinBody,
+    TopicToggleGeneralBody,
     _enforce_write,
     _resolve_chat_id,
     _resolve_chat_id_generic,
     _topic_backend_or_503,
+    _validate_chat_ref,
+)
+from telegram_assistant.http_api.topics import (
+    _folder_backend_optional as _topic_folder_backend_optional,
 )
 from telegram_assistant.http_api.topics import (
     _store_or_503 as _topic_store_or_503,
@@ -153,6 +260,21 @@ from telegram_assistant.http_api.topics import (
 from telegram_assistant.http_api.topics import (
     _worker_queue_for_request as _topic_worker_queue_for_request,
 )
+from telegram_assistant.invites import (
+    check_invite_link,
+    create_invite_link,
+    delete_revoked_invite_links,
+    edit_invite_link,
+    get_primary_invite_link,
+    handle_all_join_requests,
+    handle_join_request,
+    join_by_invite_link,
+    list_invite_importers,
+    list_invite_links,
+    list_join_requests,
+    revoke_invite_link,
+)
+from telegram_assistant.invites.service import _UNSET
 from telegram_assistant.members import (
     DEFAULT_MEMBER_LIST_LIMIT,
     BulkMemberAddFailed,
@@ -168,8 +290,15 @@ from telegram_assistant.members import (
     bulk_add_members,
     bulk_remove_members,
     list_members,
-    normalize_user_ref,
-    protected_user_set,
+)
+from telegram_assistant.members.service import (
+    ProtectedAccountError,
+    check_protected_member,
+    demote_member,
+    promote_member,
+    restrict_member,
+    set_member_rank,
+    unban_member,
 )
 from telegram_assistant.messages import (
     AttachmentError,
@@ -212,7 +341,19 @@ from telegram_assistant.messages import (
 )
 from telegram_assistant.notifications import MuteRequest, mute_chat, unmute_chat
 from telegram_assistant.persistence.models import OperationStatus
-from telegram_assistant.persistence.store import OperationNotFoundError, OperationStore
+from telegram_assistant.persistence.store import (
+    IdempotencyConflictError,
+    OperationNotFoundError,
+    OperationStore,
+)
+from telegram_assistant.telegram_client.accounts import (
+    AccountRegistry,
+    RoleSelectionError,
+    has_account_registry,
+    resolve_account,
+)
+from telegram_assistant.telegram_client.roles import request_fingerprint
+from telegram_assistant.telegram_client.session import SessionLockError
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
     BulkTopicCreateFailed,
@@ -240,9 +381,14 @@ from telegram_assistant.topics import (
     bulk_create_topics,
     close_topic,
     create_topic,
+    delete_topic,
+    edit_topic,
+    list_topics,
     open_topic,
+    pin_topic,
     rename_topic,
     resolve_topic_id_by_name,
+    set_general_topic_hidden,
 )
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -293,8 +439,12 @@ WRITE_DESTRUCTIVE = ToolAnnotations(
 )
 
 
+_selected_state: ContextVar[Any | None] = ContextVar("mcp_account_state", default=None)
+
+
 def _request(provider: AppStateProvider) -> _McpRequest:
-    return _McpRequest(provider())
+    selected = _selected_state.get()
+    return _McpRequest(selected if selected is not None else provider())
 
 
 def _status_error_code(status_code: int) -> str:
@@ -303,6 +453,8 @@ def _status_error_code(status_code: int) -> str:
         status.HTTP_403_FORBIDDEN: "access_denied",
         status.HTTP_404_NOT_FOUND: "not_found",
         status.HTTP_409_CONFLICT: "conflict",
+        status.HTTP_422_UNPROCESSABLE_CONTENT: "invite_only_violation",
+        status.HTTP_429_TOO_MANY_REQUESTS: "rate_limited",
         status.HTTP_502_BAD_GATEWAY: "needs_review",
         status.HTTP_503_SERVICE_UNAVAILABLE: "backend_unavailable",
     }.get(status_code, "tool_error")
@@ -363,14 +515,26 @@ def _raise_from_http(exc: HTTPException) -> NoReturn:
 def _raise_from_exception(exc: Exception) -> NoReturn:
     if isinstance(exc, McpToolError):
         raise exc
+    if isinstance(exc, SessionLockError):
+        _raise_tool_error(
+            code="session_locked",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            message=str(exc),
+        )
     if isinstance(exc, HTTPException):
         _raise_from_http(exc)
     if isinstance(exc, ValidationError):
+        from telegram_assistant.http_api.app import (
+            format_validation_error_message,
+            redact_validation_errors,
+        )
+
+        redacted_errors = redact_validation_errors(exc.errors())
         _raise_tool_error(
             code="invalid_request",
             status_code=status.HTTP_400_BAD_REQUEST,
-            message=str(exc),
-            detail=exc.errors(),
+            message=format_validation_error_message(redacted_errors),
+            detail=redacted_errors,
         )
     translated = translate_access_error(exc)
     if translated is not None:
@@ -378,6 +542,18 @@ def _raise_from_exception(exc: Exception) -> NoReturn:
     translated = translate_entity_error(exc)
     if translated is not None:
         _raise_from_http(translated)
+    translated = translate_safety_or_budget_error(exc)
+    if translated is not None:
+        _raise_from_http(translated)
+    translated = translate_member_error(exc)
+    if translated is not None:
+        _raise_from_http(translated)
+    if isinstance(exc, ProtectedAccountError):
+        _raise_tool_error(
+            code="protected_accounts",
+            status_code=status.HTTP_409_CONFLICT,
+            message=str(exc),
+        )
     if isinstance(exc, FolderNotFoundError | ChatNotFoundError | EntityNotFoundError):
         _raise_tool_error(
             code="not_found",
@@ -426,14 +602,31 @@ def _raise_from_exception(exc: Exception) -> NoReturn:
             status_code=status.HTTP_404_NOT_FOUND,
             message=str(exc),
         )
-    if isinstance(exc, FolderPeerFailureError | FloodWaitError):
-        # A paced pin/unpin that ran out of retries knows when to come back —
-        # pass that through so the client can schedule instead of guessing.
+    if isinstance(exc, FloodWaitError):
+        retry_after = getattr(exc, "retry_after_seconds", None) or getattr(
+            exc, "seconds", None
+        )
+        fw_detail = retry_after_details(exc) or {}
+        if retry_after is not None:
+            fw_detail["retry_after_seconds"] = float(retry_after)
+        _raise_tool_error(
+            code="rate_limited",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            message=str(exc),
+            detail=fw_detail or None,
+        )
+    if isinstance(exc, FolderPeerFailureError):
         _raise_tool_error(
             code="needs_review",
             status_code=status.HTTP_502_BAD_GATEWAY,
             message=str(exc),
             detail=retry_after_details(exc),
+        )
+    if isinstance(exc, IdempotencyConflictError):
+        _raise_tool_error(
+            code="idempotency_conflict",
+            status_code=status.HTTP_409_CONFLICT,
+            message=str(exc),
         )
     if isinstance(exc, OperationNotFoundError):
         _raise_tool_error(
@@ -668,6 +861,9 @@ async def _resolve_message_send(
             )
         folder_backend = _message_folder_backend_or_503(request)  # type: ignore[arg-type]
         authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+        cfg_for_gate = getattr(request.app.state, "config", None)
+        rate_gate = getattr(request.app.state, "rate_gate_store", None)
+        account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
         result = await mass_send_message(
             message_backend=backend,
             topic_backend=topic_backend,
@@ -682,6 +878,8 @@ async def _resolve_message_send(
             ),
             authorizer=authorizer,
             sent_registry=sent_message_registry(request),  # type: ignore[arg-type]
+            rate_gate=rate_gate,
+            account_id=account_id,
         )
         payload = result.to_dict()
         payload["mode"] = "mass"
@@ -782,10 +980,22 @@ async def _resolve_message_send(
             media_grouping=media_grouping_default(
                 getattr(request.app.state, "config", None)
             ),
+            parse_mode=body.parse_mode,
+            silent=body.silent,
+            link_preview=body.link_preview,
+            voice_note=body.voice_note,
+            video_note=body.video_note,
+            force_document=body.force_document,
+            spoiler=body.spoiler,
+            invert_media=body.invert_media,
         ),
         authorizer=authorizer,
         sent_registry=sent_message_registry(request),  # type: ignore[arg-type]
         downloader=make_url_downloader() if file_urls else None,
+        rate_gate=getattr(request.app.state, "rate_gate_store", None),
+        account_id=(
+            getattr(getattr(request.app.state, "config", None), "account_id", None)
+        ),
     )
     payload = result.to_dict()
     payload["operation_id"] = op.id
@@ -1058,7 +1268,242 @@ async def _resolve_download(
 def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) -> None:
     """Register all telegram_-prefixed tools on ``server``."""
 
-    @server.tool(
+    def account_tool(**options):
+        extra_args: Literal["forbid", "ignore"] | None = options.pop("extra_args", None)
+        hide_input_in_errors: bool | None = options.pop("hide_input_in_errors", None)
+
+        def decorate(function):
+            signature = inspect.signature(function, eval_str=True)
+            parameters = [
+                *signature.parameters.values(),
+                *(
+                    inspect.Parameter(
+                        name, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None
+                    )
+                    for name in ("account_id", "role", "request_id")
+                ),
+            ]
+            name = options.get("name", function.__name__)
+            operation_tool = name.startswith("telegram_operations_")
+            local_tool = operation_tool or name == "telegram_health"
+            admin_tool = operation_tool or name in {
+                "telegram_profile_set_username",
+                "telegram_profile_update",
+                "telegram_profile_set_photo",
+                "telegram_profile_delete_photo",
+                "telegram_invites_join",
+                "telegram_contacts_add",
+                "telegram_contacts_delete",
+            }
+            annotations = options.get("annotations")
+            write = annotations is not None and annotations.readOnlyHint is False
+            is_mutating_tool = (
+                not getattr(annotations, "readOnlyHint", False)
+                and not local_tool
+                and name != "telegram_messages_download"
+            )
+
+            def _quarantine_from_store(store_obj: Any, target_account: str) -> dict[str, Any] | None:
+                if store_obj is None:
+                    return None
+                get_fn = getattr(store_obj, "get_quarantine", None)
+                if not callable(get_fn):
+                    return None
+                try:
+                    return get_fn(target_account)
+                except Exception:
+                    return None
+
+            def _find_quarantine(
+                target_account: str,
+                *,
+                root: Any,
+                runtime: Any,
+                registry: Any,
+                state: Any = None,
+            ) -> dict[str, Any] | None:
+                for candidate_state in (root, state):
+                    if candidate_state is None:
+                        continue
+                    record = _quarantine_from_store(
+                        getattr(candidate_state, "rate_gate_store", None),
+                        target_account,
+                    )
+                    if record is not None:
+                        return record
+                apps_map = getattr(runtime, "_apps", None) if runtime is not None else None
+                if isinstance(apps_map, dict):
+                    child_app = apps_map.get(target_account)
+                    if child_app is not None:
+                        record = _quarantine_from_store(
+                            getattr(getattr(child_app, "state", None), "rate_gate_store", None),
+                            target_account,
+                        )
+                        if record is not None:
+                            return record
+                get_reg = getattr(registry, "get_quarantine", None) if registry is not None else None
+                if callable(get_reg):
+                    try:
+                        return get_reg(
+                            target_account,
+                            database_path=getattr(runtime, "database_path", None),
+                        )
+                    except Exception:
+                        return None
+                return None
+
+            def _raise_if_quarantined(target_account: str, record: dict[str, Any] | None) -> None:
+                if record is None:
+                    return
+                until_ts = record.get("until_ts")
+                retry_after = (
+                    max(1, int(math.ceil(float(until_ts) - time.time())))
+                    if until_ts is not None
+                    else None
+                )
+                reason = str(record.get("reason") or "quarantined")
+                detail: dict[str, Any] = {
+                    "error": "account_quarantined",
+                    "account_id": target_account,
+                    "reason": reason,
+                }
+                if retry_after is not None:
+                    detail["retry_after_seconds"] = retry_after
+                _raise_tool_error(
+                    code="account_quarantined",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    message=f"Account '{target_account}' is quarantined: {reason}",
+                    detail=detail,
+                )
+
+            @wraps(function)
+            async def selected_call(*args, account_id=None, role=None, request_id=None, **kwargs):
+                root = provider()
+                selected = account_id
+                try:
+                    if admin_tool:
+                        _require_mcp_scope(MCP_ADMIN_SCOPE)
+                    config = root.config
+                    runtime = getattr(root, "account_runtime", None)
+                    bound = None
+                    if write or is_mutating_tool:
+                        bound = signature.bind(*args, **kwargs)
+                        bound.apply_defaults()
+                    is_dry_run = bound is not None and bound.arguments.get("dry_run") is True
+                    if account_id is not None and (role is not None or request_id is not None):
+                        raise RoleSelectionError("account_id is mutually exclusive with role and request_id")
+                    if request_id is not None and role is None and not operation_tool:
+                        raise RoleSelectionError("request_id requires role")
+                    if role is not None or request_id is not None:
+                        if runtime is None:
+                            raise HTTPException(503, "Account runtime is unavailable")
+                        if operation_tool:
+                            if request_id is None:
+                                raise RoleSelectionError("Operation tools require account_id or a bound request_id")
+                            assignment = await runtime.role_assignment(request_id, role=role)
+                            selected = assignment.account_id
+                        else:
+                            fingerprint = None
+                            if write and request_id is not None and bound is not None:
+                                fingerprint = request_fingerprint("mcp", name, bound.arguments)
+                            selected = await runtime.resolve_role(
+                                role, request_id, write=write, fingerprint=fingerprint
+                            )
+                    else:
+                        if write and len(config.accounts) > 1 and account_id is None:
+                            raise ValueError(
+                                "Specify account_id explicitly for a multi-account mutation or select a role"
+                            )
+                        selected, _ = resolve_account(config, account_id)
+
+                    registry = getattr(runtime, "registry", None)
+                    if is_mutating_tool and not is_dry_run and role is None and request_id is None:
+                        _raise_if_quarantined(
+                            selected,
+                            _find_quarantine(
+                                selected,
+                                root=root,
+                                runtime=runtime,
+                                registry=registry,
+                            ),
+                        )
+
+                    # Keep injected single-account backends and their lifecycle intact.
+                    if has_account_registry(config) or (
+                        registry is not None and has_account_registry(registry.config)
+                    ):
+                        if runtime is None:
+                            raise HTTPException(503, "Account runtime is unavailable")
+                        if local_tool or role is not None:
+                            state = await runtime.get_state(selected, connect=False)
+                        else:
+                            state = await runtime.get_state(selected)
+                    else:
+                        state = root
+                    if is_mutating_tool and not is_dry_run and role is None and request_id is None:
+                        _raise_if_quarantined(
+                            selected,
+                            _quarantine_from_store(
+                                getattr(state, "rate_gate_store", None),
+                                selected,
+                            ),
+                        )
+                    token = _selected_state.set(state)
+                    try:
+                        result = await function(*args, **kwargs)
+                    finally:
+                        _selected_state.reset(token)
+                    return {**result, "account_id": selected}
+                except Exception as exc:
+                    try:
+                        if isinstance(exc, RoleSelectionError):
+                            selected = exc.account_id or selected
+                            _raise_from_http(HTTPException(exc.status_code, detail=exc.detail()))
+                        _raise_from_exception(exc)
+                    except McpToolError as error:
+                        payload = json.loads(str(error))
+                        payload["account_id"] = selected
+                        raise McpToolError(
+                            json.dumps(payload, sort_keys=True, default=str)
+                        ) from exc
+
+            selected_call.__signature__ = signature.replace(parameters=parameters)
+            registered = server.tool(**options)(selected_call)
+
+            from telegram_assistant.http_api.app import is_secret_field_name
+
+            should_hide_input = (
+                bool(hide_input_in_errors)
+                if hide_input_in_errors is not None
+                else any(is_secret_field_name(p) for p in signature.parameters)
+            )
+            if extra_args is not None or should_hide_input:
+                tool_obj = server._tool_manager.get_tool(name)
+                if tool_obj is not None:
+                    cfg_kwargs: dict[str, Any] = {"arbitrary_types_allowed": True}
+                    if extra_args is not None:
+                        cfg_kwargs["extra"] = extra_args
+                    if should_hide_input:
+                        cfg_kwargs["hide_input_in_errors"] = True
+                    old_model = tool_obj.fn_metadata.arg_model
+                    new_model = type(
+                        old_model.__name__,
+                        (old_model,),
+                        {"model_config": ConfigDict(**cfg_kwargs)},
+                    )
+                    tool_obj.fn_metadata.arg_model = new_model
+                    tool_obj.parameters = new_model.model_json_schema(by_alias=True)
+
+            return registered
+
+        return decorate
+
+    @server.tool(name="telegram_accounts_list", annotations=READ_LOCAL, structured_output=True)
+    async def telegram_accounts_list() -> dict[str, Any]:
+        """List configured account IDs and labels without connecting or exposing credentials."""
+        return {"accounts": AccountRegistry(provider().config).list_accounts()}
+
+    @account_tool(
         name="telegram_health",
         annotations=READ_LOCAL,
         structured_output=True,
@@ -1078,7 +1523,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_recent",
         annotations=READ_TELEGRAM,
         structured_output=True,
@@ -1125,7 +1570,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_search",
         annotations=READ_TELEGRAM,
         structured_output=True,
@@ -1206,7 +1651,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_send",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1226,6 +1671,14 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         rich_markdown: str | None = None,
         spaced_paragraphs: bool | None = None,
         line_breaks: bool | None = None,
+        parse_mode: str | None = None,
+        silent: bool = False,
+        link_preview: bool = True,
+        voice_note: bool = False,
+        video_note: bool = False,
+        force_document: bool = False,
+        spoiler: bool = False,
+        invert_media: bool = False,
     ) -> dict[str, Any]:
         """Send a message to a chat (targeted by ``entity`` or ``telegram_chat_id``).
 
@@ -1275,12 +1728,20 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 rich_markdown=rich_markdown,
                 spaced_paragraphs=spaced_paragraphs,
                 line_breaks=line_breaks,
+                parse_mode=parse_mode,
+                silent=silent,
+                link_preview=link_preview,
+                voice_note=voice_note,
+                video_note=video_note,
+                force_document=force_document,
+                spoiler=spoiler,
+                invert_media=invert_media,
             )
             return await _resolve_message_send(request, body)
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_forward",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
@@ -1306,7 +1767,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_react",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1338,7 +1799,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_delete",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
@@ -1376,7 +1837,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_edit",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1412,7 +1873,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_pin",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1450,7 +1911,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_unpin",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1486,7 +1947,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_messages_download",
         annotations=WRITE_NONDESTRUCTIVE,
         structured_output=True,
@@ -1529,7 +1990,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_groups_create",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1552,6 +2013,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         folder_name: str | None = None,
         folder_id: int | None = None,
         skip_folder: bool = False,
+        invite_only: bool | None = None,
     ) -> dict[str, Any]:
         """Create a Telegram supergroup.
 
@@ -1580,6 +2042,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 folder_name=folder_name,
                 folder_id=folder_id,
                 skip_folder=skip_folder,
+                invite_only=invite_only,
             )
             config = request.app.state.config
             backend, folder_backend = _group_backends_or_503(request)  # type: ignore[arg-type]
@@ -1603,6 +2066,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     about=body.about,
                     admins=body.admins,
                     members=body.members,
+                    managers=body.managers,
                     contacts=[
                         ContactSpec(phone=c.phone, name=c.name)
                         for c in body.contacts
@@ -1616,9 +2080,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     folder_name=body.folder_name,
                     folder_id=body.folder_id,
                     skip_folder=body.skip_folder,
+                    invite_only=body.invite_only,
                 ),
-                plugins=request.app.state.plugin_registry,
+                plugins=getattr(request.app.state, "plugin_registry", None),
                 authorizer=build_authorizer(request, folder_backend=folder_backend),  # type: ignore[arg-type]
+                pacer=_build_group_pacer(request),  # type: ignore[arg-type]
+                rate_gate=getattr(request.app.state, "rate_gate_store", None),
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1627,7 +2095,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_layout",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1650,6 +2118,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 return {"chat_id": chat_id, "layout": current}
             await authorizer.require(chat_id, AccessLevel.WRITE)
             store = _group_store_or_503(request)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
             result, op = await set_topics_layout(
                 backend=backend,
                 store=store,
@@ -1657,6 +2126,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_chat_id=chat_id,
                     layout=layout,
                 ),
+                rate_gate=getattr(request.app.state, "rate_gate_store", None),
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1665,7 +2136,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_groups_rename",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1682,6 +2153,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         """Rename a Telegram supergroup (WRITE-gated, idempotent by target title)."""
         request = _request(provider)
         try:
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             # Reuse the group backend factory: rename is a thin WRITE op on the
             # supergroup, so no dedicated rename backend is warranted.
             backend, folder_backend = _group_backends_or_503(request)  # type: ignore[arg-type]
@@ -1695,6 +2172,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=request,  # type: ignore[arg-type]
             )
             authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
             result, op = await rename_group(
                 backend=backend,
                 store=store,
@@ -1704,6 +2182,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     reason=reason,
                 ),
                 authorizer=authorizer,
+                rate_gate=getattr(request.app.state, "rate_gate_store", None),
+                account_id=getattr(config, "account_id", None),
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1712,7 +2192,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_create",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1746,6 +2226,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             store = _topic_store_or_503(request)  # type: ignore[arg-type]
             chat_id = await _resolve_chat_id(body, request)  # type: ignore[arg-type]
             await _enforce_write(request, chat_id)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await create_topic(
                 backend=backend,
                 store=store,
@@ -1756,6 +2239,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     message=body.message,
                 ),
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1764,7 +2249,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_bulk_create",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1782,6 +2267,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         """Create several forum topics in a Telegram group."""
         request = _request(provider)
         try:
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             parsed_items = [BulkTopicItemBody(**item) for item in items]
             body_items = [
                 BulkTopicItem(
@@ -1802,6 +2293,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=request,  # type: ignore[arg-type]
             )
             await _enforce_write(request, chat_id)  # type: ignore[arg-type]
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await bulk_create_topics(
                 backend=backend,
                 store=store,
@@ -1813,6 +2307,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     operation_id=operation_id,
                 ),
                 plugins=request.app.state.plugin_registry,
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -1820,7 +2316,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_close",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
@@ -1870,6 +2366,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await close_topic(
                 backend=backend,
                 store=store,
@@ -1878,6 +2377,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_topic_id=effective_topic_id,
                     reason=body.reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1886,7 +2387,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_open",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1936,6 +2437,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await open_topic(
                 backend=backend,
                 store=store,
@@ -1944,6 +2448,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     telegram_topic_id=effective_topic_id,
                     reason=body.reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -1952,7 +2458,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_topics_rename",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -1975,6 +2481,12 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 raise ValueError("provide exactly one of topic_id or topic_name")
             if topic_id is not None and topic_id <= 0:
                 raise ValueError("topic_id must be a positive integer")
+            _validate_chat_ref(
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
             store = _topic_store_or_503(request)  # type: ignore[arg-type]
             chat_id = await _resolve_chat_id_generic(
@@ -1995,6 +2507,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     topic_name=topic_name or "",
                 )
             )
+            cfg_for_gate = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(cfg_for_gate, "account_id", None) if cfg_for_gate is not None else None
             result, op = await rename_topic(
                 backend=backend,
                 store=store,
@@ -2004,6 +2519,8 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     new_title=new_title,
                     reason=reason,
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_id"] = op.id
@@ -2012,7 +2529,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_members_list",
         annotations=READ_TELEGRAM,
         structured_output=True,
@@ -2064,7 +2581,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_chats_inspect",
         annotations=READ_TELEGRAM,
         structured_output=True,
@@ -2106,13 +2623,13 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_members_add",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
     )
     async def telegram_members_add(
-        items: list[dict[str, str]],
+        items: list[dict[str, Any]],
         chat_id: int | None = None,
         telegram_chat_id: int | None = None,
         chat_name: str | None = None,
@@ -2121,27 +2638,52 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         folder_id: int | None = None,
         continue_on_error: bool = True,
         operation_id: str | None = None,
+        add_admins: bool = False,
+        rank: str = "admin",
+        invite_only: bool | None = None,
+        invite_link: str | None = None,
+        invite_link_fallback: bool = False,
     ) -> dict[str, Any]:
         """Add members to a Telegram group."""
         request = _request(provider)
         try:
             body = BulkMemberAddBody(
-                items=[BulkMemberItemBody(**item) for item in items],
+                items=[
+                    BulkMemberItemBody(**{"add_admins": add_admins, "rank": rank, **item})
+                    if isinstance(item, dict)
+                    else BulkMemberItemBody(**item)
+                    for item in items
+                ],
                 continue_on_error=continue_on_error,
                 operation_id=operation_id,
+                invite_only=invite_only,
+                invite_link=invite_link,
+                invite_link_fallback=invite_link_fallback,
+            )
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
             )
             backend = _member_backend_or_503(request)  # type: ignore[arg-type]
             store = _member_store_or_503(request)  # type: ignore[arg-type]
             resolved_chat_id = await _resolve_chat_id_generic(
-                telegram_chat_id=_resolve_legacy_chat_id(
-                    chat_id=chat_id, telegram_chat_id=telegram_chat_id
-                ),
+                telegram_chat_id=eff_chat_id,
                 chat_name=chat_name,
                 entity=entity,
                 folder_name=folder_name,
                 folder_id=folder_id,
                 request=request,  # type: ignore[arg-type]
             )
+            config = getattr(request.app.state, "config", None)
+            tg_config = getattr(config, "telegram", None) if config is not None else None
+            plugins = getattr(request.app.state, "plugin_registry", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await bulk_add_members(
                 backend=backend,
                 store=store,
@@ -2149,16 +2691,30 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 request=BulkMemberAddRequest(
                     telegram_chat_id=resolved_chat_id,
                     items=tuple(
-                        BulkMemberItem(user=item.user, role=item.role)
+                        BulkMemberItem(
+                            user=item.user,
+                            role=item.role,
+                            add_admins=item.add_admins,
+                            rank=item.rank,
+                        )
                         for item in body.items
                     ),
                     continue_on_error=body.continue_on_error,
                     operation_id=body.operation_id,
+                    invite_link=body.invite_link,
+                    invite_link_fallback=body.invite_link_fallback,
                 ),
                 authorizer=build_authorizer(
                     request,
                     folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
                 ),
+                config=tg_config,
+                plugins=plugins,
+                invite_only=body.invite_only,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+                invite_link=body.invite_link,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -2166,7 +2722,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_members_remove",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
@@ -2194,30 +2750,46 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 operation_id=operation_id,
                 force=force,
             )
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
             backend = _member_remove_backend_or_503(request)  # type: ignore[arg-type]
             store = _member_store_or_503(request)  # type: ignore[arg-type]
             resolved_chat_id = await _resolve_chat_id_generic(
-                telegram_chat_id=_resolve_legacy_chat_id(
-                    chat_id=chat_id, telegram_chat_id=telegram_chat_id
-                ),
+                telegram_chat_id=eff_chat_id,
                 chat_name=chat_name,
                 entity=entity,
                 folder_name=folder_name,
                 folder_id=folder_id,
                 request=request,  # type: ignore[arg-type]
             )
+            authorizer = build_authorizer(
+                request,
+                folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
+            )
+            await authorizer.require(resolved_chat_id, AccessLevel.WRITE)
             if not body.force:
-                config = getattr(request.app.state, "config", None)
-                if config is not None and getattr(config, "telegram", None) is not None:
-                    protected = protected_user_set(
-                        config=config.telegram,
-                        plugins=request.app.state.plugin_registry,
-                    )
+                protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+                if protected:
                     blocked: list[str] = []
                     for item in body.items:
                         try:
-                            if normalize_user_ref(item.user).value in protected:
-                                blocked.append(item.user)
+                            await check_protected_member(
+                                item.user,
+                                protected,
+                                force=False,
+                                action="remove",
+                                dry_run=False,
+                                backend=backend,
+                            )
+                        except ProtectedAccountError:
+                            blocked.append(item.user)
                         except ValueError:
                             continue
                     if blocked:
@@ -2232,6 +2804,9 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                                 "users": blocked,
                             },
                         )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
             result, op = await bulk_remove_members(
                 backend=backend,
                 store=store,
@@ -2245,10 +2820,10 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                     continue_on_error=body.continue_on_error,
                     operation_id=body.operation_id,
                 ),
-                authorizer=build_authorizer(
-                    request,
-                    folder_backend=_member_folder_backend_optional(request),  # type: ignore[arg-type]
-                ),
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
             payload = result.to_dict()
             payload["operation_status"] = op.status.value
@@ -2256,7 +2831,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_folders_inspect",
         annotations=READ_TELEGRAM,
         structured_output=True,
@@ -2297,7 +2872,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_folders_add_chat",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -2319,29 +2894,44 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 folder_id=folder_id,
             )
             backend = _message_folder_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(request, folder_backend=backend)  # type: ignore[arg-type]
             if body.entity is not None:
                 chat_ref: str | int = await resolve_entity_chat_id(request, body.entity)  # type: ignore[arg-type]
             elif body.chat_id is not None:
                 chat_ref = body.chat_id
             else:
-                resolved = await resolve_chat_in_folder(
-                    backend,
-                    folder_name=folder_name,
-                    chat_name=body.chat_name or "",
-                    folder_id=body.folder_id,
-                )
+                try:
+                    resolved = await resolve_chat_in_folder(
+                        backend,
+                        folder_name=folder_name,
+                        chat_name=body.chat_name or "",
+                        folder_id=body.folder_id,
+                    )
+                except (FolderNotFoundError, FolderIdMismatchError):
+                    await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+                    raise
+                except (ChatNotFoundError, AmbiguousChatNameError):
+                    snapshot = await inspect_folder(
+                        backend, folder_name=folder_name, folder_id=body.folder_id
+                    )
+                    await authorizer.require_folder(
+                        snapshot.folder_name,
+                        AccessLevel.WRITE,
+                        folder_id=snapshot.folder_id,
+                    )
+                    raise
                 chat_ref = resolved.chat_id
             return await add_chat_to_folder(
                 backend,
                 folder_name=folder_name,
                 chat_ref=chat_ref,
                 folder_id=body.folder_id,
-                authorizer=build_authorizer(request, folder_backend=backend),  # type: ignore[arg-type]
+                authorizer=authorizer,
             )
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_folders_remove_chat",
         annotations=WRITE_DESTRUCTIVE,
         structured_output=True,
@@ -2363,29 +2953,44 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
                 folder_id=folder_id,
             )
             backend = _message_folder_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(request, folder_backend=backend)  # type: ignore[arg-type]
             if body.entity is not None:
                 chat_ref: str | int = await resolve_entity_chat_id(request, body.entity)  # type: ignore[arg-type]
             elif body.chat_id is not None:
                 chat_ref = body.chat_id
             else:
-                resolved = await resolve_chat_in_folder(
-                    backend,
-                    folder_name=folder_name,
-                    chat_name=body.chat_name or "",
-                    folder_id=body.folder_id,
-                )
+                try:
+                    resolved = await resolve_chat_in_folder(
+                        backend,
+                        folder_name=folder_name,
+                        chat_name=body.chat_name or "",
+                        folder_id=body.folder_id,
+                    )
+                except (FolderNotFoundError, FolderIdMismatchError):
+                    await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+                    raise
+                except (ChatNotFoundError, AmbiguousChatNameError):
+                    snapshot = await inspect_folder(
+                        backend, folder_name=folder_name, folder_id=body.folder_id
+                    )
+                    await authorizer.require_folder(
+                        snapshot.folder_name,
+                        AccessLevel.WRITE,
+                        folder_id=snapshot.folder_id,
+                    )
+                    raise
                 chat_ref = resolved.chat_id
             return await remove_chat_from_folder(
                 backend,
                 folder_name=folder_name,
                 chat_ref=chat_ref,
                 folder_id=body.folder_id,
-                authorizer=build_authorizer(request, folder_backend=backend),  # type: ignore[arg-type]
+                authorizer=authorizer,
             )
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_notifications_mute",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -2429,7 +3034,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_notifications_unmute",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -2470,7 +3075,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_operations_status",
         annotations=READ_LOCAL,
         structured_output=True,
@@ -2484,7 +3089,7 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
         except Exception as exc:
             _raise_from_exception(exc)
 
-    @server.tool(
+    @account_tool(
         name="telegram_operations_retry",
         annotations=WRITE_IDEMPOTENT,
         structured_output=True,
@@ -2504,3 +3109,2550 @@ def register_telegram_tools(server: FastMCP[Any], provider: AppStateProvider) ->
             )
         except Exception as exc:
             _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_groups_backfill_admins",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_groups_backfill_admins(
+        chat_ids: list[int] | None = None,
+        reserve_admins: list[str] | None = None,
+        dry_run: bool = False,
+        step_delay_seconds: float | None = None,
+        group_delay_seconds: float | None = None,
+        jitter_ratio: float | None = None,
+        rank: str = "admin",
+    ) -> dict[str, Any]:
+        """Backfill missing reserve_admins with add_admins=true across groups."""
+        request = _request(provider)
+        try:
+            body = BackfillAdminsBody(
+                chat_ids=chat_ids,
+                reserve_admins=reserve_admins,
+                dry_run=dry_run,
+                step_delay_seconds=step_delay_seconds,
+                group_delay_seconds=group_delay_seconds,
+                jitter_ratio=jitter_ratio,
+                rank=rank,
+            )
+            config = request.app.state.config
+            backend, folder_backend = _group_backends_or_503(request)  # type: ignore[arg-type]
+            store = getattr(request.app.state, "operation_store", None)
+            if body.chat_ids is None and store is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Operation store is not configured",
+                )
+            member_list_factory = getattr(
+                request.app.state, "member_list_backend_factory", None
+            )
+            member_list_backend = (
+                member_list_factory(request)
+                if member_list_factory is not None
+                else None
+            )
+            authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+            pacer = _build_member_pacer(request)  # type: ignore[arg-type]
+            eff_step, eff_group = _bound_backfill_delays(
+                request,  # type: ignore[arg-type]
+                dry_run=body.dry_run,
+                step_delay_seconds=body.step_delay_seconds,
+                group_delay_seconds=body.group_delay_seconds,
+                pacer=pacer,
+                tg_config=config.telegram,
+            )
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None)
+            result = await backfill_reserve_admins(
+                backend=backend,
+                config=config.telegram,
+                store=store,
+                member_list_backend=member_list_backend,
+                request=BackfillReserveAdminsRequest(
+                    reserve_admins=body.reserve_admins,
+                    chat_ids=body.chat_ids,
+                    dry_run=body.dry_run,
+                    step_delay_seconds=eff_step,
+                    group_delay_seconds=eff_group,
+                    jitter_ratio=body.jitter_ratio,
+                    rank=body.rank,
+                ),
+                authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_topics_list",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_topics_list(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        query: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """List forum topics in a Telegram supergroup (READ-gated)."""
+        request = _request(provider)
+        try:
+            if limit < 1 or limit > 500:
+                raise ValueError("limit must be between 1 and 500")
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
+            backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            topics = await list_topics(
+                resolved_chat_id,
+                backend=backend,
+                query=query,
+                limit=limit,
+                authorizer=authorizer,
+            )
+            return {
+                "telegram_chat_id": resolved_chat_id,
+                "count": len(topics),
+                "topics": [t.to_dict() for t in topics],
+            }
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_topics_pin",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_topics_pin(
+        topic_id: int,
+        pinned: bool = True,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Pin or unpin a forum topic in a Telegram supergroup (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = TopicPinBody(
+                topic_id=topic_id,
+                pinned=pinned,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            result = await pin_topic(
+                resolved_chat_id,
+                body.topic_id,
+                backend=backend,
+                pinned=body.pinned,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_topics_delete",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_topics_delete(
+        topic_id: int,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Permanently delete a forum topic and its message history (requires force=True, DELETE-gated)."""
+        request = _request(provider)
+        try:
+            if topic_id <= 0:
+                raise ValueError("topic_id must be a positive integer")
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            _validate_chat_ref(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+            )
+            backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            result = await delete_topic(
+                resolved_chat_id,
+                topic_id,
+                force=force,
+                backend=backend,
+                dry_run=dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_edit_about",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_edit_about(
+        about: str = "",
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Update a chat's description/about text (WRITE-gated, no-op if unchanged)."""
+        request = _request(provider)
+        try:
+            body = ChatAboutBody(
+                about=about,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await edit_chat_about(
+                resolved_chat_id,
+                body.about,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_leave",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_leave(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Leave a supergroup, channel, or basic group (WRITE-gated; requires force=True if creator)."""
+        request = _request(provider)
+        try:
+            body = ChatLeaveBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await leave_chat(
+                resolved_chat_id,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_settings",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+        extra_args="forbid",
+    )
+    async def telegram_chats_settings(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        slowmode_seconds: int | None = None,
+        noforwards: bool | None = None,
+        hidden_prehistory: bool | None = None,
+        participants_hidden: bool | None = None,
+        antispam: bool | None = None,
+        join_to_send: bool | None = None,
+        join_request: bool | None = None,
+        forum_enabled: bool | None = None,
+        view_forum_as_messages: bool | None = None,
+        signatures_enabled: bool | None = None,
+        profiles_enabled: bool | None = None,
+        discussion_group: str | int | None = None,
+        unlink_discussion_group: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Toggle slowmode, noforwards, pre-history, participants_hidden, antispam, join_to_send, join_request, forum_enabled, view_forum_as_messages, signatures, or discussion group."""
+        request = _request(provider)
+        try:
+            body = ChatSettingsBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                slowmode_seconds=slowmode_seconds,
+                noforwards=noforwards,
+                hidden_prehistory=hidden_prehistory,
+                participants_hidden=participants_hidden,
+                antispam=antispam,
+                join_to_send=join_to_send,
+                join_request=join_request,
+                forum_enabled=forum_enabled,
+                view_forum_as_messages=view_forum_as_messages,
+                signatures_enabled=signatures_enabled,
+                profiles_enabled=profiles_enabled,
+                discussion_group=discussion_group,
+                unlink_discussion_group=unlink_discussion_group,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_chat_settings(
+                resolved_chat_id,
+                backend=backend,
+                slowmode_seconds=body.slowmode_seconds,
+                noforwards=body.noforwards,
+                hidden_prehistory=body.hidden_prehistory,
+                participants_hidden=body.participants_hidden,
+                antispam=body.antispam,
+                join_to_send=body.join_to_send,
+                join_request=body.join_request,
+                forum_enabled=body.forum_enabled,
+                view_forum_as_messages=body.view_forum_as_messages,
+                signatures_enabled=body.signatures_enabled,
+                profiles_enabled=body.profiles_enabled,
+                discussion_group=body.discussion_group,
+                unlink_discussion_group=body.unlink_discussion_group,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver_optional(request),  # type: ignore[arg-type]
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_set_ttl",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_set_ttl(
+        ttl: str | int,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Set or clear a chat's auto-delete TTL period (WRITE-gated, paced)."""
+        request = _request(provider)
+        try:
+            body = ChatTtlBody(
+                ttl=ttl,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            period = (
+                int(body.ttl)
+                if isinstance(body.ttl, int) and not isinstance(body.ttl, bool)
+                else parse_ttl(str(body.ttl))
+            )
+            backend = _chat_ttl_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_chat_ttl(
+                backend=backend,
+                request=SetTtlRequest(
+                    telegram_chat_id=resolved_chat_id,
+                    period=period,
+                    chat_name=(
+                        body.chat_name
+                        or (str(body.entity) if body.entity is not None else None)
+                    ),
+                ),
+                authorizer=authorizer,
+                pacer=_build_ttl_pacer(request),  # type: ignore[arg-type]
+                dry_run=body.dry_run,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_demote",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_members_demote(
+        user: str,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        rank: str = "",
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Revoke admin privileges for a member without removing them (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = MemberDemoteBody(
+                user=user,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                rank=rank,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _member_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await demote_member(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_restrict",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+        extra_args="forbid",
+    )
+    async def telegram_members_restrict(
+        user: str,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        until_date: datetime | int | None = None,
+        restrict_send_messages: bool = True,
+        restrict_send_media: bool = True,
+        restrict_send_stickers: bool = True,
+        restrict_send_gifs: bool = True,
+        restrict_send_games: bool = True,
+        restrict_send_inline: bool = True,
+        restrict_embed_links: bool = True,
+        restrict_send_polls: bool = True,
+        restrict_change_info: bool = False,
+        restrict_invite_users: bool = False,
+        restrict_pin_messages: bool = False,
+        restrict_manage_topics: bool = False,
+        restrict_send_photos: bool | None = None,
+        restrict_send_videos: bool | None = None,
+        restrict_send_roundvideos: bool | None = None,
+        restrict_send_audios: bool | None = None,
+        restrict_send_voices: bool | None = None,
+        restrict_send_docs: bool | None = None,
+        restrict_send_plain: bool | None = None,
+        restrict_edit_rank: bool = False,
+        restrict_send_reactions: bool = False,
+        restrict_manage_linked_peers: bool = False,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Restrict or mute a member's permissions without kicking them (WRITE-gated).
+
+        WARNING — POLARITY: Every ``restrict_*`` boolean permission flag follows
+        Telegram's ``ChatBannedRights`` polarity: ``True`` RESTRICTS/FORBIDS
+        that action and ``False`` ALLOWS it (the opposite of
+        ``telegram_chats_default_rights`` ``allow_*`` flags).
+        """
+        request = _request(provider)
+        try:
+            body = MemberRestrictBody(
+                user=user,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                until_date=until_date,
+                restrict_send_messages=restrict_send_messages,
+                restrict_send_media=restrict_send_media,
+                restrict_send_stickers=restrict_send_stickers,
+                restrict_send_gifs=restrict_send_gifs,
+                restrict_send_games=restrict_send_games,
+                restrict_send_inline=restrict_send_inline,
+                restrict_embed_links=restrict_embed_links,
+                restrict_send_polls=restrict_send_polls,
+                restrict_change_info=restrict_change_info,
+                restrict_invite_users=restrict_invite_users,
+                restrict_pin_messages=restrict_pin_messages,
+                restrict_manage_topics=restrict_manage_topics,
+                restrict_send_photos=restrict_send_photos,
+                restrict_send_videos=restrict_send_videos,
+                restrict_send_roundvideos=restrict_send_roundvideos,
+                restrict_send_audios=restrict_send_audios,
+                restrict_send_voices=restrict_send_voices,
+                restrict_send_docs=restrict_send_docs,
+                restrict_send_plain=restrict_send_plain,
+                restrict_edit_rank=restrict_edit_rank,
+                restrict_send_reactions=restrict_send_reactions,
+                restrict_manage_linked_peers=restrict_manage_linked_peers,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _member_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await restrict_member(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                until_date=body.until_date,
+                send_messages=body.restrict_send_messages,
+                send_media=body.restrict_send_media,
+                send_stickers=body.restrict_send_stickers,
+                send_gifs=body.restrict_send_gifs,
+                send_games=body.restrict_send_games,
+                send_inline=body.restrict_send_inline,
+                embed_links=body.restrict_embed_links,
+                send_polls=body.restrict_send_polls,
+                change_info=body.restrict_change_info,
+                invite_users=body.restrict_invite_users,
+                pin_messages=body.restrict_pin_messages,
+                manage_topics=body.restrict_manage_topics,
+                send_photos=body.restrict_send_photos,
+                send_videos=body.restrict_send_videos,
+                send_roundvideos=body.restrict_send_roundvideos,
+                send_audios=body.restrict_send_audios,
+                send_voices=body.restrict_send_voices,
+                send_docs=body.restrict_send_docs,
+                send_plain=body.restrict_send_plain,
+                edit_rank=body.restrict_edit_rank,
+                send_reactions=body.restrict_send_reactions,
+                manage_linked_peers=body.restrict_manage_linked_peers,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_unban",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_members_unban(
+        user: str,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Lift a ban or restrictions for a user in a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = MemberUnbanBody(
+                user=user,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _member_remove_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await unban_member(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_folders_unread",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_folders_unread(
+        folder_name: str,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Read the unread state of every chat in a Telegram folder (READ-gated)."""
+        request = _request(provider)
+        try:
+            backend = _message_folder_backend_or_503(request)  # type: ignore[arg-type]
+            unread_factory = getattr(
+                request.app.state, "folder_unread_backend_factory", None
+            )
+            unread_backend: Any = (
+                unread_factory(request) if unread_factory is not None else backend
+            )
+            if unread_backend is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Telegram folder backend is not available",
+                )
+            authorizer = build_authorizer(request, folder_backend=backend)  # type: ignore[arg-type]
+            try:
+                snapshot = await folder_unread(
+                    unread_backend,
+                    folder_name=folder_name,
+                    folder_id=folder_id,
+                )
+            except (FolderNotFoundError, FolderIdMismatchError):
+                await authorizer.require_folder(folder_name, AccessLevel.READ)
+                raise
+            await authorizer.require_folder(
+                snapshot.folder_name,
+                AccessLevel.READ,
+                folder_id=snapshot.folder_id,
+            )
+            return snapshot.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_create",
+        annotations=WRITE_NONDESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_invites_create(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        title: str | None = None,
+        expire_seconds: int | None = None,
+        usage_limit: int | None = None,
+        request_needed: bool = False,
+        revoke_permanent: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Create a new invite link for a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = InviteCreateBody(
+                chat_id=chat_id,
+                entity=entity,
+                title=title,
+                expire_seconds=expire_seconds,
+                usage_limit=usage_limit,
+                request_needed=request_needed,
+                revoke_permanent=revoke_permanent,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await create_invite_link(
+                body.chat_ref,
+                backend=backend,
+                title=body.title,
+                expire_seconds=body.expire_seconds,
+                usage_limit=body.usage_limit,
+                request_needed=body.request_needed,
+                revoke_permanent=body.revoke_permanent,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_list",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_invites_list(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        revoked: bool = False,
+        limit: int = 50,
+        admin: str | int | None = None,
+        all_admins: bool = False,
+    ) -> dict[str, Any]:
+        """List exported invite links for a chat (READ-gated)."""
+        request = _request(provider)
+        try:
+            if (chat_id is None) == (entity is None):
+                raise ValueError("provide exactly one of chat_id or entity")
+            if limit < 1 or limit > 100:
+                raise ValueError("limit must be between 1 and 100")
+            chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            invites = await list_invite_links(
+                chat_ref,
+                backend=backend,
+                revoked=revoked,
+                limit=limit,
+                admin_ref=admin,
+                all_admins=all_admins,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return {
+                "count": len(invites),
+                "revoked": revoked,
+                "invites": [inv.to_dict() for inv in invites],
+            }
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_edit",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_invites_edit(
+        link: str,
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        title: str | None = None,
+        expire_seconds: int | None = None,
+        usage_limit: int | None = None,
+        request_needed: bool | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Edit metadata on an existing invite link (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = InviteEditBody(
+                chat_id=chat_id,
+                entity=entity,
+                link=link,
+                title=title,
+                expire_seconds=expire_seconds,
+                usage_limit=usage_limit,
+                request_needed=request_needed,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await edit_invite_link(
+                body.chat_ref,
+                body.link,
+                backend=backend,
+                title=body.title if title is not None else _UNSET,
+                expire_seconds=(
+                    body.expire_seconds if expire_seconds is not None else _UNSET
+                ),
+                usage_limit=(
+                    body.usage_limit if usage_limit is not None else _UNSET
+                ),
+                request_needed=(
+                    body.request_needed if request_needed is not None else _UNSET
+                ),
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_revoke",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_invites_revoke(
+        link: str,
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        delete: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Revoke and optionally delete an exported invite link (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = InviteRevokeBody(
+                chat_id=chat_id,
+                entity=entity,
+                link=link,
+                delete=delete,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await revoke_invite_link(
+                body.chat_ref,
+                body.link,
+                backend=backend,
+                delete=body.delete,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_check",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_invites_check(
+        link_or_hash: str,
+    ) -> dict[str, Any]:
+        """Preview a Telegram invite link or hash without joining."""
+        request = _request(provider)
+        try:
+            body = InviteCheckBody(link_or_hash=link_or_hash)
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
+            preview = await check_invite_link(body.link_or_hash, backend=backend)
+            return preview.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_join",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_invites_join(
+        link_or_hash: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Join a Telegram chat using an invite link or hash (idempotent, telegram:admin scope required)."""
+        request = _request(provider)
+        try:
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
+            config = getattr(request.app.state, "config", None)
+            tg = getattr(config, "telegram", None) if config is not None else None
+            if not bool(getattr(tg, "allow_remote_invite_join", False)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "Remote /invites/join is disabled by default; "
+                        "set telegram.allow_remote_invite_join: true to enable"
+                    ),
+                )
+            body = InviteJoinBody(link_or_hash=link_or_hash, dry_run=dry_run)
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            result = await join_by_invite_link(
+                body.link_or_hash,
+                backend=backend,
+                dry_run=body.dry_run,
+                pacer=_build_invite_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_requests",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_invites_requests(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List pending join requests for a chat (READ-gated)."""
+        request = _request(provider)
+        try:
+            if (chat_id is None) == (entity is None):
+                raise ValueError("provide exactly one of chat_id or entity")
+            if limit < 1 or limit > 100:
+                raise ValueError("limit must be between 1 and 100")
+            chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            requests_list = await list_join_requests(
+                chat_ref,
+                backend=backend,
+                link=link,
+                limit=limit,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return {
+                "count": len(requests_list),
+                "requests": [req.to_dict() for req in requests_list],
+            }
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_handle_request",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_invites_handle_request(
+        user_ref: str | int,
+        approved: bool,
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Approve or decline a pending join request in a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = HandleJoinRequestBody(
+                chat_id=chat_id,
+                entity=entity,
+                user_ref=user_ref,
+                approved=approved,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await handle_join_request(
+                body.chat_ref,
+                body.user_ref,
+                backend=backend,
+                approved=body.approved,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_contacts_list",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_contacts_list() -> dict[str, Any]:
+        """List saved Telegram contacts without exposing phone numbers."""
+        request = _request(provider)
+        try:
+            backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.READ,
+            )
+            contacts = await list_contacts(backend=backend)
+            return {
+                "count": len(contacts),
+                "contacts": [c.to_dict() for c in contacts],
+            }
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_contacts_add",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_contacts_add(
+        user_ref: str | int,
+        first_name: str | None = None,
+        last_name: str = "",
+        add_phone_privacy_exception: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Add an existing Telegram user by @username or user_id as a contact. Requires telegram:admin scope."""
+        request = _request(provider)
+        try:
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
+            body = ContactAddBody(
+                user_ref=user_ref,
+                first_name=first_name,
+                last_name=last_name,
+                add_phone_privacy_exception=add_phone_privacy_exception,
+                dry_run=dry_run,
+            )
+            backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.WRITE,
+            )
+            result = await add_contact(
+                body.user_ref,
+                backend=backend,
+                first_name=body.first_name,
+                last_name=body.last_name,
+                add_phone_privacy_exception=body.add_phone_privacy_exception,
+                dry_run=body.dry_run,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_contacts_delete",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_contacts_delete(
+        user_refs: list[str | int],
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Delete one or more Telegram contacts by @username or user_id. Requires telegram:admin scope."""
+        request = _request(provider)
+        try:
+            _require_mcp_scope(MCP_ADMIN_SCOPE)
+            body = ContactDeleteBody(user_refs=user_refs, dry_run=dry_run)
+            backend = _contacts_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_contacts_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            await require_account_level_access(
+                request,  # type: ignore[arg-type]
+                authorizer=authorizer,
+                backend=backend,
+                level=AccessLevel.DELETE,
+            )
+            result = await delete_contacts(
+                body.user_refs,
+                backend=backend,
+                dry_run=body.dry_run,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_bots_add",
+        annotations=WRITE_NONDESTRUCTIVE,
+        structured_output=True,
+        extra_args="forbid",
+    )
+    async def telegram_bots_add(
+        bot: str | int,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        start_param: str | None = None,
+        as_admin: bool = False,
+        change_info: bool = False,
+        post_messages: bool = False,
+        edit_messages: bool = False,
+        delete_messages: bool = False,
+        ban_users: bool = True,
+        invite_users: bool = True,
+        pin_messages: bool = True,
+        manage_topics: bool = True,
+        manage_call: bool = False,
+        add_admins: bool = False,
+        anonymous: bool = False,
+        other: bool = False,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
+        rank: str = "bot",
+        invite_only: bool | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Add a verified Telegram bot to a chat, optionally promoting it to admin (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = BotAddBody(
+                bot=bot,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                start_param=start_param,
+                as_admin=as_admin,
+                change_info=change_info,
+                post_messages=post_messages,
+                edit_messages=edit_messages,
+                delete_messages=delete_messages,
+                ban_users=ban_users,
+                invite_users=invite_users,
+                pin_messages=pin_messages,
+                manage_topics=manage_topics,
+                manage_call=manage_call,
+                add_admins=add_admins,
+                anonymous=anonymous,
+                other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
+                rank=rank,
+                invite_only=invite_only,
+                dry_run=dry_run,
+            )
+            backend = _bot_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            tg_config = getattr(config, "telegram", None) if config is not None else None
+            plugins = getattr(request.app.state, "plugin_registry", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await add_bot_to_chat(
+                resolved_chat_id,
+                body.bot,
+                backend=backend,
+                start_param=body.start_param,
+                as_admin=body.as_admin,
+                change_info=body.change_info,
+                post_messages=body.post_messages,
+                edit_messages=body.edit_messages,
+                delete_messages=body.delete_messages,
+                ban_users=body.ban_users,
+                invite_users=body.invite_users,
+                pin_messages=body.pin_messages,
+                manage_topics=body.manage_topics,
+                manage_call=body.manage_call,
+                add_admins=body.add_admins,
+                anonymous=body.anonymous,
+                other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+                config=tg_config,
+                plugins=plugins,
+                invite_only=body.invite_only,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_bots_bind",
+        annotations=WRITE_NONDESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_bots_bind(
+        command: str,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        topic_id: int | None = None,
+        topic_name: str | None = None,
+        bot: str | None = None,
+        wait_seconds: float = 5.0,
+        cleanup: bool = False,
+        cleanup_delay_seconds: float = 0.0,
+        cleanup_jitter_ratio: float = 0.0,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Send a bot slash command in a chat/topic, inspect the reply, and optionally clean up (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = BotBindBody(
+                command=command,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                topic_id=topic_id,
+                topic_name=topic_name,
+                bot=bot,
+                wait_seconds=wait_seconds,
+                cleanup=cleanup,
+                cleanup_delay_seconds=cleanup_delay_seconds,
+                cleanup_jitter_ratio=cleanup_jitter_ratio,
+                dry_run=dry_run,
+            )
+            backend = _bot_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            plugins = getattr(request.app.state, "plugin_registry", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            topic_backend = _message_topic_backend_optional(request)  # type: ignore[arg-type]
+            result = await bind_bot_command(
+                resolved_chat_id,
+                body.command,
+                backend=backend,
+                topic_id=body.topic_id,
+                topic_name=body.topic_name,
+                bot_ref=body.bot,
+                wait_seconds=body.wait_seconds,
+                cleanup=body.cleanup,
+                cleanup_delay_seconds=body.cleanup_delay_seconds,
+                cleanup_jitter_ratio=body.cleanup_jitter_ratio,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+                topic_backend=topic_backend,
+                config=config,
+                plugins=plugins,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_promote",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+        extra_args="forbid",
+    )
+    async def telegram_members_promote(
+        user: str,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        change_info: bool = True,
+        post_messages: bool = False,
+        edit_messages: bool = False,
+        delete_messages: bool = True,
+        ban_users: bool = True,
+        invite_users: bool = True,
+        pin_messages: bool = True,
+        manage_topics: bool = True,
+        manage_call: bool = True,
+        add_admins: bool = False,
+        anonymous: bool = False,
+        other: bool = True,
+        post_stories: bool = False,
+        edit_stories: bool = False,
+        delete_stories: bool = False,
+        manage_direct_messages: bool = False,
+        manage_ranks: bool = False,
+        manage_linked_peers: bool = False,
+        manage_welcome_messages: bool = False,
+        rank: str = "admin",
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Promote a member to admin with granular ChatAdminRights (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = MemberPromoteBody(
+                user=user,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                change_info=change_info,
+                post_messages=post_messages,
+                edit_messages=edit_messages,
+                delete_messages=delete_messages,
+                ban_users=ban_users,
+                invite_users=invite_users,
+                pin_messages=pin_messages,
+                manage_topics=manage_topics,
+                manage_call=manage_call,
+                add_admins=add_admins,
+                anonymous=anonymous,
+                other=other,
+                post_stories=post_stories,
+                edit_stories=edit_stories,
+                delete_stories=delete_stories,
+                manage_direct_messages=manage_direct_messages,
+                manage_ranks=manage_ranks,
+                manage_linked_peers=manage_linked_peers,
+                manage_welcome_messages=manage_welcome_messages,
+                rank=rank,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _member_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await promote_member(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                change_info=body.change_info,
+                post_messages=body.post_messages,
+                edit_messages=body.edit_messages,
+                delete_messages=body.delete_messages,
+                ban_users=body.ban_users,
+                invite_users=body.invite_users,
+                pin_messages=body.pin_messages,
+                manage_topics=body.manage_topics,
+                manage_call=body.manage_call,
+                add_admins=body.add_admins,
+                anonymous=body.anonymous,
+                other=body.other,
+                post_stories=body.post_stories,
+                edit_stories=body.edit_stories,
+                delete_stories=body.delete_stories,
+                manage_direct_messages=body.manage_direct_messages,
+                manage_ranks=body.manage_ranks,
+                manage_linked_peers=body.manage_linked_peers,
+                manage_welcome_messages=body.manage_welcome_messages,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_members_set_rank",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_members_set_rank(
+        user: str,
+        rank: str = "",
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Set or clear a custom participant rank/title in a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = MemberSetRankBody(
+                user=user,
+                rank=rank,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _member_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            protected = _protected_users_for_request(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_member_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_member_rank(
+                backend=backend,
+                chat_id=resolved_chat_id,
+                user=body.user,
+                rank=body.rank,
+                dry_run=body.dry_run,
+                protected_users=protected,
+                force=body.force,
+                authorizer=authorizer,
+                pacer=_build_member_pacer(request),  # type: ignore[arg-type]
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_groups_backfill_bots",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_groups_backfill_bots(
+        chat_ids: list[int] | None = None,
+        reserve_bots: list[str] | None = None,
+        as_admin: bool = False,
+        dry_run: bool = False,
+        step_delay_seconds: float | None = None,
+        group_delay_seconds: float | None = None,
+        jitter_ratio: float | None = None,
+        rank: str = "bot",
+    ) -> dict[str, Any]:
+        """Backfill missing configured reserve bots/members across created supergroups."""
+        request = _request(provider)
+        try:
+            body = BackfillBotsBody(
+                chat_ids=chat_ids,
+                reserve_bots=reserve_bots,
+                as_admin=as_admin,
+                dry_run=dry_run,
+                step_delay_seconds=step_delay_seconds,
+                group_delay_seconds=group_delay_seconds,
+                jitter_ratio=jitter_ratio,
+                rank=rank,
+            )
+            config = request.app.state.config
+            backend, folder_backend = _group_backends_or_503(request)  # type: ignore[arg-type]
+            store = getattr(request.app.state, "operation_store", None)
+            if body.chat_ids is None and store is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Operation store is not configured",
+                )
+            member_list_factory = getattr(
+                request.app.state, "member_list_backend_factory", None
+            )
+            member_list_backend = (
+                member_list_factory(request)
+                if member_list_factory is not None
+                else None
+            )
+            authorizer = build_authorizer(request, folder_backend=folder_backend)  # type: ignore[arg-type]
+            pacer = _build_member_pacer(request)  # type: ignore[arg-type]
+            eff_step, eff_group = _bound_backfill_delays(
+                request,  # type: ignore[arg-type]
+                dry_run=body.dry_run,
+                step_delay_seconds=body.step_delay_seconds,
+                group_delay_seconds=body.group_delay_seconds,
+                pacer=pacer,
+                tg_config=config.telegram,
+            )
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None)
+            result = await backfill_reserve_bots(
+                backend=backend,
+                config=config.telegram,
+                store=store,
+                member_list_backend=member_list_backend,
+                request=BackfillReserveBotsRequest(
+                    reserve_bots=body.reserve_bots,
+                    chat_ids=body.chat_ids,
+                    dry_run=body.dry_run,
+                    step_delay_seconds=eff_step,
+                    group_delay_seconds=eff_group,
+                    jitter_ratio=body.jitter_ratio,
+                    as_admin=body.as_admin,
+                    rank=body.rank,
+                ),
+                authorizer=authorizer,
+                pacer=pacer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_default_rights",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+        extra_args="forbid",
+    )
+    async def telegram_chats_default_rights(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        allow_send_messages: bool | None = None,
+        allow_send_media: bool | None = None,
+        allow_send_stickers: bool | None = None,
+        allow_send_gifs: bool | None = None,
+        allow_send_games: bool | None = None,
+        allow_send_inline: bool | None = None,
+        allow_embed_links: bool | None = None,
+        allow_send_polls: bool | None = None,
+        allow_change_info: bool | None = None,
+        allow_invite_users: bool | None = None,
+        allow_pin_messages: bool | None = None,
+        allow_manage_topics: bool | None = None,
+        allow_send_photos: bool | None = None,
+        allow_send_videos: bool | None = None,
+        allow_send_audios: bool | None = None,
+        allow_send_docs: bool | None = None,
+        allow_send_voices: bool | None = None,
+        allow_send_roundvideos: bool | None = None,
+        allow_send_plain: bool | None = None,
+        allow_send_reactions: bool | None = None,
+        allow_edit_rank: bool | None = None,
+        allow_manage_linked_peers: bool | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Update default member permissions for a chat (WRITE-gated, preserves unspecified flags)."""
+        request = _request(provider)
+        try:
+            body = ChatDefaultRightsBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                allow_send_messages=allow_send_messages,
+                allow_send_media=allow_send_media,
+                allow_send_stickers=allow_send_stickers,
+                allow_send_gifs=allow_send_gifs,
+                allow_send_games=allow_send_games,
+                allow_send_inline=allow_send_inline,
+                allow_embed_links=allow_embed_links,
+                allow_send_polls=allow_send_polls,
+                allow_change_info=allow_change_info,
+                allow_invite_users=allow_invite_users,
+                allow_pin_messages=allow_pin_messages,
+                allow_manage_topics=allow_manage_topics,
+                allow_send_photos=allow_send_photos,
+                allow_send_videos=allow_send_videos,
+                allow_send_audios=allow_send_audios,
+                allow_send_docs=allow_send_docs,
+                allow_send_voices=allow_send_voices,
+                allow_send_roundvideos=allow_send_roundvideos,
+                allow_send_plain=allow_send_plain,
+                allow_send_reactions=allow_send_reactions,
+                allow_edit_rank=allow_edit_rank,
+                allow_manage_linked_peers=allow_manage_linked_peers,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_default_banned_rights(
+                resolved_chat_id,
+                backend=backend,
+                allow_send_messages=body.allow_send_messages,
+                allow_send_media=body.allow_send_media,
+                allow_send_stickers=body.allow_send_stickers,
+                allow_send_gifs=body.allow_send_gifs,
+                allow_send_games=body.allow_send_games,
+                allow_send_inline=body.allow_send_inline,
+                allow_embed_links=body.allow_embed_links,
+                allow_send_polls=body.allow_send_polls,
+                allow_change_info=body.allow_change_info,
+                allow_invite_users=body.allow_invite_users,
+                allow_pin_messages=body.allow_pin_messages,
+                allow_manage_topics=body.allow_manage_topics,
+                allow_send_photos=body.allow_send_photos,
+                allow_send_videos=body.allow_send_videos,
+                allow_send_audios=body.allow_send_audios,
+                allow_send_docs=body.allow_send_docs,
+                allow_send_voices=body.allow_send_voices,
+                allow_send_roundvideos=body.allow_send_roundvideos,
+                allow_send_plain=body.allow_send_plain,
+                allow_send_reactions=body.allow_send_reactions,
+                allow_edit_rank=body.allow_edit_rank,
+                allow_manage_linked_peers=body.allow_manage_linked_peers,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_archive",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_archive(
+        archived: bool = True,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Archive or unarchive a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatArchiveBody(
+                archived=archived,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_chat_archived(
+                resolved_chat_id,
+                backend=backend,
+                archived=body.archived,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_admin_log",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_chats_admin_log(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        query: str = "",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read recent admin-log audit events for a supergroup or channel (READ-gated)."""
+        request = _request(provider)
+        try:
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            validate_chat_inspect_args(
+                chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                raw=False,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await get_admin_log(
+                resolved_chat_id,
+                backend=backend,
+                query=query,
+                limit=limit,
+                authorizer=authorizer,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_transfer_ownership",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+        hide_input_in_errors=True,
+    )
+    async def telegram_chats_transfer_ownership(
+        user: str | int,
+        password: str | None = None,
+        force: bool = False,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Transfer supergroup/group ownership to another user (requires force=True and 2FA password, DELETE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatTransferOwnershipBody(
+                user=user,
+                password=password,  # type: ignore[arg-type]
+                force=force,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            raw_password = (
+                body.password.get_secret_value() if body.password is not None else None
+            )
+            result = await transfer_chat_ownership(
+                resolved_chat_id,
+                body.user,
+                password=raw_password,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_future_creator",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_chats_future_creator(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Query which member Telegram would promote to owner if the creator leaves (READ-gated)."""
+        request = _request(provider)
+        try:
+            eff_chat_id = _resolve_legacy_chat_id(
+                chat_id=chat_id, telegram_chat_id=telegram_chat_id
+            )
+            validate_chat_inspect_args(
+                chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                raw=False,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=eff_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await get_future_creator_after_leave(
+                resolved_chat_id,
+                backend=backend,
+                authorizer=authorizer,
+            )
+            return result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_set_photo",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_set_photo(
+        photo_base64: str,
+        filename: str = "chat_photo.jpg",
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Set or replace a supergroup/group avatar photo from base64 image data (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatPhotoSetBody(
+                photo_base64=photo_base64,
+                filename=filename,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            raw_bytes, clean_name = decode_chat_photo_base64(
+                body.photo_base64 or "", filename=body.filename
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await set_chat_photo(
+                resolved_chat_id,
+                photo_bytes=raw_bytes,
+                filename=clean_name,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_delete_photo",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_chats_delete_photo(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Remove a supergroup/group avatar photo (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatPhotoDeleteBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await delete_chat_photo(
+                resolved_chat_id,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_delete",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_delete(
+        force: bool = False,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Permanently delete a supergroup/channel or basic group for all members (requires force=True, DELETE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatDeleteBody(
+                force=force,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await delete_chat(
+                resolved_chat_id,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_chats_migrate_to_supergroup",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_chats_migrate_to_supergroup(
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Irreversibly upgrade a legacy basic group to a supergroup (requires force=True, WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = ChatMigrateBody(
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                force=force,
+                dry_run=dry_run,
+            )
+            backend = _chat_manage_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_chat_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            result = await migrate_chat_to_supergroup(
+                resolved_chat_id,
+                force=body.force,
+                backend=backend,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_topics_toggle_general",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_topics_toggle_general(
+        hidden: bool,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Hide or show the General forum topic (topic_id=1) (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = TopicToggleGeneralBody(
+                hidden=hidden,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                dry_run=dry_run,
+            )
+            backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            result = await set_general_topic_hidden(
+                resolved_chat_id,
+                backend=backend,
+                hidden=body.hidden,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_topics_edit",
+        annotations=WRITE_IDEMPOTENT,
+        structured_output=True,
+    )
+    async def telegram_topics_edit(
+        topic_id: int,
+        chat_id: int | None = None,
+        telegram_chat_id: int | None = None,
+        chat_name: str | None = None,
+        entity: str | int | None = None,
+        folder_name: str | None = None,
+        folder_id: int | None = None,
+        title: str | None = None,
+        icon_emoji_id: int | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Edit a forum topic's title, custom emoji icon, closed, or hidden state (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = TopicEditBody(
+                topic_id=topic_id,
+                chat_id=chat_id,
+                telegram_chat_id=telegram_chat_id,
+                chat_name=chat_name,
+                entity=entity,
+                folder_name=folder_name,
+                folder_id=folder_id,
+                title=title,
+                icon_emoji_id=icon_emoji_id,
+                closed=closed,
+                hidden=hidden,
+                dry_run=dry_run,
+            )
+            backend = _topic_backend_or_503(request)  # type: ignore[arg-type]
+            resolved_chat_id = await _resolve_chat_id_generic(
+                telegram_chat_id=body.effective_chat_id,
+                chat_name=body.chat_name,
+                entity=body.entity,
+                folder_name=body.folder_name,
+                folder_id=body.folder_id,
+                request=request,  # type: ignore[arg-type]
+            )
+            authorizer = build_authorizer(
+                request, folder_backend=_topic_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            config = getattr(request.app.state, "config", None)
+            rate_gate = getattr(request.app.state, "rate_gate_store", None)
+            account_id = getattr(config, "account_id", None) if config is not None else None
+            result = await edit_topic(
+                resolved_chat_id,
+                body.topic_id,
+                backend=backend,
+                title=body.title,
+                icon_emoji_id=body.icon_emoji_id,
+                closed=body.closed,
+                hidden=body.hidden,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                rate_gate=rate_gate,
+                account_id=account_id,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_primary",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_invites_primary(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+    ) -> dict[str, Any]:
+        """Read the primary permanent invite link for a chat (READ-gated)."""
+        request = _request(provider)
+        try:
+            if (chat_id is None) == (entity is None):
+                raise ValueError("provide exactly one of chat_id or entity")
+            chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            info = await get_primary_invite_link(
+                chat_ref,
+                backend=backend,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return info.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_importers",
+        annotations=READ_TELEGRAM,
+        structured_output=True,
+    )
+    async def telegram_invites_importers(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        link: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List users who joined a chat via invite links (READ-gated)."""
+        request = _request(provider)
+        try:
+            if (chat_id is None) == (entity is None):
+                raise ValueError("provide exactly one of chat_id or entity")
+            if limit < 1 or limit > 100:
+                raise ValueError("limit must be between 1 and 100")
+            chat_ref: int | str = chat_id if chat_id is not None else entity  # type: ignore[assignment]
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            items = await list_invite_importers(
+                chat_ref,
+                backend=backend,
+                link=link,
+                limit=limit,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return {
+                "count": len(items),
+                "importers": [item.to_dict() for item in items],
+            }
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_delete_revoked",
+        annotations=WRITE_DESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_invites_delete_revoked(
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        admin: str | int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Bulk-delete all revoked invite links for a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = InviteDeleteRevokedBody(
+                chat_id=chat_id,
+                entity=entity,
+                admin=admin,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await delete_revoked_invite_links(
+                body.chat_ref,
+                backend=backend,
+                admin_ref=body.admin,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    @account_tool(
+        name="telegram_invites_handle_all_requests",
+        annotations=WRITE_NONDESTRUCTIVE,
+        structured_output=True,
+    )
+    async def telegram_invites_handle_all_requests(
+        approved: bool,
+        chat_id: int | None = None,
+        entity: str | int | None = None,
+        link: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Bulk-approve or bulk-decline all pending join requests in a chat (WRITE-gated)."""
+        request = _request(provider)
+        try:
+            body = HandleAllJoinRequestsBody(
+                chat_id=chat_id,
+                entity=entity,
+                approved=approved,
+                link=link,
+                dry_run=dry_run,
+            )
+            backend = _invite_backend_or_503(request)  # type: ignore[arg-type]
+            authorizer = build_authorizer(
+                request, folder_backend=_invite_folder_backend_optional(request)  # type: ignore[arg-type]
+            )
+            resolver = resolver_optional(request)  # type: ignore[arg-type]
+            result = await handle_all_join_requests(
+                body.chat_ref,
+                backend=backend,
+                approved=body.approved,
+                link=body.link,
+                dry_run=body.dry_run,
+                authorizer=authorizer,
+                resolver=resolver,
+            )
+            return result if isinstance(result, dict) else result.to_dict()
+        except Exception as exc:
+            _raise_from_exception(exc)
+
+    from telegram_assistant.http_api.mcp.account_admin import register_account_tools
+    from telegram_assistant.http_api.mcp.extra_tools import register_extra_telegram_tools
+    register_account_tools(server, provider, account_tool)
+    register_extra_telegram_tools(server, provider, account_tool)
+    register_watcher_mcp_tools(server, provider)

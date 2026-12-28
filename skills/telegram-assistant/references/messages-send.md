@@ -1,27 +1,46 @@
 # `messages send` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules (`messages` / `send`)](#extraction-and-flag-rules)
+  - [Rich markdown (`--rich-markdown`), spacing, line breaks, local media, grouping](#messages--send)
+- [Scenarios](#scenarios)
+  - [`messages send` — targeted](#messages-send--targeted)
+  - [`messages send` — mass mode](#messages-send--mass-mode)
+  - [`messages send` — media / scheduled](#messages-send--media--scheduled)
+  - [`messages send` — rich message (article)](#messages-send--rich-message-article)
 
 ## Extraction and flag rules
 
 #### `messages` / `send`
 
-- Extract: `--text`, chat/topic references, optional `--operation-id`,
+- Extract: `--text`, chat/topic references (`--chat-id` / `--chat-name` / `--entity`,
+  optional `--folder-name` / `--folder-id` for `--chat-name`, optional
+  `--topic-id` / `--topic-name`), optional `--operation-id`,
   optional attachments (`--file` for a local file path, `--file-url`
-  for an http(s) URL — both repeatable), optional scheduling
+  for an http(s) URL — both repeatable), optional media/delivery flags
+  (`--parse-mode plain|md|markdown|html`, `--silent`,
+  `--link-preview/--no-link-preview`, `--voice` for a single audio voice note,
+  `--video-note` for a round video message, `--force-document` for raw
+  uncompressed files, `--spoiler` for photo/video media spoilers,
+  `--invert-media` for caption above media), optional scheduling
   (`--schedule-at` ISO-8601 datetime, or `--delay` relative duration
   like `10m`, `2h`, `1d`), optional `--reply-to <message_id>` to
   thread the send as a reply (targeted-only; in a forum it wins over the
   topic root, keeping the reply inside the topic), and optional
   `--rich-markdown <file.md>` to send an article instead of plain text
-  (with its own knobs: `--no-spaced-paragraphs`, `--no-line-breaks`,
-  `--rich-file <reference>=<path>`, `--vault-dir <dir>`, `--media-group
-  <index>=<collage|slideshow|none>`).
+  (with its own knobs: `--spaced-paragraphs`/`--no-spaced-paragraphs`,
+  `--line-breaks`/`--no-line-breaks`, `--rich-file <reference>=<path>`,
+  `--vault-dir <dir>`, `--media-group <index>=<collage|slideshow|none>`).
 - Required flags: exactly one targeting shape — targeted
-  (`--chat-id`/`--chat-name` + optional `--topic-id`/`--topic-name`)
-  or mass (`--mass` or no chat ref, plus `--topic-name` and
+  (`--chat-id` / `--chat-name` / `--entity` + optional `--topic-id`/`--topic-name`;
+  remember `--chat-name` searches inside `--folder-name` while `--entity` searches
+  all dialogs) or mass (`--mass` or no chat ref, plus `--topic-name` and
   `--folder-name`). `--text` is required unless at least one
   `--file`/`--file-url` is supplied (in which case `--text` is the
   caption) or `--rich-markdown` is used. Attachments, scheduling,
@@ -29,19 +48,21 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   them with `--mass`.
 - From config: `--folder-name` default for both targeted resolution and
   mass mode.
-- Temp file: **only** for `--rich-markdown` — plain message text goes via
-  `--text`, attachments via repeated `--file`/`--file-url`. `--file`
-  points at a path that exists on the server running the CLI; the agent
-  does not upload bytes. An audio `--file` (`.mp3`, `.m4a`, `.ogg`…)
-  is sent as a playable track (duration via `ffprobe`, title = file
-  name), not as a bare document. If the human pastes a long multi-line message,
-  escape it for the shell; do not write it to a file the CLI cannot read.
-  A rich article, in contrast, *must* be written to a UTF-8 `.md` file
-  (e.g. `/tmp/article.md`) and passed as `--rich-markdown /tmp/article.md`.
-  An existing note (an Obsidian file, a report) can be passed **as-is** —
-  its local `![](image.png)` / `![[Pasted image.png]]` embeds are
-  resolved relative to that file's own directory, so do not copy it to
-  `/tmp` when it has local media; point `--rich-markdown` at the original.
+- Temp file: **only** for newly drafted `--rich-markdown` articles — plain
+  message text goes via `--text`, attachments via repeated `--file`/`--file-url`.
+  `--file` points at a path that exists on the machine running the CLI (on
+  Windows quote paths with backslashes like `"D:\notes\weekly.md"`; in
+  Docker/WSL the path must exist inside the container). An audio `--file`
+  (`.mp3`, `.m4a`, `.ogg`…) is sent as a playable track (duration via `ffprobe`,
+  title = file name), not as a bare document. If the human pastes a long
+  multi-line message, escape it for the shell; do not write it to a file the
+  CLI cannot read. A newly drafted rich article *must* be written to a UTF-8
+  `.md` file (e.g. `/tmp/telegram-assistant-article.md`, or `%TEMP%\telegram-assistant\`
+  on native Windows) and passed as `--rich-markdown <path>`.
+  An existing note (an Obsidian file, a report, e.g. `"D:\notes\weekly.md"`)
+  must be passed **as-is** — its local `![](image.png)` / `![[Pasted image.png]]`
+  embeds are resolved relative to that file's own directory, so **never copy it
+  to `/tmp`** when it has local media; point `--rich-markdown` at the original.
   A leading `---` … `---` YAML frontmatter block is dropped on read, so a
   vault note needs no hand-editing; do not strip it yourself.
 - Automation: pass service commands (`/task 123456`) verbatim. Pass at
@@ -69,9 +90,13 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   (see below). Limits: 1..32 768 characters, ~500 blocks and 50 media
   attachments; the first is checked before any Telegram call, the other
   two are reported as warnings. Never combine it with
-  `--text`/`--file`/`--file-url`/`--mass`. If a rich send fails, do
-  **not** silently retry it as a plain `--text` message — report the
-  error and ask.
+  `--text`/`--file`/`--file-url`/`--mass`. **No auto-fallback:** if a rich
+  send fails, do **not** fall back to a plain `--text` message automatically —
+  **even if the human said upfront «если упадёт, отправь обычным текстом»**.
+  Report the exact CLI error, stop, and ask; if the human confirms switching to
+  plain `--text`, prepare a separate `--dry-run` plan (noting the 4096-char
+  limit, loss of headings/tables/wikilinks expansion, and separate `--file`
+  attachments).
 - Wikilinks (**always on, no flag**): Obsidian `[[target]]` /
   `[[target|alias]]` links are expanded to plain text before any other
   pass runs — the alias wins when present, otherwise the target reads
@@ -298,7 +323,7 @@ Request: «Опубликуй в чате Клиент / проект стать
 
 1. Resource/action: `messages` / `send`. This is the one send shape that
    needs a temp file: plain `--text` cannot carry headings or tables.
-2. Write the article to a UTF-8 markdown file (`/tmp/weekly.md`) using
+2. Write the article to a UTF-8 markdown file (`/tmp/telegram-assistant-article.md`) using
    the Telegram rich dialect — `#`/`##` headings, aligned tables, `>`
    quotes, fenced code, `---`, and images as public https URLs
    (`![](https://…jpg "caption")`) or local files. Keep it under 32 768
@@ -312,7 +337,7 @@ Request: «Опубликуй в чате Клиент / проект стать
    ```bash
    telegram-assistant messages send \
      --chat-name "Клиент / проект" \
-     --rich-markdown /tmp/weekly.md \
+     --rich-markdown /tmp/telegram-assistant-article.md \
      --dry-run
    ```
 

@@ -525,8 +525,9 @@ def test_http_react_flood_wait_returns_needs_review() -> None:
         json={"telegram_chat_id": -100, "message_id": 42, "emoji": "👍"},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert resp.headers["Retry-After"] == "9"
 
 
 def test_http_react_422_emoji_and_clear() -> None:

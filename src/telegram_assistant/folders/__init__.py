@@ -3,6 +3,7 @@
 from telegram_assistant.folders.service import (
     AmbiguousChatNameError,
     ChatNotFoundError,
+    EmptyFolderError,
     FolderBackend,
     FolderChat,
     FolderChats,
@@ -40,6 +41,7 @@ __all__ = [
     "pick_folder",
     "AmbiguousChatNameError",
     "ChatNotFoundError",
+    "EmptyFolderError",
     "FolderBackend",
     "FolderChat",
     "FolderChats",

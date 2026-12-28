@@ -60,7 +60,9 @@ def _config_with_access(
     access_block: str | None, *, download_root: str | None = None
 ) -> str:
     root_line = (
-        f'  download_root: "{download_root}"\n' if download_root is not None else ""
+        f"  download_root: {json.dumps(download_root)}\n"
+        if download_root is not None
+        else ""
     )
     base = textwrap.dedent(
         """

@@ -41,6 +41,7 @@ class OperationRecord:
     error: str | None
     created_at: datetime
     updated_at: datetime
+    account_id: str = 'default'
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

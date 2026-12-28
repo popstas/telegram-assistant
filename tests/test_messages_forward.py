@@ -643,8 +643,9 @@ def test_http_forward_flood_wait_returns_needs_review() -> None:
         json={"from_chat_id": -100, "to_chat_id": -200, "message_ids": [1]},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert resp.headers["Retry-After"] == "9"
 
 
 def test_http_forward_422_empty_ids() -> None:

@@ -21,12 +21,16 @@ First-message logic, in order:
 
 from __future__ import annotations
 
+import inspect
+import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
+from telegram_assistant.entities.service import EntityResolver
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
@@ -36,6 +40,13 @@ from telegram_assistant.persistence.models import (
 )
 from telegram_assistant.persistence.store import OperationStore
 from telegram_assistant.plugins import PluginRegistry
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    PeerFloodAccountError,
+    raise_if_quarantined,
+)
 from telegram_assistant.worker.queue import (
     BulkItemSpec,
     FloodWaitError,
@@ -43,6 +54,97 @@ from telegram_assistant.worker.queue import (
 )
 
 logger = get_logger(__name__)
+
+
+class _SafetyAbortSignal(BaseException):
+    """Internal control-flow signal to abort ``WorkerQueue.run_bulk`` immediately.
+
+    Inherits from ``BaseException`` (not ``Exception``) so ``WorkerQueue``
+    cannot treat an account-level safety incident (``PEER_FLOOD``, frozen,
+    banned) as a per-item failure and keep hammering Telegram.
+    """
+
+    def __init__(self, error: AccountSafetyError, item_key: str) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.item_key = item_key
+
+
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+def _mark_aborted_item_needs_review(
+    store: OperationStore,
+    operation_id: str,
+    item_key: str,
+    reason: str,
+) -> None:
+    """Transition the aborted pending item (if present) to ``needs_review``."""
+    for item in store.list_items(operation_id):
+        if item.idempotency_key == item_key and item.status is OperationStatus.PENDING:
+            store.mark_item_needs_review(item.id, reason)
+            break
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    chat_id: int | None = None,
+    operation_id: str | None = None,
+    operation: str = "topics",
+) -> None:
+    """Record account quarantine in ``rate_gate`` and emit alert to ``alert_sink``."""
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine",
+                    account_id=acct,
+                    reason=exc.code,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "chat_id": chat_id,
+                    "operation_id": operation_id,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert",
+                    account_id=acct,
+                    code=exc.code,
+                )
 
 
 class TopicError(RuntimeError):
@@ -197,6 +299,28 @@ class TopicSummary:
     topic_id: int
     title: str
     closed: bool = False
+    pinned: bool = False
+    hidden: bool = False
+    icon_color: int | None = None
+    icon_emoji_id: int | None = None
+    unread_count: int = 0
+
+    @property
+    def id(self) -> int:
+        return self.topic_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.topic_id,
+            "topic_id": self.topic_id,
+            "title": self.title,
+            "closed": self.closed,
+            "pinned": self.pinned,
+            "hidden": self.hidden,
+            "icon_color": self.icon_color,
+            "icon_emoji_id": self.icon_emoji_id,
+            "unread_count": self.unread_count,
+        }
 
 
 class TopicBackend(Protocol):
@@ -232,7 +356,34 @@ class TopicBackend(Protocol):
     ) -> None:
         ...
 
-    async def list_topics(self, *, chat_id: int) -> list[TopicSummary]:
+    async def list_topics(
+        self,
+        *,
+        chat_id: int,
+        query: str | None = None,
+        limit: int | None = None,
+    ) -> list[TopicSummary]:
+        ...
+
+    async def pin_topic(self, *, chat_id: int, topic_id: int, pinned: bool) -> None:
+        ...
+
+    async def delete_topic(self, *, chat_id: int, topic_id: int) -> None:
+        ...
+
+    async def set_general_topic_hidden(self, *, chat_id: int, hidden: bool) -> None:
+        ...
+
+    async def edit_topic(
+        self,
+        *,
+        chat_id: int,
+        topic_id: int,
+        title: str | None = None,
+        icon_emoji_id: int | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+    ) -> None:
         ...
 
 
@@ -265,10 +416,19 @@ async def _execute_create(
     backend: TopicBackend,
     request: TopicCreateRequest,
     plugins: PluginRegistry,
+    on_side_effect_start: Callable[[], None] | None = None,
+    on_topic_created: Callable[[int], None] | None = None,
 ) -> TopicCreateResult:
     topic_id = await backend.create_topic(
         chat_id=request.telegram_chat_id, name=request.topic_name
     )
+    # Mark side effects started AFTER create_topic succeeds: a FloodWaitError
+    # from CreateForumTopicRequest means Telegram rejected the call without
+    # creating a topic, so the pending op can be deleted and retried after 429.
+    if on_side_effect_start is not None:
+        on_side_effect_start()
+    if on_topic_created is not None:
+        on_topic_created(topic_id)
 
     kind, text, task_pending = _first_message(request=request, plugins=plugins)
     message_id: int | None = None
@@ -280,10 +440,11 @@ async def _execute_create(
             text=text,
             topic_id=topic_id,
         )
-    except FloodWaitError:
+    except (FloodWaitError, AccountSafetyError):
         # When this function runs under the queue's bulk handler, FLOOD_WAIT
         # must propagate so the queue can pause-and-retry the whole item
-        # instead of silently producing a topic without its first message.
+        # instead of silently producing a topic without its first message;
+        # AccountSafetyError must propagate so callers abort and quarantine.
         raise
     except Exception:
         # First-message failure is non-fatal — the topic itself was created.
@@ -329,6 +490,9 @@ async def create_topic(
     request: TopicCreateRequest,
     plugins: PluginRegistry | None = None,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[TopicCreateResult, OperationRecord]:
     """Create a forum topic, or replay the saved result for the same key.
 
@@ -343,6 +507,8 @@ async def create_topic(
         plugins = PluginRegistry()
     if not request.topic_name.strip():
         raise ValueError("topic create requires non-empty topic_name")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # Creating a topic is a WRITE op on the host chat.
     if authorizer is not None:
@@ -375,16 +541,72 @@ async def create_topic(
         )
 
     operation_id = begin.operation.id
+    side_effect_started = False
+    created_topic_id: int | None = None
+
+    def _mark_side_effect_started() -> None:
+        nonlocal side_effect_started
+        side_effect_started = True
+
+    def _on_topic_created(topic_id: int) -> None:
+        nonlocal created_topic_id
+        created_topic_id = topic_id
+        if hasattr(store, "update_operation_result"):
+            store.update_operation_result(
+                operation_id,
+                {
+                    "telegram_chat_id": request.telegram_chat_id,
+                    "telegram_topic_id": topic_id,
+                    "partial": True,
+                },
+            )
+
     try:
         result = await _execute_create(
-            backend=backend, request=request, plugins=plugins
+            backend=backend,
+            request=request,
+            plugins=plugins,
+            on_side_effect_start=_mark_side_effect_started,
+            on_topic_created=_on_topic_created,
         )
+    except AccountSafetyError as exc:
+        if not side_effect_started:
+            if hasattr(store, "delete_operation"):
+                store.delete_operation(operation_id)
+        else:
+            topic_suffix = (
+                f" (topic_id={created_topic_id})"
+                if created_topic_id is not None
+                else ""
+            )
+            store.mark_needs_review(
+                operation_id,
+                f"account safety error ({exc.code}) during topic create{topic_suffix}: {exc}",
+            )
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="create_topic",
+        )
+        raise
     except FloodWaitError as exc:
-        # FLOOD_WAIT is transient — don't burn the idempotency key on `failed`
-        # (terminal) because the next caller would be stuck. Marking
-        # needs_review lets an operator `operations retry` after the window.
+        if not side_effect_started:
+            if hasattr(store, "delete_operation"):
+                store.delete_operation(operation_id)
+            raise
+        topic_suffix = (
+            f" (topic_id={created_topic_id})"
+            if created_topic_id is not None
+            else ""
+        )
+        # The topic itself was already created before a post-create RPC hit
+        # FLOOD_WAIT — mark needs_review so an operator can inspect it.
         store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic create: {exc}"
+            operation_id, f"FLOOD_WAIT during topic create{topic_suffix}: {exc}"
         )
         raise TopicCreateNeedsReview(str(exc)) from exc
     except TopicError:
@@ -605,6 +827,9 @@ async def bulk_create_topics(
     request: BulkTopicCreateRequest,
     plugins: PluginRegistry | None = None,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[BulkTopicCreateResult, OperationRecord]:
     """Create many forum topics under one parent operation.
 
@@ -626,6 +851,8 @@ async def bulk_create_topics(
     for it in request.items:
         if not it.topic_name.strip():
             raise ValueError("bulk topic create requires non-empty topic_name per item")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # The whole bulk targets one chat — gate it once with WRITE up front.
     if authorizer is not None:
@@ -706,17 +933,40 @@ async def bulk_create_topics(
         # `except Exception` would mark the per-topic operation `failed`
         # instead. Calling the executor directly keeps the queue in charge
         # of FLOOD_WAIT handling.
-        result = await _execute_create(
-            backend=backend, request=item_request, plugins=plugins
-        )
+        try:
+            result = await _execute_create(
+                backend=backend, request=item_request, plugins=plugins
+            )
+        except AccountSafetyError as exc:
+            raise _SafetyAbortSignal(exc, spec.idempotency_key) from exc
         return result.to_dict()
 
-    item_records = await queue.run_bulk(
-        parent_op.id,
-        specs,
-        _handler,
-        stop_on_failure=not request.continue_on_error,
-    )
+    try:
+        item_records = await queue.run_bulk(
+            parent_op.id,
+            specs,
+            _handler,
+            stop_on_failure=not request.continue_on_error,
+        )
+    except _SafetyAbortSignal as sig:
+        safety_exc = sig.error
+        _mark_aborted_item_needs_review(
+            store, parent_op.id, sig.item_key, str(safety_exc)
+        )
+        store.mark_needs_review(
+            parent_op.id,
+            f"bulk_topic_create aborted due to {safety_exc.code}: {safety_exc}",
+        )
+        await _record_safety_incident(
+            safety_exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=parent_op.id,
+            operation="bulk_create_topics",
+        )
+        raise safety_exc from None
 
     # Build the aggregated response. run_bulk may have returned fewer records
     # than specs when stop_on_failure short-circuited the loop; for items it
@@ -901,6 +1151,9 @@ async def close_topic(
     store: OperationStore,
     request: TopicCloseRequest,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[TopicCloseResult, OperationRecord]:
     """Close a forum topic.
 
@@ -914,6 +1167,8 @@ async def close_topic(
     """
     if request.telegram_topic_id <= 0:
         raise ValueError("close_topic requires a positive telegram_topic_id")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # Closing a topic is a WRITE op on the host chat.
     if authorizer is not None:
@@ -933,14 +1188,25 @@ async def close_topic(
             chat_id=request.telegram_chat_id,
             topic_id=request.telegram_topic_id,
         )
-    except FloodWaitError as exc:
-        # Same reasoning as create_topic: FLOOD_WAIT must not lock the
-        # idempotency key into a terminal failure. Promote to needs_review so
-        # the operator can retry once the window expires.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic close: {exc}"
+    except AccountSafetyError as exc:
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="close_topic",
         )
-        raise TopicCloseNeedsReview(str(exc)) from exc
+        raise
+    except FloodWaitError:
+        # Single-RPC state-setter rejected by Telegram before any side effect
+        # landed — drop the pending audit row so HTTP/MCP return 429 +
+        # Retry-After instead of 502 needs_review.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:
@@ -963,6 +1229,9 @@ async def open_topic(
     store: OperationStore,
     request: TopicOpenRequest,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[TopicOpenResult, OperationRecord]:
     """Reopen a closed forum topic.
 
@@ -975,6 +1244,8 @@ async def open_topic(
     """
     if request.telegram_topic_id <= 0:
         raise ValueError("open_topic requires a positive telegram_topic_id")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # Opening a topic is a WRITE op on the host chat.
     if authorizer is not None:
@@ -994,14 +1265,25 @@ async def open_topic(
             chat_id=request.telegram_chat_id,
             topic_id=request.telegram_topic_id,
         )
-    except FloodWaitError as exc:
-        # Same reasoning as create_topic: FLOOD_WAIT must not lock the
-        # idempotency key into a terminal failure. Promote to needs_review so
-        # the operator can retry once the window expires.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic open: {exc}"
+    except AccountSafetyError as exc:
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="open_topic",
         )
-        raise TopicOpenNeedsReview(str(exc)) from exc
+        raise
+    except FloodWaitError:
+        # Single-RPC state-setter rejected by Telegram before any side effect
+        # landed — drop the pending audit row so HTTP/MCP return 429 +
+        # Retry-After instead of 502 needs_review.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:
@@ -1080,6 +1362,9 @@ async def rename_topic(
     store: OperationStore,
     request: TopicRenameRequest,
     authorizer: Authorizer | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> tuple[TopicRenameResult, OperationRecord]:
     """Rename a forum topic, or replay the saved result for the same key.
 
@@ -1099,6 +1384,8 @@ async def rename_topic(
         raise ValueError("rename_topic requires a positive telegram_topic_id")
     if not request.new_title.strip():
         raise ValueError("rename_topic requires a non-empty new_title")
+
+    raise_if_quarantined(rate_gate, account_id)
 
     # Renaming a topic is a WRITE op on the host chat.
     if authorizer is not None:
@@ -1135,13 +1422,25 @@ async def rename_topic(
             topic_id=request.telegram_topic_id,
             title=request.new_title.strip(),
         )
-    except FloodWaitError as exc:
-        # FLOOD_WAIT must not lock the idempotency key into a terminal failure —
-        # promote to needs_review so an operator can `operations retry`.
-        store.mark_needs_review(
-            operation_id, f"FLOOD_WAIT during topic rename: {exc}"
+    except AccountSafetyError as exc:
+        if hasattr(store, "delete_operation"):
+            store.delete_operation(operation_id)
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=request.telegram_chat_id,
+            operation_id=operation_id,
+            operation="rename_topic",
         )
-        raise TopicRenameNeedsReview(str(exc)) from exc
+        raise
+    except FloodWaitError:
+        # Single-RPC rename rejected by Telegram before any side effect landed
+        # — drop the pending row so the deterministic idempotency key stays
+        # free for retry and HTTP/MCP return 429 + Retry-After.
+        store.delete_operation(operation_id)
+        raise
     except TopicError:
         raise
     except Exception as exc:
@@ -1157,3 +1456,440 @@ async def rename_topic(
     )
     op = store.complete_operation(operation_id, result.to_dict())
     return result, op
+
+
+# ---------------------------------------------------------------------------
+# List, pin, and delete topics
+# ---------------------------------------------------------------------------
+
+
+def _topic_dry_run_envelope(
+    *,
+    command: str,
+    would: str,
+    resolved: dict[str, Any],
+    planned_actions: list[str],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": "dry_run",
+        "dry_run": True,
+        "command": command,
+        "would": would,
+        "resolved": resolved,
+        "planned_actions": planned_actions,
+        "warnings": list(warnings or []),
+    }
+
+
+async def _resolve_topic_chat_id(
+    chat_ref: int | str,
+    resolver: EntityResolver | None,
+) -> int:
+    if isinstance(chat_ref, bool):
+        raise ValueError("chat_ref must be an integer chat_id or non-empty string")
+    if isinstance(chat_ref, int):
+        return chat_ref
+    text = str(chat_ref).strip()
+    if not text:
+        raise ValueError("chat_ref must not be empty")
+    if text.lstrip("-").isdigit():
+        return int(text)
+    if resolver is None:
+        raise ValueError(
+            f"cannot resolve non-numeric chat_ref {chat_ref!r} without an EntityResolver"
+        )
+    resolved = await resolver.resolve(text)
+    return resolved.chat_id
+
+
+@dataclass(frozen=True)
+class TopicPinResult:
+    """Outcome of :func:`pin_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    pinned: bool
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "pinned": self.pinned,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class TopicDeleteResult:
+    """Outcome of :func:`delete_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    deleted: bool = True
+    status: str = "deleted"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "deleted": self.deleted,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class TopicGeneralVisibilityResult:
+    """Outcome of :func:`set_general_topic_hidden`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    hidden: bool
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "hidden": self.hidden,
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True)
+class TopicEditResult:
+    """Outcome of :func:`edit_topic`."""
+
+    telegram_chat_id: int
+    telegram_topic_id: int
+    title: str | None = None
+    icon_emoji_id: int | None = None
+    closed: bool | None = None
+    hidden: bool | None = None
+    applied: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "telegram_chat_id": self.telegram_chat_id,
+            "telegram_topic_id": self.telegram_topic_id,
+            "title": self.title,
+            "icon_emoji_id": self.icon_emoji_id,
+            "closed": self.closed,
+            "hidden": self.hidden,
+            "applied": list(self.applied),
+        }
+
+
+async def list_topics(
+    chat_ref: int | str,
+    *,
+    backend: TopicBackend,
+    query: str | None = None,
+    limit: int = 100,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+) -> list[TopicSummary]:
+    """List forum topics in ``chat_ref`` (READ-gated)."""
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.READ)
+
+    cleaned_query = query.strip() if query is not None and query.strip() else None
+    params = inspect.signature(backend.list_topics).parameters
+    kwargs: dict[str, Any] = {"chat_id": chat_id}
+    supports_query = "query" in params
+    supports_limit = "limit" in params
+    if supports_query:
+        kwargs["query"] = cleaned_query
+    if supports_limit:
+        kwargs["limit"] = limit
+
+    topics = list(await backend.list_topics(**kwargs))
+    if cleaned_query is not None and not supports_query:
+        needle = cleaned_query.lower()
+        topics = [t for t in topics if needle in t.title.lower()]
+    if not supports_limit:
+        topics = topics[:limit]
+    return topics
+
+
+async def pin_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    backend: TopicBackend,
+    pinned: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> TopicPinResult | dict[str, Any]:
+    """Pin or unpin a forum topic in ``chat_ref`` (WRITE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("pin_topic requires a positive topic_id")
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "pin" if pinned else "unpin"
+    if dry_run:
+        return _topic_dry_run_envelope(
+            command="topics.pin",
+            would=f"{action.capitalize()} topic {topic_id} in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+                "pinned": pinned,
+            },
+            planned_actions=[f"{action} forum topic {topic_id} in chat {chat_id}"],
+        )
+
+    try:
+        await backend.pin_topic(chat_id=chat_id, topic_id=topic_id, pinned=pinned)
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=chat_id,
+            operation="pin_topic",
+        )
+        raise
+    return TopicPinResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        pinned=pinned,
+        status="pinned" if pinned else "unpinned",
+    )
+
+
+async def delete_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    force: bool = False,
+    backend: TopicBackend,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> TopicDeleteResult | dict[str, Any]:
+    """Permanently delete a forum topic and its history (DELETE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("delete_topic requires a positive topic_id")
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.DELETE)
+
+    if dry_run:
+        warnings = [
+            "deleting a topic permanently erases all topic history",
+        ]
+        if not force:
+            warnings.append("force=True is required to execute topic deletion")
+        return _topic_dry_run_envelope(
+            command="topics.delete",
+            would=f"Delete topic {topic_id} and its message history in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+                "force": bool(force),
+            },
+            planned_actions=[
+                f"delete forum topic {topic_id} history in chat {chat_id}"
+            ],
+            warnings=warnings,
+        )
+
+    if not force:
+        raise ValueError(
+            "delete_topic permanently erases all topic history; pass force=True to proceed"
+        )
+
+    try:
+        await backend.delete_topic(chat_id=chat_id, topic_id=topic_id)
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=chat_id,
+            operation="delete_topic",
+        )
+        raise
+    return TopicDeleteResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        deleted=True,
+        status="deleted",
+    )
+
+
+async def set_general_topic_hidden(
+    chat_ref: int | str,
+    *,
+    backend: TopicBackend,
+    hidden: bool,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> TopicGeneralVisibilityResult | dict[str, Any]:
+    """Hide or unhide the General forum topic (id=1) in ``chat_ref`` (WRITE-gated)."""
+    if not isinstance(hidden, bool):
+        raise ValueError("hidden must be a boolean")
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    action = "hide" if hidden else "unhide"
+    if dry_run:
+        return _topic_dry_run_envelope(
+            command="topics.set_general_hidden",
+            would=f"{action.capitalize()} General topic (id=1) in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": 1,
+                "hidden": hidden,
+            },
+            planned_actions=[f"{action} General forum topic (id=1) in chat {chat_id}"],
+        )
+
+    try:
+        await backend.set_general_topic_hidden(chat_id=chat_id, hidden=hidden)
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=chat_id,
+            operation="set_general_topic_hidden",
+        )
+        raise
+    return TopicGeneralVisibilityResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=1,
+        hidden=hidden,
+        status="hidden" if hidden else "visible",
+    )
+
+
+async def edit_topic(
+    chat_ref: int | str,
+    topic_id: int,
+    *,
+    backend: TopicBackend,
+    title: str | None = None,
+    icon_emoji_id: int | None = None,
+    closed: bool | None = None,
+    hidden: bool | None = None,
+    dry_run: bool = False,
+    authorizer: Authorizer | None = None,
+    resolver: EntityResolver | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> TopicEditResult | dict[str, Any]:
+    """Edit a forum topic's title, icon emoji, closed, and/or hidden state (WRITE-gated)."""
+    if isinstance(topic_id, bool) or topic_id <= 0:
+        raise ValueError("edit_topic requires a positive topic_id")
+    cleaned_title = title.strip() if title is not None else None
+    if title is not None and not cleaned_title:
+        raise ValueError("edit_topic requires a non-empty title when provided")
+    if icon_emoji_id is not None and (
+        isinstance(icon_emoji_id, bool) or icon_emoji_id < 0
+    ):
+        raise ValueError("icon_emoji_id must be a non-negative integer")
+    if closed is not None and not isinstance(closed, bool):
+        raise ValueError("closed must be a boolean")
+    if hidden is not None and not isinstance(hidden, bool):
+        raise ValueError("hidden must be a boolean")
+
+    updates: tuple[tuple[str, Any, str], ...] = (
+        ("title", cleaned_title, f"rename topic {topic_id} in chat {{chat_id}} to {cleaned_title!r}"),
+        ("icon_emoji_id", icon_emoji_id, f"set icon_emoji_id={icon_emoji_id} on topic {topic_id} in chat {{chat_id}}"),
+        ("closed", closed, f"set closed={closed} on topic {topic_id} in chat {{chat_id}}"),
+        ("hidden", hidden, f"set hidden={hidden} on topic {topic_id} in chat {{chat_id}}"),
+    )
+    applied_fields = tuple(name for name, val, _ in updates if val is not None)
+    if not applied_fields:
+        raise ValueError(
+            "edit_topic requires at least one of title, icon_emoji_id, closed, or hidden"
+        )
+    if not dry_run:
+        raise_if_quarantined(rate_gate, account_id)
+
+    chat_id = await _resolve_topic_chat_id(chat_ref, resolver)
+    if authorizer is not None:
+        await authorizer.require(chat_id, AccessLevel.WRITE)
+
+    if dry_run:
+        planned = [
+            tpl.format(chat_id=chat_id)
+            for _, val, tpl in updates
+            if val is not None
+        ]
+        return _topic_dry_run_envelope(
+            command="topics.edit",
+            would=f"Edit topic {topic_id} in chat {chat_id}",
+            resolved={
+                "telegram_chat_id": chat_id,
+                "telegram_topic_id": topic_id,
+                "title": cleaned_title,
+                "icon_emoji_id": icon_emoji_id,
+                "closed": closed,
+                "hidden": hidden,
+            },
+            planned_actions=planned,
+        )
+
+    try:
+        await backend.edit_topic(
+            chat_id=chat_id,
+            topic_id=topic_id,
+            title=cleaned_title,
+            icon_emoji_id=icon_emoji_id,
+            closed=closed,
+            hidden=hidden,
+        )
+    except AccountSafetyError as exc:
+        await _record_safety_incident(
+            exc,
+            rate_gate=rate_gate,
+            alert_sink=alert_sink,
+            account_id=account_id,
+            chat_id=chat_id,
+            operation="edit_topic",
+        )
+        raise
+    return TopicEditResult(
+        telegram_chat_id=chat_id,
+        telegram_topic_id=topic_id,
+        title=cleaned_title,
+        icon_emoji_id=icon_emoji_id,
+        closed=closed,
+        hidden=hidden,
+        applied=applied_fields,
+    )

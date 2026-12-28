@@ -27,9 +27,7 @@ def isolated_default_database(tmp_path_factory, monkeypatch) -> object:
     """
     db_path = tmp_path_factory.mktemp("default-db") / "state.db"
     for module in ("telegram_assistant.http_api.app", "telegram_assistant.cli.main"):
-        monkeypatch.setattr(
-            f"{module}.default_database_path", lambda config, _p=db_path: _p
-        )
+        monkeypatch.setattr(f"{module}.default_database_path", lambda config, _p=db_path: _p)
     return db_path
 
 
@@ -74,3 +72,43 @@ def minimal_config_yaml() -> str:
           level: INFO
         """
     ).strip()
+
+
+@pytest.fixture
+def account_app(minimal_config_yaml, tmp_path):
+    import asyncio
+
+    from telegram_assistant.config import load_config_from_text
+    from telegram_assistant.config.models import TelegramAccountConfig
+    from telegram_assistant.http_api.app import create_app
+    from telegram_assistant.telegram_client.accounts import AccountRegistry
+
+    config = load_config_from_text(minimal_config_yaml)
+    telegram = config.telegram.model_dump()
+    telegram["access"] = {"rules": [{"folder": "Clients", "permission": "read"}]}
+    profiles = {
+        name: TelegramAccountConfig.model_validate(
+            {**telegram, "session_path": str(tmp_path / name / "session.session")}
+        )
+        for name in ("sales", "finance")
+    }
+    config = config.model_copy(update={"accounts": profiles})
+    calls = []
+
+    class Client:
+        def __init__(self, path, *args, **kwargs):
+            self.path = path
+
+        async def connect(self):
+            calls.append(("connect", self.path))
+            await asyncio.sleep(0)
+
+        async def is_user_authorized(self):
+            return True
+
+        async def disconnect(self):
+            calls.append(("disconnect", self.path))
+
+    app = create_app(config, database_path=tmp_path / "shared.db")
+    app.state.account_runtime.registry = AccountRegistry(config, client_factory=Client)
+    return app, config, calls

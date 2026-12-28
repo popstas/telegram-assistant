@@ -45,6 +45,8 @@ def _entity_kind(entity: Any) -> str:
 
 
 def _to_resolved(entity: Any) -> ResolvedEntity | None:
+    if type(entity).__name__ in {"ChatEmpty", "UserEmpty"}:
+        return None
     chat_id = getattr(entity, "id", None)
     if chat_id is None:
         return None
@@ -65,31 +67,53 @@ class TelethonResolverBackend:
     async def resolve_by_id(self, numeric_id: int) -> ResolvedEntity | None:
         from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
-        # Probe each peer type in turn; a wrong guess raises a benign lookup
-        # error we skip, but a FLOOD_WAIT must surface immediately.
-        for peer_cls in (PeerChannel, PeerChat, PeerUser):
+        # Probe PeerChannel and PeerUser first (fast session-cache lookup) to
+        # avoid scanning iter_dialogs() when the entity is already cached. Keep
+        # iter_dialogs() BEFORE PeerChat so an uncached supergroup/basic-group
+        # is matched from real dialogs before falling back to PeerChat (and
+        # ChatEmpty/UserEmpty are rejected by _to_resolved).
+        for peer_cls in (PeerChannel, PeerUser):
             try:
                 entity = await self._client.get_entity(peer_cls(numeric_id))
             except Exception as exc:
                 translated = translate_flood_wait(exc)
                 if translated is not exc:
                     raise translated from exc
-                continue
-            resolved = _to_resolved(entity)
-            if resolved is not None:
-                return resolved
+            else:
+                resolved = _to_resolved(entity)
+                if resolved is not None:
+                    return resolved
 
-        # No peer-type probe matched — scan the dialog list for the bare id.
+        iter_dialogs = getattr(self._client, "iter_dialogs", None)
+        if callable(iter_dialogs):
+            user_fallback: ResolvedEntity | None = None
+            try:
+                async for dialog in iter_dialogs():
+                    entity = getattr(dialog, "entity", None)
+                    if entity is None:
+                        continue
+                    raw_id = getattr(entity, "id", None)
+                    if raw_id is not None and int(raw_id) == numeric_id:
+                        resolved = _to_resolved(entity)
+                        if resolved is None:
+                            continue
+                        if resolved.kind == "user":
+                            user_fallback = resolved
+                            continue
+                        return resolved
+            except Exception as exc:
+                raise translate_flood_wait(exc) from exc
+            if user_fallback is not None:
+                return user_fallback
+
         try:
-            async for dialog in self._client.iter_dialogs():
-                entity = getattr(dialog, "entity", None)
-                if entity is None:
-                    continue
-                if int(getattr(entity, "id", 0)) == numeric_id:
-                    return _to_resolved(entity)
+            entity = await self._client.get_entity(PeerChat(numeric_id))
         except Exception as exc:
-            raise translate_flood_wait(exc) from exc
-        return None
+            translated = translate_flood_wait(exc)
+            if translated is not exc:
+                raise translated from exc
+            return None
+        return _to_resolved(entity)
 
     async def resolve_by_handle(self, handle: str) -> ResolvedEntity | None:
         try:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import tempfile
 from datetime import datetime
@@ -28,6 +27,9 @@ from telegram_assistant.http_api.access import (
     resolve_entity_chat_id,
     sent_message_registry,
     translate_access_error,
+    translate_flood_wait_http,
+    translate_rate_limited_error,
+    translate_safety_or_budget_error,
 )
 from telegram_assistant.http_api.auth import BearerAuth
 from telegram_assistant.messages import (
@@ -72,7 +74,6 @@ from telegram_assistant.messages import (
     normalize_search_range,
     pin_message,
     resolve_schedule_at,
-    retry_after_details,
     search_messages,
     send_message,
     set_message_reaction,
@@ -81,6 +82,10 @@ from telegram_assistant.messages import (
     validate_file_urls,
 )
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    BudgetExceededError,
+)
 from telegram_assistant.topics import (
     AmbiguousTopicNameError,
     TopicBackend,
@@ -91,22 +96,8 @@ from telegram_assistant.worker.queue import FloodWaitError
 
 
 def _translate_flood_wait(exc: FloodWaitError) -> HTTPException:
-    """Map FLOOD_WAIT to 502, adding retry-after when pacing supplies it.
-
-    A paced pin/unpin that exhausted its retry budget knows *when* the caller
-    may try again; that lands both in the JSON detail and in the standard
-    ``Retry-After`` header so plain HTTP clients see it too.
-    """
-    detail: dict[str, Any] = {"error": "needs_review", "message": str(exc)}
-    retry = retry_after_details(exc)
-    if retry is None:
-        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
-    detail.update(retry)
-    return HTTPException(
-        status_code=status.HTTP_502_BAD_GATEWAY,
-        detail=detail,
-        headers={"Retry-After": str(int(math.ceil(retry["retry_after_seconds"])))},
-    )
+    """Map FLOOD_WAIT to HTTP 429 with Retry-After and retry_after_seconds."""
+    return translate_flood_wait_http(exc)
 
 
 def _build_pin_pacer(request: Request) -> Pacer:
@@ -120,13 +111,24 @@ def _build_pin_pacer(request: Request) -> Pacer:
     retries apply, just without cross-process spacing.
     """
     config = getattr(request.app.state, "config", None)
+    tg = getattr(config, "telegram", None) if config is not None else None
     interval = (
-        float(getattr(config.telegram, "pin_min_interval_seconds", 0.0))
-        if config is not None
+        float(getattr(tg, "pin_min_interval_seconds", 0.0) or 0.0)
+        if tg is not None
         else 0.0
     )
+    raw_inline = (
+        getattr(tg, "http_max_inline_wait_seconds", 10.0)
+        if tg is not None
+        else 10.0
+    )
+    max_inline_wait = 10.0 if raw_inline is None else float(raw_inline)
     gate = getattr(request.app.state, "rate_gate_store", None)
-    return Pacer(gate, min_interval_seconds=interval)
+    return Pacer(
+        gate,
+        min_interval_seconds=interval,
+        max_inline_wait_seconds=max_inline_wait,
+    )
 
 
 class Base64AttachmentBody(BaseModel):
@@ -182,6 +184,15 @@ class MessageSendBody(BaseModel):
     # markdown parser. Same "``None`` means not set" rule as above, deferring to
     # ``telegram.defaults.rich_markdown_line_breaks`` (built-in: on).
     line_breaks: bool | None = None
+    parse_mode: str | None = None
+    silent: bool = False
+    link_preview: bool = True
+    voice_note: bool = False
+    video_note: bool = False
+    force_document: bool = False
+    spoiler: bool = False
+    invert_media: bool = False
+    dry_run: bool = False
 
     @model_validator(mode="after")
     def _shape(self) -> MessageSendBody:
@@ -788,6 +799,13 @@ def _translate_folder_error(exc: Exception) -> HTTPException:
     )
 
 
+def _rate_gate_and_account(request: Request) -> tuple[Any | None, str | None]:
+    rate_gate = getattr(request.app.state, "rate_gate_store", None)
+    config = getattr(request.app.state, "config", None)
+    account_id = getattr(config, "account_id", None) if config is not None else None
+    return rate_gate, account_id
+
+
 def build_router() -> APIRouter:
     router = APIRouter(dependencies=[BearerAuth])
 
@@ -804,6 +822,7 @@ def build_router() -> APIRouter:
             and body.topic_name is not None
         )
 
+        rate_gate, account_id = _rate_gate_and_account(request)
         if is_mass:
             topic_backend = _topic_backend_optional(request)
             if topic_backend is None:
@@ -825,12 +844,21 @@ def build_router() -> APIRouter:
                         text=body.text,
                         folder_id=body.folder_id,
                         operation_id=body.operation_id,
+                        dry_run=body.dry_run,
                     ),
                     authorizer=authorizer,
                     sent_registry=sent_message_registry(request),
+                    rate_gate=rate_gate,
+                    account_id=account_id,
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except (BudgetExceededError, AccountSafetyError) as exc:
+                translated = translate_safety_or_budget_error(exc)
+                assert translated is not None
+                raise translated from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -859,6 +887,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -891,6 +921,8 @@ def build_router() -> APIRouter:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
                 ) from exc
+            except FloodWaitError as exc:
+                raise translate_rate_limited_error(exc) from exc
             topic_name_for_log = body.topic_name
 
         try:
@@ -968,6 +1000,15 @@ def build_router() -> APIRouter:
             media_grouping=media_grouping_default(
                 getattr(request.app.state, "config", None)
             ),
+            parse_mode=body.parse_mode,
+            silent=body.silent,
+            link_preview=body.link_preview,
+            voice_note=body.voice_note,
+            video_note=body.video_note,
+            force_document=body.force_document,
+            spoiler=body.spoiler,
+            invert_media=body.invert_media,
+            dry_run=body.dry_run,
         )
 
         try:
@@ -983,12 +1024,20 @@ def build_router() -> APIRouter:
                             request.app.state, "attachment_fetcher", None
                         )
                     )
-                    if file_urls
+                    if file_urls and not body.dry_run
                     else None
                 ),
+                rate_gate=rate_gate,
+                account_id=account_id,
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except (BudgetExceededError, AccountSafetyError) as exc:
+            translated = translate_safety_or_budget_error(exc)
+            assert translated is not None
+            raise translated from exc
+        except FloodWaitError as exc:
+            raise translate_rate_limited_error(exc) from exc
         except MessageSendPending as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1022,8 +1071,8 @@ def build_router() -> APIRouter:
             ) from exc
 
         payload = result.to_dict()
-        payload["operation_id"] = op.id
-        payload["operation_status"] = op.status.value
+        payload["operation_id"] = op.id if op is not None else None
+        payload["operation_status"] = op.status.value if op is not None else "dry_run"
         payload["mode"] = "targeted"
         return payload
 
@@ -1049,6 +1098,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1145,6 +1196,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1219,6 +1272,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1296,6 +1351,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1353,6 +1410,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1406,6 +1465,8 @@ def build_router() -> APIRouter:
                 )
             except FolderError as exc:
                 raise _translate_folder_error(exc) from exc
+            except FloodWaitError as exc:
+                raise _translate_flood_wait(exc) from exc
             telegram_chat_id = chat.chat_id
             chat_name_for_log = chat.title
 
@@ -1486,6 +1547,8 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise _translate_flood_wait(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)

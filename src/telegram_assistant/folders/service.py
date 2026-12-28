@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from telegram_assistant.access.service import AccessLevel, Authorizer
-from telegram_assistant.worker.queue import NeedsReviewError
+from telegram_assistant.worker.queue import FloodWaitError, NeedsReviewError
 
 
 class FolderError(RuntimeError):
@@ -31,6 +31,10 @@ class FolderIdMismatchError(FolderError):
 
 class ChatNotFoundError(FolderError):
     """No chat with the requested name exists inside the folder."""
+
+
+class EmptyFolderError(FolderError):
+    """Raised when removing a chat would leave a custom folder empty."""
 
 
 class AmbiguousChatNameError(FolderError):
@@ -225,6 +229,17 @@ async def resolve_chat_in_folder(
     return matches[0]
 
 
+def _numeric_chat_ref(chat_ref: str | int) -> int | None:
+    if isinstance(chat_ref, int) and not isinstance(chat_ref, bool):
+        return chat_ref
+    if isinstance(chat_ref, str):
+        stripped = chat_ref.strip()
+        digits = stripped[1:] if stripped.startswith("-") else stripped
+        if digits.isdigit():
+            return int(stripped)
+    return None
+
+
 async def add_chat_to_folder(
     backend: FolderBackend,
     *,
@@ -242,10 +257,36 @@ async def add_chat_to_folder(
     worker layer marks the operation ``needs_review`` instead of treating it
     as a silent success.
     """
-    snapshot = await resolve_folder(
-        backend, folder_name=folder_name, folder_id=folder_id
-    )
-    chat = await backend.resolve_chat(chat_ref)
+    try:
+        snapshot = await resolve_folder(
+            backend, folder_name=folder_name, folder_id=folder_id
+        )
+    except (FolderNotFoundError, FolderIdMismatchError):
+        if authorizer is not None:
+            # Mirror GET /folders/{folder_name}: never leak 404/409 folder
+            # existence to an ungranted caller before checking authorization.
+            chat_id_hint = _numeric_chat_ref(chat_ref)
+            if chat_id_hint is None or not await authorizer.allows(
+                chat_id_hint, AccessLevel.WRITE
+            ):
+                await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+        raise
+    try:
+        chat = await backend.resolve_chat(chat_ref)
+    except FloodWaitError:
+        raise
+    except Exception:
+        if authorizer is not None:
+            chat_id_hint = _numeric_chat_ref(chat_ref)
+            if chat_id_hint is not None:
+                await authorizer.require(chat_id_hint, AccessLevel.WRITE)
+            else:
+                await authorizer.require_folder(
+                    snapshot.folder_name,
+                    AccessLevel.WRITE,
+                    folder_id=snapshot.folder_id,
+                )
+        raise
     # Moving a chat into a folder mutates the chat — gate WRITE on the resolved
     # chat. Checked after resolution so we authorize the real numeric id.
     if authorizer is not None:
@@ -261,7 +302,7 @@ async def add_chat_to_folder(
         }
     try:
         await backend.add_chat_to_folder(snapshot.folder_id, chat.chat_id)
-    except FolderError:
+    except (FolderError, FloodWaitError):
         raise
     except Exception as exc:
         raise FolderPeerFailureError(
@@ -299,10 +340,34 @@ async def remove_chat_from_folder(
     :class:`FolderPeerFailureError` so the worker layer marks the operation
     ``needs_review`` instead of treating it as a silent success.
     """
-    snapshot = await resolve_folder(
-        backend, folder_name=folder_name, folder_id=folder_id
-    )
-    chat = await backend.resolve_chat(chat_ref)
+    try:
+        snapshot = await resolve_folder(
+            backend, folder_name=folder_name, folder_id=folder_id
+        )
+    except (FolderNotFoundError, FolderIdMismatchError):
+        if authorizer is not None:
+            chat_id_hint = _numeric_chat_ref(chat_ref)
+            if chat_id_hint is None or not await authorizer.allows(
+                chat_id_hint, AccessLevel.WRITE
+            ):
+                await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+        raise
+    try:
+        chat = await backend.resolve_chat(chat_ref)
+    except FloodWaitError:
+        raise
+    except Exception:
+        if authorizer is not None:
+            chat_id_hint = _numeric_chat_ref(chat_ref)
+            if chat_id_hint is None or not await authorizer.allows(
+                chat_id_hint, AccessLevel.WRITE
+            ):
+                await authorizer.require_folder(
+                    snapshot.folder_name,
+                    AccessLevel.WRITE,
+                    folder_id=snapshot.folder_id,
+                )
+        raise
     present = any(c.chat_id == chat.chat_id for c in snapshot.chats)
     # Removing a present chat mutates that chat, so require chat WRITE. If the
     # chat is already absent, the operation is an idempotent folder no-op; allow
@@ -328,7 +393,7 @@ async def remove_chat_from_folder(
         }
     try:
         await backend.remove_chat_from_folder(snapshot.folder_id, chat.chat_id)
-    except FolderError:
+    except (FolderError, FloodWaitError):
         raise
     except Exception as exc:
         raise FolderPeerFailureError(

@@ -114,3 +114,12 @@ def test_dry_run_command_set(skill_text: str) -> None:
 def test_read_only_commands_listed(skill_text: str) -> None:
     for cmd in ("health", "folders inspect", "operations status"):
         assert cmd in skill_text, f"read-only command `{cmd}` not mentioned"
+
+
+def test_security_and_exit_code_guardrails_present(skill_text: str) -> None:
+    lowered = skill_text.lower()
+    assert "## exit codes" in lowered
+    assert "prompt injection" in lowered
+    assert "peer_flood" in lowered or "peerfloodaccounterror" in lowered
+    assert ".session" in skill_text
+    assert "## rationalizations" in lowered

@@ -12,12 +12,14 @@ from __future__ import annotations
 from typing import Any
 
 from telegram_assistant.folders.service import (
+    EmptyFolderError,
     FolderChat,
     FolderChats,
     FolderNotFoundError,
     FolderSnapshot,
 )
 from telegram_assistant.folders.unread import ChatUnread, FolderPeers
+from telegram_assistant.telegram_client.entities import resolve_chat_input_entity
 from telegram_assistant.telegram_client.errors import translate_flood_wait
 
 #: Telegram's folder id for the Archive (``Dialog.folder_id``).
@@ -292,8 +294,23 @@ class TelethonFolderBackend:
         return out
 
     async def resolve_chat(self, chat_ref: str | int) -> FolderChat:
+        target: Any = chat_ref
+        if isinstance(chat_ref, str):
+            stripped = chat_ref.strip()
+            digits = stripped[1:] if stripped.startswith("-") else stripped
+            if digits.isdigit():
+                target = int(stripped)
+        if (
+            isinstance(target, int)
+            and not isinstance(target, bool)
+            and callable(getattr(self._client, "get_input_entity", None))
+        ):
+            try:
+                target = await resolve_chat_input_entity(self._client, target)
+            except Exception as exc:
+                raise translate_flood_wait(exc) from exc
         try:
-            entity = await self._client.get_entity(chat_ref)
+            entity = await self._client.get_entity(target)
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         chat_id = getattr(entity, "id", None)
@@ -316,7 +333,7 @@ class TelethonFolderBackend:
                 f"folder id {folder_id} no longer exists in Telegram folder list"
             )
         try:
-            input_peer = await self._client.get_input_entity(chat_id)
+            input_peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         include_peers = list(getattr(target, "include_peers", []) or [])
@@ -345,7 +362,7 @@ class TelethonFolderBackend:
                 f"folder id {folder_id} no longer exists in Telegram folder list"
             )
         try:
-            input_peer = await self._client.get_input_entity(chat_id)
+            input_peer = await resolve_chat_input_entity(self._client, chat_id)
         except Exception as exc:
             raise translate_flood_wait(exc) from exc
         # A chat can be referenced from both include_peers and pinned_peers; drop
@@ -360,6 +377,16 @@ class TelethonFolderBackend:
             for p in (getattr(target, "pinned_peers", []) or [])
             if p != input_peer
         ]
+        has_category_filter = any(
+            bool(getattr(target, attr, False))
+            for attr in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
+        )
+        if not include_peers and not pinned_peers and not has_category_filter:
+            raise EmptyFolderError(
+                f"cannot remove the last chat ({chat_id}) from folder id "
+                f"{folder_id}: Telegram does not allow empty custom folders; add "
+                "another chat first or delete the folder"
+            )
         target.include_peers = include_peers
         target.pinned_peers = pinned_peers
         try:
@@ -367,4 +394,13 @@ class TelethonFolderBackend:
                 UpdateDialogFilterRequest(id=folder_id, filter=target)
             )
         except Exception as exc:
+            if type(exc).__name__ == "FilterIncludeEmptyError" or any(
+                m in str(exc)
+                for m in ("FILTER_INCLUDE_EMPTY", "include_peers vector of the filter is empty")
+            ):
+                raise EmptyFolderError(
+                    f"cannot remove the last chat ({chat_id}) from folder id "
+                    f"{folder_id}: Telegram does not allow empty custom folders; "
+                    "add another chat first or delete the folder"
+                ) from exc
             raise translate_flood_wait(exc) from exc

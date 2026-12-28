@@ -11,11 +11,13 @@ from telegram_assistant.access import AccessDenied, AccessLevel
 from telegram_assistant.folders import (
     AmbiguousChatNameError,
     ChatNotFoundError,
+    EmptyFolderError,
     FolderBackend,
     FolderIdMismatchError,
     FolderNotFoundError,
     FolderPeerFailureError,
     add_chat_to_folder,
+    folder_unread,
     inspect_folder,
     remove_chat_from_folder,
     resolve_chat_in_folder,
@@ -24,8 +26,10 @@ from telegram_assistant.http_api.access import (
     build_authorizer,
     resolve_entity_chat_id,
     translate_access_error,
+    translate_flood_wait_http,
 )
 from telegram_assistant.http_api.auth import BearerAuth
+from telegram_assistant.worker.queue import FloodWaitError
 
 
 class AddChatRequest(BaseModel):
@@ -68,6 +72,8 @@ def _backend_or_503(request: Request) -> FolderBackend:
 def _translate_folder_error(exc: Exception) -> HTTPException:
     if isinstance(exc, FolderNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, EmptyFolderError):
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     if isinstance(exc, FolderIdMismatchError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     if isinstance(exc, AmbiguousChatNameError):
@@ -139,6 +145,46 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise translate_flood_wait_http(exc) from exc
+        except Exception as exc:
+            raise _translate_folder_error(exc) from exc
+        return snapshot.to_dict()
+
+    @router.get("/folders/{folder_name}/unread")
+    async def unread(
+        folder_name: str,
+        request: Request,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        backend = _backend_or_503(request)
+        unread_factory = getattr(request.app.state, "folder_unread_backend_factory", None)
+        unread_backend: Any = unread_factory(request) if unread_factory is not None else backend
+        if unread_backend is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Telegram folder backend is not available",
+            )
+        authorizer = build_authorizer(request, folder_backend=backend)
+        try:
+            try:
+                snapshot = await folder_unread(
+                    unread_backend,
+                    folder_name=folder_name,
+                    folder_id=folder_id,
+                )
+            except (FolderNotFoundError, FolderIdMismatchError):
+                await authorizer.require_folder(folder_name, AccessLevel.READ)
+                raise
+            await authorizer.require_folder(
+                snapshot.folder_name,
+                AccessLevel.READ,
+                folder_id=snapshot.folder_id,
+            )
+        except AccessDenied as exc:
+            raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise translate_flood_wait_http(exc) from exc
         except Exception as exc:
             raise _translate_folder_error(exc) from exc
         return snapshot.to_dict()
@@ -160,12 +206,26 @@ def build_router() -> APIRouter:
         try:
             if chat_ref is None:
                 # chat_name -> chat_id via folder membership lookup
-                resolved = await resolve_chat_in_folder(
-                    backend,
-                    folder_name=folder_name,
-                    chat_name=body.chat_name or "",
-                    folder_id=body.folder_id,
-                )
+                try:
+                    resolved = await resolve_chat_in_folder(
+                        backend,
+                        folder_name=folder_name,
+                        chat_name=body.chat_name or "",
+                        folder_id=body.folder_id,
+                    )
+                except (FolderNotFoundError, FolderIdMismatchError):
+                    await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+                    raise
+                except (ChatNotFoundError, AmbiguousChatNameError):
+                    snapshot = await inspect_folder(
+                        backend, folder_name=folder_name, folder_id=body.folder_id
+                    )
+                    await authorizer.require_folder(
+                        snapshot.folder_name,
+                        AccessLevel.WRITE,
+                        folder_id=snapshot.folder_id,
+                    )
+                    raise
                 chat_ref = resolved.chat_id
             result = await add_chat_to_folder(
                 backend,
@@ -176,6 +236,8 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise translate_flood_wait_http(exc) from exc
         except HTTPException:
             raise
         except Exception as exc:
@@ -199,12 +261,26 @@ def build_router() -> APIRouter:
         try:
             if chat_ref is None:
                 # chat_name -> chat_id via folder membership lookup
-                resolved = await resolve_chat_in_folder(
-                    backend,
-                    folder_name=folder_name,
-                    chat_name=body.chat_name or "",
-                    folder_id=body.folder_id,
-                )
+                try:
+                    resolved = await resolve_chat_in_folder(
+                        backend,
+                        folder_name=folder_name,
+                        chat_name=body.chat_name or "",
+                        folder_id=body.folder_id,
+                    )
+                except (FolderNotFoundError, FolderIdMismatchError):
+                    await authorizer.require_folder(folder_name, AccessLevel.WRITE)
+                    raise
+                except (ChatNotFoundError, AmbiguousChatNameError):
+                    snapshot = await inspect_folder(
+                        backend, folder_name=folder_name, folder_id=body.folder_id
+                    )
+                    await authorizer.require_folder(
+                        snapshot.folder_name,
+                        AccessLevel.WRITE,
+                        folder_id=snapshot.folder_id,
+                    )
+                    raise
                 chat_ref = resolved.chat_id
             result = await remove_chat_from_folder(
                 backend,
@@ -215,6 +291,8 @@ def build_router() -> APIRouter:
             )
         except AccessDenied as exc:
             raise translate_access_error(exc) from exc
+        except FloodWaitError as exc:
+            raise translate_flood_wait_http(exc) from exc
         except HTTPException:
             raise
         except Exception as exc:

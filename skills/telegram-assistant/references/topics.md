@@ -1,10 +1,46 @@
 # `topics` — extraction rules and scenarios
 
-Part of the telegram-assistant skill: the confirmation policy, the 11-step
-algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
-`telegram.access` rules in [SKILL.md](../SKILL.md) apply to every command here.
+Part of the telegram-assistant skill: the confirmation policy, 11-step
+algorithm, protected accounts, `/tmp` rules, exit codes, and shared
+`--chat-name` vs `--entity` / `telegram.access` rules in [SKILL.md](../SKILL.md)
+apply to every command here.
+
+## Contents
+
+- [Extraction and flag rules](#extraction-and-flag-rules)
+  - [`topics` / `list`](#topics--list)
+  - [`topics` / `create`](#topics--create)
+  - [`topics` / `bulk-create`](#topics--bulk-create)
+  - [`topics` / `close`](#topics--close)
+  - [`topics` / `open`](#topics--open)
+  - [`topics` / `rename`](#topics--rename)
+  - [`topics` / `edit`](#topics--edit)
+  - [`topics` / `pin`](#topics--pin)
+  - [`topics` / `delete`](#topics--delete)
+  - [`topics` / `toggle-general`](#topics--toggle-general)
+- [Scenarios](#scenarios)
+  - [`topics create`](#topics-create)
+  - [`topics bulk-create`](#topics-bulk-create)
+  - [`topics close`](#topics-close)
+  - [`topics open`](#topics-open)
+  - [`topics rename`](#topics-rename)
+  - [`topics list` / `edit` / `pin` / `delete` / `toggle-general`](#topics-list--edit--pin--delete--toggle-general)
 
 ## Extraction and flag rules
+
+#### `topics` / `list`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  optional `--query` (`-q`), optional `--limit`.
+- Required flags: exactly one chat reference.
+- From config: `--folder-name` default when resolving `--chat-name`.
+- Temp file: no.
+- Automation: read-only — run immediately when the human asks «какие топики
+  в чате X» or to disambiguate a topic before editing/closing. No `--dry-run`.
+- Confirmation: not required (read-only, READ-gated).
+- Typical errors: `exactly one of --chat-id, --chat-name, or --entity must
+  be supplied`, `access denied ...` (exit 3), entity not-found / ambiguous
+  (exit 2).
 
 #### `topics` / `create`
 
@@ -88,6 +124,62 @@ algorithm, protected accounts, `/tmp` rules and the shared `--entity` /
   `TopicRenameNeedsReview` (FLOOD_WAIT — retry via `operations retry`),
   `TopicRenameFailed`, `access denied ...` (exit code 3), entity
   not-found / ambiguous (exit code 2).
+
+#### `topics` / `edit`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  `--topic-id`, and at least one field to change: `--title`,
+  `--icon-emoji-id`, `--closed`/`--open`, `--hidden`/`--show`.
+- Required flags: exactly one chat reference, `--topic-id`, and at least one
+  update field.
+- From config: `--folder-name` default when resolving `--chat-name`.
+- Temp file: no.
+- Automation: none — WRITE-gated state change. Run `topics list` first if
+  the human only named the topic title and `--topic-id` is unknown.
+- Confirmation: required after dry-run (bucket 2).
+- Typical errors: `access denied ...` (exit 3), invalid `--topic-id`,
+  entity not-found / ambiguous (exit 2).
+
+#### `topics` / `pin`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  `--topic-id`, `--pinned` (default) or `--unpin`.
+- Required flags: exactly one chat reference and `--topic-id`.
+- From config: `--folder-name` default when resolving `--chat-name`.
+- Temp file: no.
+- Automation: none — WRITE-gated state change. Run `--dry-run` first.
+- Confirmation: required (bucket 2).
+- Typical errors: `access denied ...` (exit 3), invalid `--topic-id`,
+  Telegram pinned-topic limit reached.
+
+#### `topics` / `delete`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  `--topic-id`, `--force` (live run only).
+- Required flags: exactly one chat reference and `--topic-id` (plus `--force`
+  on live run).
+- From config: `--folder-name` default when resolving `--chat-name`.
+- Temp file: no.
+- Automation: none — **DELETE-gated destructive operation** that permanently
+  erases the topic and its entire message history. Run `topics list` first
+  if needed to verify the exact topic title and ID, then run `--dry-run`
+  (without `--force`). Add `--force` only after explicit human confirmation.
+- Confirmation: required (bucket 3 — destructive). State clearly in the plan
+  that all messages in the topic will be permanently deleted.
+- Typical errors: `delete_topic permanently erases all topic history; pass
+  force=True to proceed` (exit 2), `access denied ...` (exit 3 — lacks
+  `delete` capability), invalid `--topic-id`, entity not-found (exit 2).
+
+#### `topics` / `toggle-general`
+
+- Extract: chat reference (`--chat-id` / `--chat-name` / `--entity`),
+  `--hidden` or `--show`.
+- Required flags: exactly one chat reference and one of `--hidden` / `--show`.
+- From config: `--folder-name` default when resolving `--chat-name`.
+- Temp file: no.
+- Automation: none — WRITE-gated toggle for the General topic (`topic_id=1`).
+- Confirmation: required after dry-run (bucket 2).
+- Typical errors: `access denied ...` (exit 3), chat is not a forum.
 
 
 ## Scenarios
@@ -206,3 +298,31 @@ Request: «Переименуй топик "Документы" в чате Кл
    `needs_review` (FLOOD_WAIT) point the human at `operations retry`; do
    not auto-retry.
 
+### `topics list` / `edit` / `pin` / `delete` / `toggle-general`
+
+Request: «Закрепи топик 42 в чате Клиент / проект и скрой General.»
+
+1. If the topic id is not given, run read-only `topics list`:
+
+   ```bash
+   telegram-assistant topics list --chat-name "Клиент / проект"
+   ```
+
+2. Dry-run each state change:
+
+   ```bash
+   telegram-assistant topics pin \
+     --chat-name "Клиент / проект" \
+     --topic-id 42 \
+     --pinned \
+     --dry-run
+   telegram-assistant topics toggle-general \
+     --chat-name "Клиент / проект" \
+     --hidden \
+     --dry-run
+   ```
+
+3. Present the plans, wait for explicit confirmation, and run without
+   `--dry-run`. For `topics delete --topic-id 42 --dry-run`, explicitly
+   warn that message history inside the topic is permanently erased, and add
+   `--force` only on the confirmed live command.

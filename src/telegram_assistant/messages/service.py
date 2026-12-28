@@ -21,8 +21,10 @@ they are not naturally pinned to a Planfix task id).
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -52,14 +54,90 @@ from telegram_assistant.messages.rich_markdown import (
     normalize_rich_markdown,
 )
 from telegram_assistant.messages.sent_registry import SentMessageRegistry
+from telegram_assistant.observability.alerts import AlertEvent, AlertType
 from telegram_assistant.persistence import idempotency
 from telegram_assistant.persistence.models import (
     OperationRecord,
     OperationStatus,
 )
 from telegram_assistant.persistence.store import OperationStore
+from telegram_assistant.telegram_client.errors import (
+    AccountBannedError,
+    AccountFrozenError,
+    AccountSafetyError,
+    PeerFloodAccountError,
+    raise_if_quarantined,
+)
 from telegram_assistant.topics import TopicBackend, TopicSummary
 from telegram_assistant.worker.queue import FloodWaitError
+
+logger = logging.getLogger(__name__)
+
+
+def _alert_type_for_safety_error(exc: AccountSafetyError) -> AlertType:
+    if isinstance(exc, PeerFloodAccountError):
+        return AlertType.ACCOUNT_PEER_FLOOD
+    if isinstance(exc, AccountFrozenError):
+        return AlertType.ACCOUNT_FROZEN
+    if isinstance(exc, AccountBannedError):
+        return AlertType.ACCOUNT_BANNED
+    return AlertType.ACCOUNT_FROZEN
+
+
+async def _record_safety_incident(
+    exc: AccountSafetyError,
+    *,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+    chat_id: int | None = None,
+    operation_id: str | None = None,
+    operation: str = "messages",
+) -> None:
+    """Record account quarantine in ``rate_gate`` and emit alert to ``alert_sink``."""
+    acct = exc.account_id or account_id or "default"
+    if rate_gate is not None:
+        record_fn = getattr(rate_gate, "record_quarantine", None)
+        if record_fn is not None:
+            until_ts = (
+                time.time() + float(exc.quarantine_seconds)
+                if exc.quarantine_seconds is not None
+                else None
+            )
+            try:
+                record_fn(acct, exc.code, until_ts)
+            except Exception:
+                logger.warning(
+                    "failed to record quarantine for account=%s reason=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
+    if alert_sink is not None:
+        emit_fn = getattr(alert_sink, "emit", None)
+        if emit_fn is not None:
+            event = AlertEvent(
+                type=_alert_type_for_safety_error(exc),
+                message=f"Account safety incident ({exc.code}) on account={acct}: {exc}",
+                severity="error",
+                context={
+                    "account_id": acct,
+                    "code": exc.code,
+                    "quarantine_seconds": exc.quarantine_seconds,
+                    "chat_id": chat_id,
+                    "operation_id": operation_id,
+                    "operation": operation,
+                },
+            )
+            try:
+                await emit_fn(event)
+            except Exception:
+                logger.warning(
+                    "failed to emit safety alert for account=%s code=%s",
+                    acct,
+                    exc.code,
+                    exc_info=True,
+                )
 
 #: Server-side ceiling for a rich message's markdown source, in characters.
 #: Telegram accepts exactly this many (verified in the Task 1 spike:
@@ -464,6 +542,71 @@ class MessageReadBackend(Protocol):
         ...
 
 
+VALID_PARSE_MODES: tuple[str, ...] = ("plain", "md", "markdown", "html")
+
+
+def normalize_parse_mode(value: str | None) -> str | None:
+    """Validate and normalize a plain-text parse mode (`plain`/`md`/`markdown`/`html`)."""
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned or cleaned == "plain":
+        return None
+    if cleaned in ("md", "markdown"):
+        return "md"
+    if cleaned == "html":
+        return "html"
+    raise ValueError(
+        f"unsupported parse_mode {value!r}; expected one of: {', '.join(VALID_PARSE_MODES)}"
+    )
+
+
+def _validate_send_options(request: SendMessageRequest) -> str | None:
+    """Validate send flags and return the normalized ``parse_mode``."""
+    parse_mode = normalize_parse_mode(request.parse_mode)
+    total_attachments = (
+        len(request.files) + len(request.file_urls) + len(request.base64_files)
+    )
+    if request.rich_markdown is not None:
+        if parse_mode is not None:
+            raise ValueError("parse_mode cannot be combined with rich_markdown")
+        if request.link_preview is False:
+            raise ValueError("link_preview=False cannot be combined with rich_markdown")
+        if (
+            request.voice_note
+            or request.video_note
+            or request.force_document
+            or request.spoiler
+            or request.invert_media
+        ):
+            raise ValueError(
+                "voice_note, video_note, force_document, spoiler, and invert_media "
+                "cannot be combined with rich_markdown"
+            )
+    if request.voice_note and request.video_note:
+        raise ValueError("voice_note and video_note are mutually exclusive")
+    if (request.voice_note or request.video_note) and request.force_document:
+        raise ValueError("force_document cannot be combined with voice_note or video_note")
+    if request.voice_note and request.spoiler:
+        raise ValueError("spoiler cannot be combined with voice_note")
+    if (
+        request.voice_note
+        or request.video_note
+        or request.force_document
+        or request.spoiler
+        or request.invert_media
+    ) and total_attachments == 0:
+        raise ValueError(
+            "voice_note, video_note, force_document, spoiler, and invert_media "
+            "require at least one attachment"
+        )
+    if (request.voice_note or request.video_note) and total_attachments != 1:
+        raise ValueError(
+            "voice_note and video_note require exactly one attachment"
+        )
+    return parse_mode
+
+
 @dataclass(frozen=True)
 class SendMessageRequest:
     """Input to :func:`send_message`.
@@ -544,6 +687,15 @@ class SendMessageRequest:
     media_grouping: str = DEFAULT_MEDIA_GROUP_MODE
     media_groups: tuple[MediaGroupChoice, ...] = field(default_factory=tuple)
     rich_files: tuple[RichFile, ...] = field(default_factory=tuple)
+    parse_mode: str | None = None
+    silent: bool = False
+    link_preview: bool = True
+    voice_note: bool = False
+    video_note: bool = False
+    force_document: bool = False
+    spoiler: bool = False
+    invert_media: bool = False
+    dry_run: bool = False
 
     @property
     def attachment_refs(self) -> tuple[str, ...]:
@@ -615,6 +767,14 @@ class SendMessageRequest:
                 {"id": rf.id, "path": rf.path, "kind": rf.kind}
                 for rf in self.rich_files
             ],
+            "parse_mode": normalize_parse_mode(self.parse_mode),
+            "silent": self.silent,
+            "link_preview": self.link_preview,
+            "voice_note": self.voice_note,
+            "video_note": self.video_note,
+            "force_document": self.force_document,
+            "spoiler": self.spoiler,
+            "invert_media": self.invert_media,
         }
 
 
@@ -642,6 +802,7 @@ class SendMessageResult:
     scheduled: bool = False
     schedule_at: str | None = None
     warnings: tuple[str, ...] = ()
+    dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -660,6 +821,7 @@ class SendMessageResult:
             "scheduled": self.scheduled,
             "schedule_at": self.schedule_at,
             "warnings": list(self.warnings),
+            "dry_run": self.dry_run,
         }
 
     @classmethod
@@ -688,6 +850,7 @@ class SendMessageResult:
             schedule_at=payload.get("schedule_at"),
             # Rows written before warnings existed simply carry none.
             warnings=tuple(payload.get("warnings") or ()),
+            dry_run=bool(payload.get("dry_run", False)),
         )
 
 
@@ -699,7 +862,10 @@ async def send_message(
     authorizer: Authorizer | None = None,
     sent_registry: SentMessageRegistry | None = None,
     downloader: Downloader | None = None,
-) -> tuple[SendMessageResult, OperationRecord]:
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
+) -> tuple[SendMessageResult, OperationRecord | None]:
     """Send a single message (or service command), or replay the saved result.
 
     State machine matches the other domain functions:
@@ -737,6 +903,9 @@ async def send_message(
     send calls the backend exactly as before for backward compatibility.
     """
     has_text = bool(request.text and request.text.strip())
+    normalized_parse_mode = _validate_send_options(request)
+    if normalized_parse_mode != request.parse_mode:
+        request = replace(request, parse_mode=normalized_parse_mode)
     warnings: tuple[str, ...] = ()
     if request.rich_markdown is not None:
         # A rich message carries its whole body in the markdown source; a
@@ -817,8 +986,32 @@ async def send_message(
             max_bytes=request.base64_max_bytes,
         )
 
+    if not request.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
+
     if authorizer is not None:
         await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
+
+    if request.dry_run:
+        return (
+            SendMessageResult(
+                telegram_chat_id=request.telegram_chat_id,
+                telegram_topic_id=request.telegram_topic_id,
+                telegram_message_id=None,
+                is_service_command=is_service_command(request.text),
+                chat_name=request.chat_name,
+                topic_name=request.topic_name,
+                scheduled=request.schedule_at is not None,
+                schedule_at=(
+                    request.schedule_at.isoformat()
+                    if request.schedule_at is not None
+                    else None
+                ),
+                warnings=warnings,
+                dry_run=True,
+            ),
+            None,
+        )
 
     key = idempotency.message_send_key(
         telegram_chat_id=request.telegram_chat_id,
@@ -847,6 +1040,7 @@ async def send_message(
         )
 
     operation_id = begin.operation.id
+    side_effect_started = False
     # When a downloader is supplied, ``file_urls`` are fetched to local temp
     # files first and the local paths replace the URLs in the attachment list;
     # base64 attachments are decoded into a temp dir. Both are cleaned up in the
@@ -882,18 +1076,90 @@ async def send_message(
                 extra["rich_markdown"] = request.rich_markdown
             if request.rich_files:
                 extra["rich_files"] = request.rich_files
+            if request.parse_mode is not None:
+                extra["parse_mode"] = request.parse_mode
+            if request.silent:
+                extra["silent"] = True
+            if request.link_preview is False:
+                extra["link_preview"] = False
+            if request.voice_note:
+                extra["voice_note"] = True
+            if request.video_note:
+                extra["video_note"] = True
+            if request.force_document:
+                extra["force_document"] = True
+            if request.spoiler:
+                extra["spoiler"] = True
+            if request.invert_media:
+                extra["invert_media"] = True
             raw_id = await backend.send_message(
                 chat_id=request.telegram_chat_id,
                 text=request.text,
                 topic_id=request.telegram_topic_id,
                 **extra,
             )
+            side_effect_started = True
             primary_id, all_ids = _normalize_message_ids(raw_id)
+        except AccountSafetyError as exc:
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"account safety error ({exc.code}) after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+            elif not side_effect_started:
+                if hasattr(store, "delete_operation"):
+                    store.delete_operation(operation_id)
+            else:
+                store.mark_needs_review(
+                    operation_id,
+                    f"account safety error ({exc.code}) during message send: {exc}",
+                )
+            await _record_safety_incident(
+                exc,
+                rate_gate=rate_gate,
+                alert_sink=alert_sink,
+                account_id=account_id,
+                chat_id=request.telegram_chat_id,
+                operation_id=operation_id,
+                operation="send_message",
+            )
+            raise
         except FloodWaitError as exc:
-            # FLOOD_WAIT is transient — marking the op `failed` would lock the
-            # idempotency key on a terminal state and the retry would surface
-            # MessageSendFailed forever. Mark needs_review so an operator can
-            # `operations retry` to reopen the slot.
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"FLOOD_WAIT after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+                raise MessageSendNeedsReview(str(exc)) from exc
+            if not side_effect_started:
+                # FloodWaitError from the send RPC itself means Telegram
+                # rejected the send without delivering a message — delete the
+                # pending row so the caller receives 429 + Retry-After and can
+                # retry cleanly with the same operation_id.
+                store.delete_operation(operation_id)
+                raise
             store.mark_needs_review(
                 operation_id, f"FLOOD_WAIT during message send: {exc}"
             )
@@ -903,6 +1169,16 @@ async def send_message(
             # unreadable — so the message may already be delivered. `failed`
             # would claim nothing happened and invite a duplicate re-send, so
             # quarantine it for an operator to check the chat first.
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids and hasattr(store, "update_operation_result"):
+                store.update_operation_result(
+                    operation_id,
+                    {
+                        "telegram_chat_id": request.telegram_chat_id,
+                        "telegram_message_ids": list(partial_sent_ids),
+                        "partial": True,
+                    },
+                )
             store.mark_needs_review(
                 operation_id, f"unconfirmed message send: {exc}"
             )
@@ -917,6 +1193,26 @@ async def send_message(
             store.delete_operation(operation_id)
             raise
         except Exception as exc:
+            # If earlier album chunks were already delivered before this error,
+            # persist their message IDs and quarantine as needs_review so retry
+            # will not duplicate the already-sent chunks.
+            partial_sent_ids = getattr(exc, "partial_sent_ids", None)
+            if partial_sent_ids:
+                if hasattr(store, "update_operation_result"):
+                    store.update_operation_result(
+                        operation_id,
+                        {
+                            "telegram_chat_id": request.telegram_chat_id,
+                            "telegram_message_ids": list(partial_sent_ids),
+                            "partial": True,
+                        },
+                    )
+                store.mark_needs_review(
+                    operation_id,
+                    f"error after partial message send "
+                    f"(sent_ids={list(partial_sent_ids)}): {exc}",
+                )
+                raise MessageSendNeedsReview(str(exc)) from exc
             # Includes MediaConversionError (ffmpeg present but a .gif fails to
             # convert — corrupt input or the 120s timeout): deliberately
             # `failed`, not `needs_review`/dropped, because nothing reached
@@ -1203,6 +1499,7 @@ class MassSendRequest:
     text: str
     folder_id: int | None = None
     operation_id: str | None = None
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -1252,6 +1549,7 @@ class MassSendResult:
     failed: int
     items: list[MassSendItemResult]
     is_service_command: bool = False
+    dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1262,6 +1560,7 @@ class MassSendResult:
             "skipped": self.skipped,
             "failed": self.failed,
             "is_service_command": self.is_service_command,
+            "dry_run": self.dry_run,
             "items": [it.to_dict() for it in self.items],
         }
 
@@ -1296,6 +1595,9 @@ async def mass_send_message(
     request: MassSendRequest,
     authorizer: Authorizer | None = None,
     sent_registry: SentMessageRegistry | None = None,
+    rate_gate: Any | None = None,
+    alert_sink: Any | None = None,
+    account_id: str | None = None,
 ) -> MassSendResult:
     """Send ``request.text`` to every chat in ``folder_name`` that has the
     matching ``topic_name``.
@@ -1310,6 +1612,9 @@ async def mass_send_message(
         raise ValueError("mass send requires non-empty text")
     if not request.topic_name.strip():
         raise ValueError("mass send requires non-empty topic_name")
+
+    if not request.dry_run:
+        raise_if_quarantined(rate_gate, account_id)
 
     snapshot = await resolve_folder(
         folder_backend,
@@ -1398,6 +1703,19 @@ async def mass_send_message(
             )
             continue
 
+        if request.dry_run:
+            items.append(
+                MassSendItemResult(
+                    status="would_send",
+                    telegram_chat_id=chat.chat_id,
+                    chat_name=chat.title,
+                    topic_name=match.title,
+                    telegram_topic_id=match.topic_id,
+                    telegram_message_id=None,
+                )
+            )
+            continue
+
         # Each chat gets its own idempotency anchor so a mass send is
         # restart-safe: a partial run resumes by replaying the chats already
         # sent and re-attempting the rest.
@@ -1420,7 +1738,12 @@ async def mass_send_message(
                 store=store,
                 request=send_req,
                 sent_registry=sent_registry,
+                rate_gate=rate_gate,
+                alert_sink=alert_sink,
+                account_id=account_id,
             )
+        except AccountSafetyError:
+            raise
         except (MessageSendFailed, MessageSendPending, MessageSendNeedsReview) as exc:
             failed += 1
             items.append(
@@ -1474,6 +1797,7 @@ async def mass_send_message(
         failed=failed,
         items=items,
         is_service_command=service,
+        dry_run=request.dry_run,
     )
 
 

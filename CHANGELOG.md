@@ -1,11 +1,39 @@
 # Changelog
 
 
-## Unreleased
+## v1.0.0 - 2026-12-15
 
 ### Features
 
-- folders: Add read-only `folders unread` CLI command
+- accounts: Add concurrent multi-account runtime (`--account` / `X-Telegram-Account` / `account_id`), local management (`accounts list|add|enable|disable|remove|set-default|assign-role|unassign-role`), and offline staged imports (`telethon`, `pyrogram`, `tdata`, `auth-key`)
+- roles: Add ordered role pools (`--role` / `X-Telegram-Role` / `role`) with failover, sticky write assignment, and snapshot-hashed bulk idempotency
+- profile: Add `profile get`, `profile set-username`, `profile update` (`first_name`/`last_name`/`about`), `profile set-photo` (photo/video avatar), `profile delete-photo`, `dialogs recent`, and `stories` (`list|send|delete`) across CLI, HTTP, and MCP
+- safety: Add `telegram.invite_only`, `add_admins=True` for `reserve_admins`, `groups backfill-admins`, `missing_invitees` detection, jittered pacing and hourly/daily budgets, `AccountSafetyError` quarantine, interprocess `<session>.lock`, passive multi-account `/health`, and delayed Planfix cleanup
+- domains: Add `bots` (`add`, `bind`), `groups backfill-bots`, `members promote` (19 granular `ChatAdminRights`), `members set-rank`, `invites` (`primary`, `create`, `list --admin/--all-admins`, `importers`, `edit`, `revoke`, `delete-revoked`, `check`, `join`, `requests`, `approve`/`decline`, `handle-all-requests`), `contacts` (`@username`/user ID only), `topics` (`list|edit|pin|delete|toggle-general`), `chats` (`edit-about|leave|settings` with `participants_hidden`/`antispam`/`join_to_send`/`join_request`/`forum_enabled`/`view_forum_as_messages`/`signatures_enabled`/`profiles_enabled`/`discussion_group`/`unlink_discussion_group`|`default-rights` with 22 flags|`archive`|`admin-log`|`set-ttl`|`transfer-ownership`|`future-creator`|`set-photo`|`delete-photo`|`delete`|`migrate-to-supergroup`), `messages` (`send` options `--voice`/`--video-note`/`--parse-mode`/`--silent`/`--no-link-preview`/`--force-document`/`--spoiler`/`--invert-media`, plus `transcribe`, `scheduled-list`, `scheduled-delete`, `mark-read`, `send-poll`, `send-location`, `send-contact`, `send-sticker`), basic-group (`InputPeerChat`) fallbacks for `members`, `bots`, and `groups rename`, optional `admin_rights`/`banned_rights`/`rank` on `members list`, HTTP/MCP `folders unread`, and `members demote|restrict|unban` (22 restriction flags) with protected-account guards (94 MCP tools total)
+- watcher: Add zero-spam continuous event collector (`failover` and `multi_active`), `events.Raw` pipeline, `silence_probe_seconds`, SQLite v2 + FTS5 + `watcher ack`, SSE `/watcher/stream`, transactional HMAC webhook outbox, offline CLI `watcher events`, and MCP watcher tools
+
+### Bug Fixes
+
+- security & reliability: Enforce `AccessLevel.DELETE` on `chats delete` and `AccessLevel.WRITE` on `discussion_group` target in `chats settings`, redact raw group-creation request bodies in HTTP logs, prevent `FileLock` deadlock on concurrent async `add_account` calls via `AsyncFileLock`, preserve existing `default_banned_rights` on `groups create`, default Layer 152+ granular restriction flags to `None`, guard Telethon rights constructor kwargs, route bulk member/topic safety aborts through pacing and quarantine, fix Telethon `Frozen*Error` / `SlowModeWaitError` / `FloodPremiumWaitError` classification, fix `topics list` cursor pagination, fix basic-group (`InputPeerChat`) edge cases, fix HTTP/MCP/CLI error status mapping and `SessionLockError` failover, and harden watcher reconnect, FTS5/prune batching, SSE drain, and webhook outbox retry handling
+
+### Dependencies
+
+- Upgrade Python 3.12+ dependencies (`telethon>=1.46,<2.0`, `filelock>=4.3,<5`, `structlog>=24.1,<27.0`, `python-socks[asyncio]>=2.4,<4.0`, `pytest>=8.0,<10.0`, `pytest-asyncio>=0.23,<2.0`)
+
+### Documentation
+
+- Add `docs/accounts.md`, `docs/config.safe-2account.example.yml`, and `docs/config.safe-multiaccount.example.yml`
+- Update `README.md`, `CLAUDE.md`, `skills/telegram-assistant/SKILL.md`, and `skills/telegram-assistant/references/*.md` (16 reference files covering all CLI commands)
+
+### Testing & CI
+
+- Expand `.github/workflows/ci.yml` with `ubuntu-latest` + `windows-latest` matrix (`.[dev,tdata]`) and `docker-smoke` job
+
+## v0.13.0 - 2026-12-10
+
+### Features
+
+- folders: Add read-only `folders unread` command
 
 ### Bug Fixes
 

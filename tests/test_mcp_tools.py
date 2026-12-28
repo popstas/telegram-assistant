@@ -2080,7 +2080,8 @@ def test_mcp_pin_flood_wait_reports_retry_after(
 
     assert result["isError"] is True
     text = result["content"][0]["text"]
-    assert '"error": "needs_review"' in text
+    assert '"error": "rate_limited"' in text
+    assert '"status": 429' in text
     # 600s FLOOD_WAIT + the 5s safety margin.
     assert '"retry_after_seconds": 605.0' in text
 

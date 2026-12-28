@@ -8,7 +8,6 @@ which the domain workflow drives the backends.
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -1378,12 +1377,13 @@ async def test_flood_wait_during_existence_check_needs_review(
         request=request,
     )
 
-    # A throttle during the existence check is ambiguous — surface needs_review
-    # rather than silently re-creating a possibly-live chat.
+    # A throttle during the read-only existence check must re-raise
+    # FloodWaitError directly so HTTP/MCP return 429 + Retry-After while
+    # leaving the original completed operation intact.
     backend2 = FakeGroupBackend(
         chat_id=-777, chat_exists_error=FloodWaitError(seconds=30)
     )
-    with pytest.raises(GroupCreateNeedsReview):
+    with pytest.raises(FloodWaitError):
         await create_group(
             backend=backend2,
             folder_backend=FakeFolderBackend(),
@@ -1558,37 +1558,38 @@ def test_http_create_group_answer_default_ru(minimal_config_yaml: str) -> None:
 def test_http_create_group_logs_request_path_and_args(
     minimal_config_yaml: str,
 ) -> None:
-    # Attach a dedicated handler to the route logger: the app's
-    # configure_logging() reconfigures root handlers/propagation, so a direct
-    # handler is the reliable way to capture the request log line.
-    captured: list[str] = []
+    import io
+    import json
 
-    class _Capture(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            captured.append(record.getMessage())
+    from telegram_assistant.observability.logging import configure_logging
 
-    route_logger = logging.getLogger("telegram_assistant.http_api.groups")
-    handler = _Capture()
-    route_logger.addHandler(handler)
-    prev_level = route_logger.level
-    route_logger.setLevel(logging.INFO)
+    backend = FakeGroupBackend()
+    client = _http_client(minimal_config_yaml, backend)
+    stream = io.StringIO()
+    configure_logging(level="INFO", stream=stream, force=True)
     try:
-        backend = FakeGroupBackend()
-        client = _http_client(minimal_config_yaml, backend)
         resp = client.post(
             "/telegram/groups",
             json={"title": "Acme", "external_ref": 7, "members": ["@client"]},
             headers={"Authorization": "Bearer secret_token"},
         )
     finally:
-        route_logger.removeHandler(handler)
-        route_logger.setLevel(prev_level)
+        configure_logging(level="INFO", force=True)
 
     assert resp.status_code == 200, resp.text
-    assert any(
-        "/telegram/groups" in msg and "args=" in msg and "Acme" in msg
-        for msg in captured
-    ), captured
+    records = [
+        json.loads(line)
+        for line in stream.getvalue().splitlines()
+        if line.strip().startswith("{")
+    ]
+    matches = [r for r in records if r.get("event") == "group_create_request"]
+    assert len(matches) == 1, records
+    rec = matches[0]
+    assert rec["path"] == "/telegram/groups"
+    assert rec["members_count"] == 1
+    assert rec["has_external_ref"] is True
+    assert "Acme" not in json.dumps(rec)
+    assert "@client" not in json.dumps(rec)
 
 
 def test_http_create_group_phone_with_telegram_id_string_form(

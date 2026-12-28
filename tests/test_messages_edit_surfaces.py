@@ -468,8 +468,9 @@ def test_http_edit_502_on_flood_wait() -> None:
         json={"telegram_chat_id": -100123, "message_id": 42, "text": "x"},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert resp.headers["Retry-After"] == "7"
 
 
 class _FloodFolderBackend:
@@ -509,7 +510,8 @@ def test_http_edit_502_when_folder_membership_fetch_floods() -> None:
         json={"telegram_chat_id": -100123, "message_id": 42, "text": "x"},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
+    assert resp.status_code == 429, resp.text
+    assert resp.headers["Retry-After"] == "9"
     assert backend.calls == []  # never reached the backend
 
 

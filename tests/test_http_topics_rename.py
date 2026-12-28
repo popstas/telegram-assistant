@@ -448,7 +448,7 @@ def test_http_rename_pending_returns_409() -> None:
     assert backend.renamed == []
 
 
-def test_http_rename_flood_wait_returns_502() -> None:
+def test_http_rename_flood_wait_returns_429() -> None:
     backend = FakeTopicBackend(
         topics=[TopicSummary(topic_id=42, title="Old")],
         rename_error=FloodWaitError(seconds=5),
@@ -459,8 +459,9 @@ def test_http_rename_flood_wait_returns_502() -> None:
         json={"telegram_chat_id": -100, "new_title": "X"},
         headers=AUTH,
     )
-    assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"]["error"] == "needs_review"
+    assert resp.status_code == 429, resp.text
+    assert resp.json()["detail"]["error"] == "flood_wait"
+    assert int(resp.headers["Retry-After"]) >= 5
 
 
 def test_http_rename_rejects_non_positive_topic_id() -> None:
