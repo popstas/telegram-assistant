@@ -26,7 +26,7 @@ TopicsLayout = Literal["list", "tabs"]
 #: (mirrors ``messages.rich_markdown.MEDIA_GROUP_MODES``; declared here so the
 #: config layer does not import the domain).
 RichMarkdownGrouping = Literal["collage", "slideshow", "none"]
-AccessPermission = Literal["read", "write", "delete"]
+AccessPermission = Literal["read", "write", "delete", "write_ask"]
 
 
 class DefaultChatFolderConfig(BaseModel):
@@ -89,7 +89,7 @@ class TelegramDefaults(BaseModel):
 
 
 class AccessRule(BaseModel):
-    """A single read/write/delete grant for the technical account.
+    """A single read/write/delete/write_ask grant for the technical account.
 
     Exactly one *target kind* must be set per rule:
 
@@ -106,12 +106,14 @@ class AccessRule(BaseModel):
 
     Permissions come from ``permissions`` (a list) when set, otherwise from the
     singular ``permission`` (default ``write``). Capabilities are **independent**
-    — ``read``/``write``/``delete`` each grant only themselves (``write`` does
-    not imply ``read``). Rules combine as a set-union of capabilities, so a
-    wildcard ``all`` + ``read`` baseline can coexist with targeted ``write``
-    rules; a chat covered by both ends up with ``{read, write}``. A single rule
-    can grant several caps to several chats at once via
-    ``chats: [...]`` + ``permissions: [read, write]``.
+    — ``read``/``write``/``delete``/``write_ask`` each grant only themselves
+    (``write`` does not imply ``read``). ``write_ask`` allows exactly one thing:
+    ``messages send`` of a text a human has approved (CLI ``--approved``).
+    Rules combine as a set-union of capabilities, so a wildcard ``all`` +
+    ``read`` baseline can coexist with targeted ``write`` rules; a chat covered
+    by both ends up with ``{read, write}``. A single rule can grant several caps
+    to several chats at once via ``chats: [...]`` +
+    ``permissions: [read, write]``.
     """
 
     model_config = ConfigDict(extra="forbid")

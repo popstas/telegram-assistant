@@ -339,3 +339,28 @@ def test_recent_503_when_read_backend_unavailable() -> None:
         "/telegram/messages/recent", params={"chat_id": -1}, headers=AUTH
     )
     assert resp.status_code == 503, resp.text
+
+
+def test_send_denied_when_chat_is_only_write_ask() -> None:
+    # Human approval exists only in the CLI: over HTTP such a chat is closed,
+    # whatever the caller puts into the body.
+    msg = FakeMessageBackend()
+    client = _client(
+        "access:\n  rules:\n    - all: true\n      permission: write_ask\n",
+        message_backend=msg,
+    )
+    resp = client.post(
+        "/telegram/messages",
+        json={"text": "hi", "telegram_chat_id": -100, "approved": True},
+        headers=AUTH,
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error"] == "access_denied"
+    assert resp.json()["detail"]["required_level"] == "write"
+    assert resp.json()["detail"]["granted_level"] == "write_ask"
+    assert msg.sent == []
+
+
+def test_send_body_schema_has_no_approved_field() -> None:
+    schema = _client(None).app.openapi()["components"]["schemas"]
+    assert "approved" not in schema["MessageSendBody"]["properties"]

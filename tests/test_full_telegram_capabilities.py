@@ -165,7 +165,7 @@ class _FakeTelethonClient:
 
 def test_normalize_parse_mode() -> None:
     assert normalize_parse_mode(None) is None
-    assert normalize_parse_mode("plain") is None
+    assert normalize_parse_mode("plain") == "plain"
     assert normalize_parse_mode("md") == "md"
     assert normalize_parse_mode("MARKDOWN") == "md"
     assert normalize_parse_mode("html") == "html"

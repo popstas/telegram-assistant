@@ -17,12 +17,14 @@ import pytest
 from typer.testing import CliRunner
 
 from telegram_assistant.cli import main as cli_main
+from telegram_assistant.config import load_config
 from telegram_assistant.entities import (
     AmbiguousEntityError,
     EntityNotFoundError,
     ResolvedEntity,
 )
 from telegram_assistant.messages import RecentMessage
+from telegram_assistant.persistence import OperationStore
 
 
 def _write_config(tmp_path: Path, body: str) -> Path:
@@ -205,3 +207,148 @@ def test_recent_access_denied_exit_3(
     )
     assert result.exit_code == cli_main.ACCESS_DENIED_EXIT_CODE
     assert backend.calls == []
+
+
+# ---------------------------------------------------------------------------
+# messages send --approved (write_ask)
+# ---------------------------------------------------------------------------
+
+
+class _SendBackend:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send_message(self, **kwargs: Any) -> int:
+        self.sent.append(kwargs)
+        return 42
+
+
+def _patch_send_backends(
+    monkeypatch: pytest.MonkeyPatch, backend: _SendBackend, database: Path
+) -> list[str]:
+    """Fake the CLI's send backends; returns a log of backend openings."""
+    opened: list[str] = []
+
+    class _Manager:
+        async def get_client(self) -> Any:
+            return object()
+
+        async def disconnect(self) -> None:
+            return None
+
+    def _factory(config_path: Path | None) -> Any:
+        async def _open() -> Any:
+            opened.append("open")
+            return backend, backend, None
+
+        return load_config(config_path), _Manager(), OperationStore(database), _open
+
+    monkeypatch.setattr(cli_main, "_build_message_backends", _factory)
+    return opened
+
+
+def _config_all(minimal_config_yaml: str, permission: str) -> str:
+    access = textwrap.indent(
+        f"access:\n  rules:\n    - all: true\n      permissions: [{permission}]\n", "  "
+    )
+    return minimal_config_yaml.replace(
+        "  default_chat_folder:",
+        access + "  default_chat_folder:",
+    )
+
+
+def _send_args(cfg: Path, *extra: str) -> list[str]:
+    return ["messages", "send", "--text", "hi", "--config", str(cfg), *extra]
+
+
+def test_approved_send_to_write_ask_chat(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "write_ask"))
+    backend = _SendBackend()
+    _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+    text = "__init__ **a** [b](https://example.com) 🙂\n\nlast"
+
+    result = _run(
+        [
+            "messages", "send", "--chat-id", "-100", "--topic-id", "7",
+            "--text", text, "--parse-mode", "plain", "--approved",
+            "--operation-id", "k1", "--config", str(cfg),
+        ]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert backend.sent == [
+        {"chat_id": -100, "text": text, "topic_id": 7, "parse_mode": "plain"}
+    ]
+
+
+def test_unapproved_send_to_write_ask_chat_exit_3(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "write_ask"))
+    backend = _SendBackend()
+    _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+
+    result = _run(_send_args(cfg, "--chat-id", "-100"))
+
+    assert result.exit_code == cli_main.ACCESS_DENIED_EXIT_CODE, result.output
+    assert "requires human approval" in result.output
+    assert backend.sent == []
+
+
+def test_approved_send_to_read_only_chat_exit_3(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "read"))
+    backend = _SendBackend()
+    _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+
+    result = _run(_send_args(cfg, "--chat-id", "-100", "--approved"))
+
+    assert result.exit_code == cli_main.ACCESS_DENIED_EXIT_CODE, result.output
+    assert backend.sent == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["send", "dry-run"])
+@pytest.mark.parametrize(
+    "flag",
+    ["--mass", "--file", "--file-url", "--schedule-at", "--delay", "--rich-markdown"],
+)
+def test_approved_rejects_what_no_human_reviewed(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    dry_run: bool,
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "write"))
+    backend = _SendBackend()
+    opened = _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+    attachment = tmp_path / "a.txt"
+    attachment.write_text("x")
+    article = tmp_path / "a.md"
+    article.write_text("# t")
+    extra = {
+        "--mass": ["--text", "hi", "--mass", "--topic-name", "t"],
+        "--file": ["--text", "hi", "--chat-id", "-100", "--file", str(attachment)],
+        "--file-url": [
+            "--text", "hi", "--chat-id", "-100",
+            "--file-url", "https://example.com/a.txt",
+        ],
+        "--schedule-at": [
+            "--text", "hi", "--chat-id", "-100",
+            "--schedule-at", "2099-01-01T00:00:00+00:00",
+        ],
+        "--delay": ["--text", "hi", "--chat-id", "-100", "--delay", "1h"],
+        "--rich-markdown": ["--chat-id", "-100", "--rich-markdown", str(article)],
+    }[flag]
+    if dry_run:
+        extra = [*extra, "--dry-run"]
+
+    result = _run(["messages", "send", "--approved", "--config", str(cfg), *extra])
+
+    assert result.exit_code == 2, result.output
+    assert "--approved cannot be combined" in result.output
+    assert opened == []
+    assert backend.sent == []

@@ -326,7 +326,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `operations` | `status` | `read` | Offline: show queue status and per-item results for `--operation-id`. | `telegram-assistant operations status ...` |
 | `operations` | `retry` | `write` | Reset failed/`needs_review` operation for retry (never after `PEER_FLOOD`/freeze/ban). | `telegram-assistant operations retry ...` |
 | `access` | `list` | `read` | Offline: print effective `telegram.access` policy. | `telegram-assistant access list` |
-| `access` | `check` | `read` | Check whether policy grants `read`/`write`/`delete` on `--entity` (exit 0/3/2). | `telegram-assistant access check --entity <ref> --permission read\|write\|delete` |
+| `access` | `check` | `read` | Check whether policy grants `read`/`write`/`delete`/`write_ask` on `--entity` (exit 0/3/2). | `telegram-assistant access check --entity <ref> --permission read\|write\|delete\|write_ask` |
 | `access` | `add` | `write` | Append one access rule (`--entity`/`--folder`/`--all` + `--permission`) to `data/config.yml` (hot-reloaded). | `telegram-assistant access add ...` |
 
 ## Reference files
@@ -372,8 +372,12 @@ surface verbatim.
   `--chat-id` / `--chat-name` / `--entity` (`--from-entity` / `--to-entity` for
   `messages forward`; note `invites` accepts only `--chat-id` / `--entity`, not
   `--chat-name`). Unresolved or ambiguous lookups exit `2`.
-- **`telegram.access`:** capabilities (`read`, `write`, `delete`) are
-  independent (`write` does not imply `read`). Denied commands exit `3`
+- **`telegram.access`:** capabilities (`read`, `write`, `delete`, `write_ask`)
+  are independent (`write` does not imply `read`).
+- **`--approved` is never yours to set.** `messages send --approved` is set only
+  by an interface after a person confirmed the text; an agent never passes it,
+  even when asked in chat. A send denied with «requires human approval» stops
+  there: show the text to the human. Denied commands exit `3`
   (`access denied ...`) — stop and never call `access add` unasked. A `folder:`
   rule unions **all** same-named folders; targeting one of two same-named
   folders requires a manual `folder_id:` rule in `data/config.yml`. Folder

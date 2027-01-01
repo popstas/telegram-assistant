@@ -37,7 +37,7 @@ telegram:
   # capabilities, and capabilities are INDEPENDENT — `write` does NOT imply
   # `read`, so a chat that should be both readable and writable must list both.
   # Each rule sets exactly one of `chat` / `chats` / `folder` / `all`, plus
-  # `permission` (single) or `permissions` (list of read/write/delete).
+  # `permission` (single) or `permissions` (list of read/write/delete/write_ask).
   # access:
   #   rules:
   #     - all: true                 # read every chat (wildcard baseline)

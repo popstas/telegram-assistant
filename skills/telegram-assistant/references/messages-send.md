@@ -48,6 +48,14 @@ apply to every command here.
   them with `--mass`.
 - From config: `--folder-name` default for both targeted resolution and
   mass mode.
+- `--approved`: **never pass it.** Only an interface sets it, after a person
+  confirmed the exact text; an agent never does — not on request, not to get
+  past «requires human approval» (exit 3, a chat granted only `write_ask`).
+  Show the text to the human instead of sending it. It applies to targeted
+  plain-text sends only (no `--mass`, `--file`, `--file-url`, `--schedule-at`,
+  `--delay`, `--rich-markdown`).
+- `--parse-mode plain` sends `--text` literally (`**`, `__init__`, `[a](b)`
+  arrive as typed). Without `--parse-mode`, Telethon still parses markdown.
 - Temp file: **only** for newly drafted `--rich-markdown` articles — plain
   message text goes via `--text`, attachments via repeated `--file`/`--file-url`.
   `--file` points at a path that exists on the machine running the CLI (on

@@ -2371,3 +2371,92 @@ async def test_plain_audio_with_cover_art_uploads_it_as_thumb(
     (media,) = client.file_calls[0]["files"]
     assert media.thumb is not None
     assert client.uploads == [str(track), b"jpeg"]
+
+
+# ---------------------------------------------------------------------------
+# parse_mode=plain: the text reaches Telegram exactly as written
+# ---------------------------------------------------------------------------
+
+_LITERAL_TEXT = "__init__ **a** [b](https://example.com) `c` 🙂\n\n\nlast line"
+
+
+@pytest.mark.asyncio
+async def test_plain_parse_mode_is_passed_to_telethon_as_explicit_none() -> None:
+    client = _RecordingClient()
+
+    await TelethonMessageBackend(client).send_message(
+        chat_id=-100123, text=_LITERAL_TEXT, parse_mode="plain"
+    )
+
+    assert client.message_calls == [
+        {"chat_id": -100123, "text": _LITERAL_TEXT, "kwargs": {"parse_mode": None}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_plain_parse_mode_caption_is_explicit_none_too() -> None:
+    client = _RecordingClient()
+
+    await TelethonMessageBackend(client).send_message(
+        chat_id=-100123, text=_LITERAL_TEXT, files=("/tmp/a.txt",), parse_mode="plain"
+    )
+
+    assert client.file_calls[0]["kwargs"] == {
+        "caption": _LITERAL_TEXT,
+        "parse_mode": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_plain_caption_is_not_parsed_with_the_client_default() -> None:
+    client = _RecordingClient()
+    client.parse_mode = "md"  # what TelegramClient carries by default
+
+    backend = TelethonMessageBackend(client)
+
+    assert await backend._parse_caption(_LITERAL_TEXT, "plain") == (_LITERAL_TEXT, None)
+
+
+class _CapturedRequest(Exception):
+    pass
+
+
+async def _request_for(parse_mode: str | None) -> Any:
+    """Drive real Telethon ``send_message`` and grab the MTProto request."""
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import InputPeerUser
+
+    captured: list[Any] = []
+
+    class _OfflineClient(TelegramClient):
+        async def get_input_entity(self, peer: Any) -> Any:
+            return InputPeerUser(user_id=1, access_hash=1)
+
+        async def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+            captured.append(request)
+            raise _CapturedRequest
+
+    client = _OfflineClient(MemorySession(), 1, "x")
+    with pytest.raises(_CapturedRequest):
+        await TelethonMessageBackend(client).send_message(
+            chat_id=1, text=_LITERAL_TEXT, parse_mode=parse_mode
+        )
+    return captured[0]
+
+
+@pytest.mark.asyncio
+async def test_plain_text_survives_real_telethon_unchanged() -> None:
+    request = await _request_for("plain")
+
+    assert request.message == _LITERAL_TEXT
+    assert not request.entities
+
+
+@pytest.mark.asyncio
+async def test_without_parse_mode_telethon_still_parses_markdown() -> None:
+    # The unchanged default, and proof that the test above is not vacuous.
+    request = await _request_for(None)
+
+    assert request.message != _LITERAL_TEXT
+    assert request.entities

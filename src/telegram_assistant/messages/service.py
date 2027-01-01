@@ -546,12 +546,19 @@ VALID_PARSE_MODES: tuple[str, ...] = ("plain", "md", "markdown", "html")
 
 
 def normalize_parse_mode(value: str | None) -> str | None:
-    """Validate and normalize a plain-text parse mode (`plain`/`md`/`markdown`/`html`)."""
+    """Validate and normalize a plain-text parse mode (`plain`/`md`/`markdown`/`html`).
+
+    ``None`` means "not set" (the Telethon client default applies, which parses
+    markdown); ``"plain"`` is kept as a value of its own so the text can reach
+    Telegram literally.
+    """
     if value is None:
         return None
     cleaned = value.strip().lower()
-    if not cleaned or cleaned == "plain":
+    if not cleaned:
         return None
+    if cleaned == "plain":
+        return "plain"
     if cleaned in ("md", "markdown"):
         return "md"
     if cleaned == "html":
@@ -567,7 +574,19 @@ def _validate_send_options(request: SendMessageRequest) -> str | None:
     total_attachments = (
         len(request.files) + len(request.file_urls) + len(request.base64_files)
     )
+    if request.approved and (
+        request.has_attachments
+        or request.schedule_at is not None
+        or request.rich_markdown is not None
+    ):
+        raise ValueError(
+            "approved covers only the text a human reviewed: it cannot be combined "
+            "with attachments, schedule_at or rich_markdown"
+        )
     if request.rich_markdown is not None:
+        # An article is parsed server-side, so "plain" has nothing to switch off.
+        if parse_mode == "plain":
+            parse_mode = None
         if parse_mode is not None:
             raise ValueError("parse_mode cannot be combined with rich_markdown")
         if request.link_preview is False:
@@ -696,6 +715,9 @@ class SendMessageRequest:
     spoiler: bool = False
     invert_media: bool = False
     dry_run: bool = False
+    #: A human reviewed this exact text (CLI ``--approved``): satisfies the
+    #: ``write_ask`` capability. Never set from HTTP or MCP.
+    approved: bool = False
 
     @property
     def attachment_refs(self) -> tuple[str, ...]:
@@ -768,6 +790,7 @@ class SendMessageRequest:
                 for rf in self.rich_files
             ],
             "parse_mode": normalize_parse_mode(self.parse_mode),
+            "approved": self.approved,
             "silent": self.silent,
             "link_preview": self.link_preview,
             "voice_note": self.voice_note,
@@ -880,8 +903,8 @@ async def send_message(
     must not be told nothing happened.
 
     Sending is a WRITE op: when an ``authorizer`` is supplied it must grant
-    WRITE on the target chat or :class:`AccessDenied` is raised before any
-    operation row is created.
+    WRITE on the target chat, or WRITE_ASK together with ``request.approved``,
+    else :class:`AccessDenied` is raised before any operation row is created.
 
     When a ``sent_registry`` is supplied, the id(s) of a freshly-sent message
     are recorded so the session-limited delete op can later recognise them.
@@ -990,7 +1013,9 @@ async def send_message(
         raise_if_quarantined(rate_gate, account_id)
 
     if authorizer is not None:
-        await authorizer.require(request.telegram_chat_id, AccessLevel.WRITE)
+        await authorizer.require_send(
+            request.telegram_chat_id, approved=request.approved
+        )
 
     if request.dry_run:
         return (

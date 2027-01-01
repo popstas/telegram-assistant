@@ -499,3 +499,34 @@ def test_add_empty_permission_rejected(
         ["access", "add", "--all", "--permission", ",,", "--config", str(cfg)]
     )
     assert result.exit_code == 2
+
+
+def test_list_and_check_show_write_ask(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    access = textwrap.dedent(
+        """
+        access:
+          rules:
+            - chat: "@client"
+              permissions:
+                - read
+                - write_ask
+        """
+    ).strip() + "\n"
+    cfg = _write_config(tmp_path, _with_access(minimal_config_yaml, access))
+
+    listed = _run(["access", "list", "--config", str(cfg)])
+    assert listed.exit_code == 0, listed.stdout
+    payload = json.loads(listed.stdout.strip().splitlines()[-1])
+    assert payload["rules"][0]["permissions"] == ["read", "write_ask"]
+
+    _patch_access_resolver(monkeypatch, FakeResolver(mapping={"@client": 555}))
+    checked = _run(
+        ["access", "check", "--entity", "@client", "--permission", "write_ask",
+         "--config", str(cfg)]
+    )
+    assert checked.exit_code == 0, checked.output
+    payload = json.loads(checked.stdout.strip().splitlines()[-1])
+    assert payload["granted"] is True
+    assert payload["granted_permissions"] == ["read", "write_ask"]

@@ -535,3 +535,14 @@ def test_empty_disabled_tools_exposes_full_set(minimal_config_yaml: str) -> None
         listed = _list_tools(client, token)
 
     assert set(listed) == EXPECTED_TOOL_NAMES
+
+
+def test_messages_send_tool_cannot_claim_human_approval(
+    minimal_config_yaml: str,
+) -> None:
+    with _client(minimal_config_yaml) as client:
+        token = _mint_token(client)
+        listed = _list_tools(client, token)
+
+    properties = listed["telegram_messages_send"]["inputSchema"]["properties"]
+    assert "approved" not in str(properties)
