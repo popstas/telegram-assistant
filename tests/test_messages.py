@@ -2296,8 +2296,13 @@ async def test_approved_send_passes_write_ask_and_is_recorded(tmp_path: Path) ->
         authorizer=_write_ask_authorizer(),
     )
     assert result.telegram_message_id == 42
-    assert backend.calls == [{"chat_id": -100, "text": "hi", "topic_id": 7}]
-    assert store.get_operation(op.id).request_payload["approved"] is True
+    # No parse_mode given: an approved text still goes out literally.
+    assert backend.calls == [
+        {"chat_id": -100, "text": "hi", "topic_id": 7, "parse_mode": "plain"}
+    ]
+    payload = store.get_operation(op.id).request_payload
+    assert payload["approved"] is True
+    assert payload["parse_mode"] == "plain"
 
 
 async def test_unapproved_send_to_write_ask_chat_is_denied(tmp_path: Path) -> None:
@@ -2322,8 +2327,14 @@ async def test_unapproved_send_to_write_ask_chat_is_denied(tmp_path: Path) -> No
         {"base64_files": (Base64Attachment(filename="a.txt", content_b64="aGk="),)},
         {"schedule_at": datetime(2030, 1, 1, tzinfo=UTC)},
         {"rich_markdown": "# t", "text": ""},
+        {"parse_mode": "md"},
+        {"parse_mode": "markdown"},
+        {"parse_mode": "html"},
     ],
-    ids=["files", "file_urls", "base64_files", "schedule_at", "rich_markdown"],
+    ids=[
+        "files", "file_urls", "base64_files", "schedule_at", "rich_markdown",
+        "md", "markdown", "html",
+    ],
 )
 async def test_approval_covers_only_the_text_a_human_saw(
     tmp_path: Path, extra: dict[str, Any]

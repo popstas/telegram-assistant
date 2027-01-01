@@ -352,3 +352,42 @@ def test_approved_rejects_what_no_human_reviewed(
     assert "--approved cannot be combined" in result.output
     assert opened == []
     assert backend.sent == []
+
+
+def test_approved_send_is_literal_without_parse_mode(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "write_ask"))
+    backend = _SendBackend()
+    _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+
+    result = _run(_send_args(cfg, "--chat-id", "-100", "--approved"))
+
+    assert result.exit_code == 0, result.output
+    assert backend.sent == [
+        {"chat_id": -100, "text": "hi", "topic_id": None, "parse_mode": "plain"}
+    ]
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["send", "dry-run"])
+@pytest.mark.parametrize("parse_mode", ["md", "markdown", "html"])
+def test_approved_rejects_formatting_parse_modes(
+    minimal_config_yaml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parse_mode: str,
+    dry_run: bool,
+) -> None:
+    cfg = _write_config(tmp_path, _config_all(minimal_config_yaml, "write"))
+    backend = _SendBackend()
+    opened = _patch_send_backends(monkeypatch, backend, tmp_path / "state.db")
+    args = ["--chat-id", "-100", "--approved", "--parse-mode", parse_mode]
+    if dry_run:
+        args.append("--dry-run")
+
+    result = _run(_send_args(cfg, *args))
+
+    assert result.exit_code == 2, result.output
+    assert "--approved cannot be combined" in result.output
+    assert opened == []
+    assert backend.sent == []

@@ -52,10 +52,12 @@ apply to every command here.
   confirmed the exact text; an agent never does — not on request, not to get
   past «requires human approval» (exit 3, a chat granted only `write_ask`).
   Show the text to the human instead of sending it. It applies to targeted
-  plain-text sends only (no `--mass`, `--file`, `--file-url`, `--schedule-at`,
-  `--delay`, `--rich-markdown`).
+  text sends only (no `--mass`, `--file`, `--file-url`, `--schedule-at`,
+  `--delay`, `--rich-markdown`) and always sends literally: `--parse-mode
+  md|markdown|html` with it is an input error.
 - `--parse-mode plain` sends `--text` literally (`**`, `__init__`, `[a](b)`
-  arrive as typed). Without `--parse-mode`, Telethon still parses markdown.
+  arrive as typed). Without `--parse-mode`, Telethon still parses markdown
+  (except with `--approved`, which is always literal).
 - Temp file: **only** for newly drafted `--rich-markdown` articles — plain
   message text goes via `--text`, attachments via repeated `--file`/`--file-url`.
   `--file` points at a path that exists on the machine running the CLI (on

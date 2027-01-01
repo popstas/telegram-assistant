@@ -6839,7 +6839,8 @@ def messages_send(
         "--approved",
         help="A person has reviewed this exact text and told the calling "
         "interface to send it; satisfies the write_ask permission. Agents must "
-        "never pass it. Targeted plain-text sends only.",
+        "never pass it. Targeted sends only; --text goes out literally, so "
+        "--parse-mode md/html is rejected.",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -6974,6 +6975,13 @@ def messages_send(
         raise typer.Exit(code=2)
     try:
         normalized_parse_mode = normalize_parse_mode(parse_mode)
+        if approved:
+            if normalized_parse_mode not in (None, "plain"):
+                raise ValueError(
+                    "--approved cannot be combined with --parse-mode md/html: "
+                    "the reviewed text is sent literally"
+                )
+            normalized_parse_mode = "plain"
         total_att = len(files) + len(file_urls)
         if rich_input is not None:
             if normalized_parse_mode is not None:

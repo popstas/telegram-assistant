@@ -261,7 +261,7 @@ telegram:
 
 `write_ask` lets a person review a message before it goes out, without giving `write` on that chat. It permits exactly one operation: `messages send` of one text to one chat or topic **with the CLI flag `--approved`**. It does not permit edit, pin, reactions, delete, forward, polls or any other write. Without the flag, a chat that has only `write_ask` denies the send (exit `3`) and says that human approval is required.
 
-`--approved` states that a person has seen this exact text and told the calling interface to send it. **Only an interface that asked a person may set it — an agent must never pass it.** It cannot be combined with `--mass`, `--file`, `--file-url`, `--schedule-at`, `--delay` or `--rich-markdown`. Use it with `--parse-mode plain`, otherwise markdown in the text is still parsed and what arrives differs from what was reviewed.
+`--approved` states that a person has seen this exact text and told the calling interface to send it. **Only an interface that asked a person may set it — an agent must never pass it.** It cannot be combined with `--mass`, `--file`, `--file-url`, `--schedule-at`, `--delay` or `--rich-markdown`. The text always goes out literally, as if `--parse-mode plain` were given, so what arrives is what was reviewed; `--parse-mode md|markdown|html` is rejected.
 
 The flag exists in the CLI only: over HTTP and MCP a chat without `write` stays closed. The flag is not a security boundary against a process that can run the CLI itself — block it in the agent's own permission settings as well.
 

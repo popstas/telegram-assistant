@@ -574,15 +574,19 @@ def _validate_send_options(request: SendMessageRequest) -> str | None:
     total_attachments = (
         len(request.files) + len(request.file_urls) + len(request.base64_files)
     )
-    if request.approved and (
-        request.has_attachments
-        or request.schedule_at is not None
-        or request.rich_markdown is not None
-    ):
-        raise ValueError(
-            "approved covers only the text a human reviewed: it cannot be combined "
-            "with attachments, schedule_at or rich_markdown"
-        )
+    if request.approved:
+        if (
+            request.has_attachments
+            or request.schedule_at is not None
+            or request.rich_markdown is not None
+            or parse_mode not in (None, "plain")
+        ):
+            raise ValueError(
+                "approved covers only the text a human reviewed: it cannot be combined "
+                "with attachments, schedule_at, rich_markdown or a formatting parse_mode"
+            )
+        # What was reviewed is what arrives: never let markdown be parsed.
+        parse_mode = "plain"
     if request.rich_markdown is not None:
         # An article is parsed server-side, so "plain" has nothing to switch off.
         if parse_mode == "plain":
@@ -716,7 +720,8 @@ class SendMessageRequest:
     invert_media: bool = False
     dry_run: bool = False
     #: A human reviewed this exact text (CLI ``--approved``): satisfies the
-    #: ``write_ask`` capability. Never set from HTTP or MCP.
+    #: ``write_ask`` capability and forces ``parse_mode="plain"``. Never set
+    #: from HTTP or MCP.
     approved: bool = False
 
     @property
