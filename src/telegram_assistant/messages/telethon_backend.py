@@ -197,6 +197,14 @@ def _attach_partial_sent_ids(
         return wrapped
 
 
+def _telethon_parse_mode(parse_mode: str) -> str | None:
+    """Map the domain ``parse_mode`` to Telethon's: ``plain`` is an explicit ``None``.
+
+    Omitting the argument would leave the client default (markdown) in charge.
+    """
+    return None if parse_mode == "plain" else parse_mode
+
+
 def _message_id(sent: Any) -> int:
     """Return the integer id of a single Telethon ``Message`` result."""
     raw_id = sent.id
@@ -676,7 +684,7 @@ class TelethonMessageBackend:
                 if schedule_at is not None:
                     kwargs["schedule"] = schedule_at
                 if parse_mode is not None:
-                    kwargs["parse_mode"] = parse_mode
+                    kwargs["parse_mode"] = _telethon_parse_mode(parse_mode)
                 if silent:
                     kwargs["silent"] = True
                 if force_document:
@@ -756,7 +764,7 @@ class TelethonMessageBackend:
                 if schedule_at is not None:
                     kwargs["schedule"] = schedule_at
                 if parse_mode is not None:
-                    kwargs["parse_mode"] = parse_mode
+                    kwargs["parse_mode"] = _telethon_parse_mode(parse_mode)
                 if silent:
                     kwargs["silent"] = True
                 if link_preview is False:
@@ -785,6 +793,8 @@ class TelethonMessageBackend:
         """Parse caption text and formatting entities respecting ``parse_mode``."""
         if not text:
             return "", None
+        if parse_mode == "plain":
+            return text, None
         effective_parse_mode = (
             parse_mode
             if parse_mode is not None

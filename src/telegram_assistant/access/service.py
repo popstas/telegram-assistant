@@ -61,12 +61,15 @@ class AccessLevel(enum.IntEnum):
     READ = 1
     WRITE = 2
     DELETE = 3
+    #: Send one human-approved message, nothing else (see ``require_send``).
+    WRITE_ASK = 4
 
 
 _PERMISSION_TO_LEVEL = {
     "read": AccessLevel.READ,
     "write": AccessLevel.WRITE,
     "delete": AccessLevel.DELETE,
+    "write_ask": AccessLevel.WRITE_ASK,
 }
 
 
@@ -173,6 +176,7 @@ class AccessDenied(RuntimeError):
         required_level: AccessLevel,
         granted_caps: Iterable[AccessLevel] | None = None,
         matched_rule: str | None = None,
+        hint: str | None = None,
     ) -> None:
         caps = frozenset(granted_caps or ())
         granted_text = (
@@ -181,6 +185,7 @@ class AccessDenied(RuntimeError):
         super().__init__(
             f"access denied for {chat_ref!r}: requires "
             f"{required_level.name.lower()}, granted {granted_text}"
+            + (f"; {hint}" if hint else "")
         )
         self.chat_ref = chat_ref
         self.required_level = required_level
@@ -776,6 +781,47 @@ class Authorizer:
         _lookup_id, caps, matched = await self._chat_access(
             chat_id, folder_memberships
         )
+        self._check(chat_id, level, caps, matched)
+
+    async def require_send(
+        self,
+        chat_id: int,
+        *,
+        approved: bool,
+        folder_memberships: Iterable[Membership | str] | None = None,
+    ) -> None:
+        """Gate ``messages send``: ``write``, or ``write_ask`` plus approval.
+
+        ``approved`` states that a human reviewed this exact text. It unlocks
+        only chats granted ``write_ask``; every other operation keeps asking
+        :meth:`require`, where ``write_ask`` satisfies nothing.
+        """
+        if self._config is None:
+            return
+        _lookup_id, caps, matched = await self._chat_access(
+            chat_id, folder_memberships
+        )
+        level = AccessLevel.WRITE
+        if approved and AccessLevel.WRITE_ASK in caps:
+            level = AccessLevel.WRITE_ASK
+        # Deliberately silent about how approval is given: agents read this
+        # text, and they must never approve their own message.
+        hint = (
+            "this chat requires human approval of each message"
+            if AccessLevel.WRITE_ASK in caps
+            else None
+        )
+        self._check(chat_id, level, caps, matched, hint=hint)
+
+    def _check(
+        self,
+        chat_id: int,
+        level: AccessLevel,
+        caps: set[AccessLevel],
+        matched: str | None,
+        *,
+        hint: str | None = None,
+    ) -> None:
         if level not in caps:
             _log.warning(
                 "access_denied",
@@ -790,6 +836,7 @@ class Authorizer:
                 required_level=level,
                 granted_caps=caps,
                 matched_rule=matched,
+                hint=hint,
             )
         _log.debug(
             "access_granted",

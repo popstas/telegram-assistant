@@ -1258,3 +1258,114 @@ async def test_flood_wait_mid_build_leaves_the_index_unbuilt() -> None:
     assert caps == frozenset({AccessLevel.WRITE})
     assert [u.ref for u in auth.unresolved_refs] == ["ghost"]
     assert resolver.calls == ["ghost", "@live", "ghost", "@live"]
+
+
+# ---------------------------------------------------------------------------
+# write_ask: a send only after a human approved it
+# ---------------------------------------------------------------------------
+
+
+def _chat_auth(*permissions: str) -> Authorizer:
+    return Authorizer(
+        AccessConfig(rules=[AccessRule(chat=555, permissions=list(permissions))]),
+        resolver=FakeResolver({555: 555}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_ask_send_without_approval_asks_for_a_human() -> None:
+    auth = _chat_auth("write_ask")
+
+    with pytest.raises(AccessDenied) as excinfo:
+        await auth.require_send(555, approved=False)
+
+    message = str(excinfo.value)
+    assert "requires human approval" in message
+    # The text is read by agents: it must not teach them how to self-approve.
+    assert "--approved" not in message
+    assert excinfo.value.required_level is AccessLevel.WRITE
+    assert excinfo.value.granted_caps == {AccessLevel.WRITE_ASK}
+
+
+@pytest.mark.asyncio
+async def test_write_ask_send_with_approval_passes() -> None:
+    await _chat_auth("write_ask").require_send(555, approved=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True])
+async def test_write_send_needs_no_approval(approved: bool) -> None:
+    await _chat_auth("write").require_send(555, approved=approved)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True])
+async def test_read_only_send_is_denied_even_when_approved(approved: bool) -> None:
+    with pytest.raises(AccessDenied) as excinfo:
+        await _chat_auth("read").require_send(555, approved=approved)
+    assert "human approval" not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_write_ask_does_not_reach_another_chat() -> None:
+    with pytest.raises(AccessDenied):
+        await _chat_auth("write_ask").require_send(556, approved=True)
+
+
+@pytest.mark.asyncio
+async def test_require_send_is_allow_all_without_a_policy() -> None:
+    await Authorizer(None).require_send(555, approved=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [AccessLevel.READ, AccessLevel.WRITE, AccessLevel.DELETE])
+async def test_write_ask_grants_no_other_capability(level: AccessLevel) -> None:
+    with pytest.raises(AccessDenied):
+        await _chat_auth("write_ask").require(555, level)
+
+
+class _UntouchableBackend:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"backend.{name} must not be reached")
+
+
+@pytest.mark.asyncio
+async def test_write_ask_grants_no_edit_pin_react_or_delete() -> None:
+    from telegram_assistant.messages import (
+        DeleteMessagesRequest,
+        MessageEditRequest,
+        PinMessageRequest,
+        SendReactionRequest,
+        delete_messages,
+        edit_message,
+        pin_message,
+        set_message_reaction,
+    )
+
+    auth = _chat_auth("write_ask")
+    backend = _UntouchableBackend()
+
+    with pytest.raises(AccessDenied):
+        await edit_message(
+            backend,
+            request=MessageEditRequest(telegram_chat_id=555, message_id=1, text="x"),
+            authorizer=auth,
+        )
+    with pytest.raises(AccessDenied):
+        await pin_message(
+            backend,
+            request=PinMessageRequest(telegram_chat_id=555, message_id=1),
+            authorizer=auth,
+        )
+    with pytest.raises(AccessDenied):
+        await set_message_reaction(
+            backend,
+            request=SendReactionRequest(telegram_chat_id=555, message_id=1, emoji="👍"),
+            authorizer=auth,
+        )
+    with pytest.raises(AccessDenied):
+        await delete_messages(
+            backend,
+            request=DeleteMessagesRequest(telegram_chat_id=555, message_ids=(1,)),
+            authorizer=auth,
+        )

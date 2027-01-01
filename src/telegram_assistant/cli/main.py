@@ -6834,6 +6834,14 @@ def messages_send(
         "--invert-media",
         help="Place the caption text above media attachments.",
     ),
+    approved: bool = typer.Option(
+        False,
+        "--approved",
+        help="A person has reviewed this exact text and told the calling "
+        "interface to send it; satisfies the write_ask permission. Agents must "
+        "never pass it. Targeted sends only; --text goes out literally, so "
+        "--parse-mode md/html is rejected.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -6915,6 +6923,17 @@ def messages_send(
     has_attachments = bool(files or file_urls)
     has_schedule_input = schedule_at is not None or delay is not None
 
+    # An approval covers the text a person saw, sent now, to one chat.
+    if approved and (
+        is_mass or has_attachments or has_schedule_input or rich_markdown is not None
+    ):
+        typer.echo(
+            "--approved cannot be combined with --mass, --file, --file-url, "
+            "--schedule-at, --delay or --rich-markdown",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     # Everything --rich-markdown needs — flag exclusivity, the file read, the
     # --rich-file/--media-group parsing, local-media resolution and the length
     # bound — lives in cli.rich_send; ``None`` means this is a plain send. It
@@ -6956,6 +6975,13 @@ def messages_send(
         raise typer.Exit(code=2)
     try:
         normalized_parse_mode = normalize_parse_mode(parse_mode)
+        if approved:
+            if normalized_parse_mode not in (None, "plain"):
+                raise ValueError(
+                    "--approved cannot be combined with --parse-mode md/html: "
+                    "the reviewed text is sent literally"
+                )
+            normalized_parse_mode = "plain"
         total_att = len(files) + len(file_urls)
         if rich_input is not None:
             if normalized_parse_mode is not None:
@@ -7270,6 +7296,7 @@ def messages_send(
                 ),
                 "scheduled": resolved_schedule_at is not None,
                 "reply_to_message_id": reply_to,
+                "approved": approved,
                 **rich_report.markers,
             }
             if chat_name is not None:
@@ -7386,6 +7413,7 @@ def messages_send(
                 force_document=force_document,
                 spoiler=spoiler,
                 invert_media=invert_media,
+                approved=approved,
             )
             result_single, op = await send_message(
                 backend=message_backend,
@@ -10499,7 +10527,7 @@ def access_list(
             "rules": [],
             "note": (
                 "telegram.access is not set; every chat is allowed "
-                "(read/write/delete)."
+                "(read/write/delete/write_ask)."
             ),
         }
         typer.echo(json.dumps(payload, sort_keys=True))
@@ -10531,7 +10559,7 @@ def access_check(
     permission: str = typer.Option(
         "read",
         "--permission",
-        help="Capability to check: read | write | delete.",
+        help="Capability to check: read | write | delete | write_ask.",
     ),
     config_path: Path | None = typer.Option(  # noqa: B008
         None,
@@ -10551,7 +10579,7 @@ def access_check(
     perm = permission.strip().lower()
     if perm not in _PERMISSION_TO_LEVEL:
         typer.echo(
-            f"invalid --permission {permission!r}: expected read|write|delete",
+            f"invalid --permission {permission!r}: expected read|write|delete|write_ask",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -10628,7 +10656,7 @@ def access_add(
     permission: str = typer.Option(
         "write",
         "--permission",
-        help="Comma-separated capabilities to grant: read,write,delete.",
+        help="Comma-separated capabilities to grant: read,write,delete,write_ask.",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -10672,7 +10700,8 @@ def access_add(
     perms = [p.strip().lower() for p in permission.split(",") if p.strip()]
     if not perms:
         typer.echo(
-            "--permission must list at least one of read,write,delete", err=True
+            "--permission must list at least one of read,write,delete,write_ask",
+            err=True,
         )
         raise typer.Exit(code=2)
 

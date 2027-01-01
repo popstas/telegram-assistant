@@ -21,7 +21,7 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 #### `access` / `check`
 
 - Extract: chat reference (`--entity`), `--permission` (one of
-  `read`/`write`/`delete`), optional global `--account <id>`.
+  `read`/`write`/`delete`/`write_ask`), optional global `--account <id>`.
 - Required flags: `--entity` and `--permission`.
 - From config: evaluates the loaded `telegram.access` policy (connects to
   resolve `--entity` and folder rules).
@@ -36,7 +36,8 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
 #### `access` / `add`
 
 - Extract: exactly one target (`--entity` / `--folder` / `--all`) and
-  `--permission` (comma-separated subset of `read,write,delete`).
+  `--permission` (comma-separated subset of `read,write,delete,write_ask`).
+  `write_ask` allows only a `messages send` that a person approved.
 - Required flags: one target and `--permission`.
 - From config: appends to `data/config.yml` (one of the two CLI write paths
   for config, alongside `accounts` lifecycle commands); hot-reload applies
@@ -50,6 +51,6 @@ algorithm, protected accounts, exit codes, and shared `--chat-name` vs
   a `folder_id:` rule must be hand-edited in `data/config.yml`.
 - Confirmation: required (`write`, bucket 2 — policy change).
 - Typical errors: `exactly one of --entity, --folder, or --all must be
-  supplied`, `--permission must list at least one of read,write,delete`,
+  supplied`, `--permission must list at least one of read,write,delete,write_ask`,
   validation errors from the access-rule model (surface verbatim), entity
   not-found / ambiguous (exit code 2).

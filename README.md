@@ -29,7 +29,7 @@ Runs on MTProto via Telethon under a technical Telegram user account.
 - **Queue & operations** — a worker performs Telegram actions with throttling and `FLOOD_WAIT` handling; inspect and retry queued operations.
 - **Idempotency** — group/topic creation is idempotent on a generic `external_ref`.
 - **Surfaces** — one domain layer behind three interfaces: HTTP API (FastAPI, bearer auth), CLI (`telegram-assistant`), and an optional MCP server (Streamable HTTP with local OAuth).
-- **Access control** — deny-by-default `read` / `write` / `delete` rules per chat, chat list, folder (by name or id), or wildcard, hot-reloaded from config within ~2s.
+- **Access control** — deny-by-default `read` / `write` / `delete` / `write_ask` rules per chat, chat list, folder (by name or id), or wildcard, hot-reloaded from config within ~2s.
 - **Planfix plugin** — optional, off by default: `/task <ref>` service messages and `@planfix_bot` welcome cleanup for the Planfix ↔ Telegram integration.
 
 > ⚠️ **Warning**
@@ -232,9 +232,9 @@ Mutating CLI commands support `--dry-run` before the real run. Local `--file` at
 
 ### Access control
 
-`telegram.access` in `data/config.yml` gates which chats/folders this instance may read, write, or delete in. Omitting it means allow-all (backward compatible); once present it is deny-by-default. Capabilities are **independent** — `read`, `write`, and `delete` each grant *only* themselves, so `write` no longer implies `read`. Matching rules combine as a set-union of capabilities. Denials surface as a non-zero CLI exit (code 3) and `HTTP 403` on the API.
+`telegram.access` in `data/config.yml` gates which chats/folders this instance may read, write, or delete in. Omitting it means allow-all (backward compatible); once present it is deny-by-default. Capabilities are **independent** — `read`, `write`, `delete`, and `write_ask` each grant *only* themselves, so `write` no longer implies `read`. Matching rules combine as a set-union of capabilities. Denials surface as a non-zero CLI exit (code 3) and `HTTP 403` on the API.
 
-Each rule names exactly one *target kind* — a single chat (`chat`/`--entity`), a list of chats (`chats`), a folder by name (`folder`), a folder by id (`folder_id`), or the wildcard (`all`) — and a capability set via `permissions: [read, write, delete]` (or the legacy singular `permission`, default `write`). Legacy single-target / singular-permission rules still parse and apply. A common shape is a wildcard `all: read` baseline layered with targeted `[write]` or `[write, delete]` rules:
+Each rule names exactly one *target kind* — a single chat (`chat`/`--entity`), a list of chats (`chats`), a folder by name (`folder`), a folder by id (`folder_id`), or the wildcard (`all`) — and a capability set via `permissions: [read, write, delete, write_ask]` (or the legacy singular `permission`, default `write`). Legacy single-target / singular-permission rules still parse and apply. A common shape is a wildcard `all: read` baseline layered with targeted `[write]` or `[write, delete]` rules:
 
 ```yaml
 telegram:
@@ -256,6 +256,24 @@ telegram:
         delete_only_session_messages: false
         edit_only_session_messages: false
 ```
+
+#### `write_ask`: send only what a human approved
+
+`write_ask` lets a person review a message before it goes out, without giving `write` on that chat. It permits exactly one operation: `messages send` of one text to one chat or topic **with the CLI flag `--approved`**. It does not permit edit, pin, reactions, delete, forward, polls or any other write. Without the flag, a chat that has only `write_ask` denies the send (exit `3`) and says that human approval is required.
+
+`--approved` states that a person has seen this exact text and told the calling interface to send it. **Only an interface that asked a person may set it — an agent must never pass it.** It cannot be combined with `--mass`, `--file`, `--file-url`, `--schedule-at`, `--delay` or `--rich-markdown`. The text always goes out literally, as if `--parse-mode plain` were given, so what arrives is what was reviewed; `--parse-mode md|markdown|html` is rejected.
+
+The flag exists in the CLI only: over HTTP and MCP a chat without `write` stays closed. The flag is not a security boundary against a process that can run the CLI itself — block it in the agent's own permission settings as well.
+
+```yaml
+telegram:
+  access:
+    rules:
+      - all: true
+        permissions: [write_ask]
+```
+
+An older telegram-assistant rejects the whole config when it meets `write_ask`, so upgrade the code before editing the config.
 
 Telegram allows **two folders with the same title**. A `folder:` rule is therefore a union: it grants on every chat in *any* folder with that name — safe by construction, but not selective. To target exactly one of two same-named folders, use `folder_id:` with the folder's numeric id (`folders inspect` prints it). Both kinds count as folder-level for `delete_only_session_messages` / `edit_only_session_messages` specificity, and both may carry their own per-rule override. The `access add` CLI writes `--entity` / `--folder` / `--all` rules; a `folder_id` rule is added by editing `data/config.yml` directly (hot-reload picks it up within ~2s).
 
@@ -285,8 +303,8 @@ Config edits are hot-reloaded: a `watchdog` observer on `data/config.yml` re-run
 `access` — inspect and edit the access policy (CLI + skill only; not exposed over MCP):
 
 - `access list` — print the effective policy (allow-all, or the deny-by-default rules and the capabilities each grants).
-- `access check --entity <ref> --permission read|write|delete` — resolve a chat and report the grant verdict (exit `0` granted, `3` denied, `2` unresolved). The payload's `unresolved_refs` names any `chat:` rule ref that could not be resolved — those rules are skipped with a warning rather than failing the command, so a stale entry shows up here instead of breaking every gated call. Each dead ref is listed once, however many rules name it.
-- `access add` — append one rule (`--entity`/`--folder`/`--all` + `--permission read,write,delete`) to `data/config.yml`; the hot-reload watcher then applies it live. `--dry-run` prints the rule without writing.
+- `access check --entity <ref> --permission read|write|delete|write_ask` — resolve a chat and report the grant verdict (exit `0` granted, `3` denied, `2` unresolved). The payload's `unresolved_refs` names any `chat:` rule ref that could not be resolved — those rules are skipped with a warning rather than failing the command, so a stale entry shows up here instead of breaking every gated call. Each dead ref is listed once, however many rules name it.
+- `access add` — append one rule (`--entity`/`--folder`/`--all` + `--permission read,write,delete,write_ask`) to `data/config.yml`; the hot-reload watcher then applies it live. `--dry-run` prints the rule without writing.
 
 `operations` — inspect and retry queued operations:
 

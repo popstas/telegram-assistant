@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2216,3 +2217,136 @@ def test_http_send_rejects_media_in_mass_mode(minimal_config_yaml: str) -> None:
         headers={"Authorization": "Bearer secret_token"},
     )
     assert resp.status_code == 422, resp.text
+
+
+# ---------------------------------------------------------------------------
+# Literal text (parse_mode=plain) and human-approved sends
+# ---------------------------------------------------------------------------
+
+LITERAL_TEXT = "__init__ **a** [b](https://example.com) `c` 🙂\n\n\nlast line"
+
+
+class _KwargsBackend:
+    """Records exactly the kwargs the service hands to ``send_message``."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def send_message(self, **kwargs: Any) -> int:
+        self.calls.append(kwargs)
+        return 42
+
+
+async def test_plain_parse_mode_reaches_the_backend(tmp_path: Path) -> None:
+    backend = _KwargsBackend()
+    await send_message(
+        backend=backend,
+        store=OperationStore(tmp_path / "state.db"),
+        request=SendMessageRequest(
+            telegram_chat_id=-100, text=LITERAL_TEXT, parse_mode="PLAIN"
+        ),
+    )
+    assert backend.calls == [
+        {"chat_id": -100, "text": LITERAL_TEXT, "topic_id": None, "parse_mode": "plain"}
+    ]
+
+
+async def test_send_without_parse_mode_keeps_the_old_signature(tmp_path: Path) -> None:
+    backend = _KwargsBackend()
+    await send_message(
+        backend=backend,
+        store=OperationStore(tmp_path / "state.db"),
+        request=SendMessageRequest(telegram_chat_id=-100, text=LITERAL_TEXT),
+    )
+    assert backend.calls == [{"chat_id": -100, "text": LITERAL_TEXT, "topic_id": None}]
+
+
+async def test_plain_parse_mode_still_combines_with_rich_markdown(tmp_path: Path) -> None:
+    backend = _KwargsBackend()
+    await send_message(
+        backend=backend,
+        store=OperationStore(tmp_path / "state.db"),
+        request=SendMessageRequest(
+            telegram_chat_id=-100, text="", rich_markdown="# t", parse_mode="plain"
+        ),
+    )
+    assert "parse_mode" not in backend.calls[0]
+
+
+def _write_ask_authorizer() -> Any:
+    from telegram_assistant.access import Authorizer
+    from telegram_assistant.config.models import AccessConfig, AccessRule
+
+    return Authorizer(AccessConfig(rules=[AccessRule(all=True, permission="write_ask")]))
+
+
+async def test_approved_send_passes_write_ask_and_is_recorded(tmp_path: Path) -> None:
+    backend = _KwargsBackend()
+    store = OperationStore(tmp_path / "state.db")
+    result, op = await send_message(
+        backend=backend,
+        store=store,
+        request=SendMessageRequest(
+            telegram_chat_id=-100,
+            telegram_topic_id=7,
+            text="hi",
+            approved=True,
+            operation_id="k1",
+        ),
+        authorizer=_write_ask_authorizer(),
+    )
+    assert result.telegram_message_id == 42
+    # No parse_mode given: an approved text still goes out literally.
+    assert backend.calls == [
+        {"chat_id": -100, "text": "hi", "topic_id": 7, "parse_mode": "plain"}
+    ]
+    payload = store.get_operation(op.id).request_payload
+    assert payload["approved"] is True
+    assert payload["parse_mode"] == "plain"
+
+
+async def test_unapproved_send_to_write_ask_chat_is_denied(tmp_path: Path) -> None:
+    from telegram_assistant.access import AccessDenied
+
+    backend = _KwargsBackend()
+    with pytest.raises(AccessDenied, match="requires human approval"):
+        await send_message(
+            backend=backend,
+            store=OperationStore(tmp_path / "state.db"),
+            request=SendMessageRequest(telegram_chat_id=-100, text="hi"),
+            authorizer=_write_ask_authorizer(),
+        )
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"files": ("/tmp/a.txt",)},
+        {"file_urls": ("https://example.com/a.txt",)},
+        {"base64_files": (Base64Attachment(filename="a.txt", content_b64="aGk="),)},
+        {"schedule_at": datetime(2030, 1, 1, tzinfo=UTC)},
+        {"rich_markdown": "# t", "text": ""},
+        {"parse_mode": "md"},
+        {"parse_mode": "markdown"},
+        {"parse_mode": "html"},
+    ],
+    ids=[
+        "files", "file_urls", "base64_files", "schedule_at", "rich_markdown",
+        "md", "markdown", "html",
+    ],
+)
+async def test_approval_covers_only_the_text_a_human_saw(
+    tmp_path: Path, extra: dict[str, Any]
+) -> None:
+    backend = _KwargsBackend()
+    with pytest.raises(ValueError, match="approved"):
+        await send_message(
+            backend=backend,
+            store=OperationStore(tmp_path / "state.db"),
+            request=SendMessageRequest(
+                **{"telegram_chat_id": -100, "text": "hi", "approved": True, **extra}
+            ),
+            authorizer=_write_ask_authorizer(),
+        )
+    assert backend.calls == []
