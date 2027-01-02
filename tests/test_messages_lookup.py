@@ -22,6 +22,7 @@ from telegram_assistant.chats import ChatInfo
 from telegram_assistant.cli import main as cli_main
 from telegram_assistant.config import load_config
 from telegram_assistant.entities import CachingEntityResolver, ResolvedEntity
+from telegram_assistant.entities.telethon_backend import TelethonResolverBackend
 from telegram_assistant.messages.lookup import LookedUpMessage
 from telegram_assistant.messages.telethon_backend import TelethonLookupBackend
 from telegram_assistant.worker.queue import FloodWaitError
@@ -248,6 +249,7 @@ def test_a_flood_wait_fails_the_whole_command(
         '[{"entity": "555", "message_id": 0}]',
         '[{"entity": "555", "message_id": "12"}]',
         '[{"entity": "555", "message_id": true}]',
+        '[{"entity": "555", "message_id": 2147483648}]',
         '[{"entity": "555", "messageId": 12}]',
         '[{"message_id": 12}]',
         '["555"]',
@@ -735,3 +737,25 @@ async def test_an_unknown_sender_outside_a_private_chat_is_not_me(
     found = await _get(_MessageClient(message, peer))
     assert found is not None
     assert found.author is None
+
+
+def test_a_dead_session_behind_the_real_resolver_fails_the_command(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its peer probes swallow the error, and the dialog walk after them raises it.
+    class _Dead:
+        async def get_entity(self, ref: Any) -> Any:
+            raise errors.SessionRevokedError(request=None)
+
+        async def iter_dialogs(self) -> Any:
+            raise errors.SessionRevokedError(request=None)
+            yield
+
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    _patch_backends(monkeypatch, _Backend(), TelethonResolverBackend(_Dead()))
+
+    result = _lookup(cfg, [{"entity": "555"}])
+
+    assert result.exit_code == 1, result.stdout
+    assert "account safety error" in result.output
+    assert result.stdout == ""

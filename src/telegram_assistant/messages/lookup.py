@@ -20,6 +20,7 @@ from telegram_assistant.telegram_client.errors import (
 from telegram_assistant.worker.queue import FloodWaitError
 
 MAX_LOOKUP_ITEMS = 20
+MAX_MESSAGE_ID = 2**31 - 1  # Telegram's message ids are int32
 
 _ID_RE = re.compile(r"-?[1-9][0-9]{0,18}")
 # Only a login: a title has namesakes, and an invite or message link names no person.
@@ -57,7 +58,9 @@ def _parse_item(raw: Any) -> LookupItem:
     if not isinstance(raw, dict) or not set(raw) <= {"entity", "message_id"}:
         raise ValueError(f"an item is {{entity, message_id}}, got {raw!r}")
     message_id = raw.get("message_id")
-    if message_id is not None and (type(message_id) is not int or message_id <= 0):
+    if message_id is not None and not (
+        type(message_id) is int and 0 < message_id <= MAX_MESSAGE_ID
+    ):
         raise ValueError(f"message_id must be a positive integer or null, got {message_id!r}")
     entity = str(raw.get("entity"))
     if _ID_RE.fullmatch(entity):
