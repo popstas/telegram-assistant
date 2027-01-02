@@ -659,3 +659,79 @@ async def test_a_flood_wait_reading_the_message_propagates() -> None:
 
     with pytest.raises(FloodWaitError):
         await _get(_Flooded(None))
+
+
+# ---------------------------------------------------------------------------
+# What a later item, a dead session or an unknown sender must not get past
+# ---------------------------------------------------------------------------
+
+
+def test_a_later_item_can_make_an_earlier_id_ambiguous(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Resolving the second login teaches the session another peer under 555.
+    class _Learning(_Backend):
+        async def resolve_login(self, login: str) -> int | None:
+            if login == "some_channel":
+                self.shared_ids = (555,)
+            return await super().resolve_login(login)
+
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Learning(
+        _info(555, username="alice_login"),
+        logins={"alice_login": 555, "some_channel": 555},
+    )
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": "@alice_login"}, {"entity": "@some_channel"}])
+
+    first, _ = json.loads(result.stdout)["items"]
+    assert first == {"ok": False, "error": "failed", "why": "ambiguous id"}
+
+
+def test_a_number_two_kinds_of_peer_hold_is_ambiguous(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Backend(_info(555), _info(777), shared_ids=(555,))
+    _patch_backends(monkeypatch, backend, _Resolver(555, 777))
+
+    result = _lookup(cfg, [{"entity": "555"}, {"entity": "777"}])
+
+    first, second = json.loads(result.stdout)["items"]
+    assert first == {"ok": False, "error": "failed", "why": "ambiguous id"}
+    assert second["ok"] is True
+
+
+def test_a_revoked_session_fails_the_whole_command(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The resolver lets such an RPC error out untranslated.
+    class _Revoked(_Resolver):
+        async def resolve_by_id(self, numeric_id: int) -> ResolvedEntity | None:
+            raise errors.SessionRevokedError(request=None)
+
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    _patch_backends(monkeypatch, _Backend(), _Revoked())
+
+    result = _lookup(cfg, [{"entity": "555"}])
+
+    assert result.exit_code == 1, result.stdout
+    assert "account safety error" in result.output
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("peer", "peer_id"),
+    [
+        (types.InputPeerChannel(555, 2), types.PeerChannel(555)),
+        (types.InputPeerChat(555), types.PeerChat(555)),
+    ],
+)
+async def test_an_unknown_sender_outside_a_private_chat_is_not_me(
+    peer: Any, peer_id: Any
+) -> None:
+    message = _message(sender=None, out=True, peer_id=peer_id)
+    found = await _get(_MessageClient(message, peer))
+    assert found is not None
+    assert found.author is None

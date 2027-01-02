@@ -13,7 +13,10 @@ from typing import Any
 
 from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
 from telegram_assistant.entities import CachingEntityResolver, EntityNotFoundError
-from telegram_assistant.telegram_client.errors import AccountSafetyError
+from telegram_assistant.telegram_client.errors import (
+    AccountSafetyError,
+    translate_rpc_error,
+)
 from telegram_assistant.worker.queue import FloodWaitError
 
 MAX_LOOKUP_ITEMS = 20
@@ -76,7 +79,15 @@ async def lookup_messages(
     authorizer: Authorizer | None = None,
 ) -> list[dict[str, Any]]:
     """Answer every item in order, one at a time: they share one Telegram session."""
-    return [await _lookup_one(backend, resolver, item, authorizer) for item in items]
+    answers = [await _lookup_one(backend, resolver, item, authorizer) for item in items]
+    # Asked after the whole list: a later item may teach the session a second peer
+    # under an earlier item's id, and a send by number may then reach that one.
+    return [
+        _refusal("failed", "ambiguous id")
+        if answer["ok"] and await backend.shares_id(answer["chat"]["chat_id"])
+        else answer
+        for answer in answers
+    ]
 
 
 def _refusal(error: str, why: object) -> dict[str, Any]:
@@ -102,10 +113,8 @@ async def _lookup_one(
         info = await backend.inspect_chat(chat_id=chat_id, raw=False)
         # A user and a channel may hold one bare id, and then the number sends
         # to whichever Telethon meets first, not to the login that was named.
-        if item.login is not None and (
-            not has_login(item.login, (info.username, *info.usernames))
-            or await backend.shares_id(chat_id)
-        ):
+        names = (info.username, *info.usernames)
+        if item.login is not None and not has_login(item.login, names):
             return _refusal("failed", "ambiguous id")
         message = None
         if item.message_id is not None:
@@ -125,11 +134,14 @@ async def _lookup_one(
             },
             "message": message,
         }
-    except (FloodWaitError, AccountSafetyError):
-        raise  # the session failed, not this item
     except EntityNotFoundError as exc:
         return _refusal("not_found", exc)
     except AccessDenied as exc:
         return _refusal("denied", exc)
     except Exception as exc:
+        # A flood wait or a dead account fails the session, not this item; the
+        # resolver can let either out as the raw Telethon error.
+        translated = translate_rpc_error(exc)
+        if isinstance(translated, (FloodWaitError, AccountSafetyError)):
+            raise translated from exc
         return _refusal("failed", exc)

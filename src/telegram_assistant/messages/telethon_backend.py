@@ -2037,13 +2037,14 @@ class TelethonLookupBackend(TelethonChatInspectBackend):
             msg = await self._client.get_messages(peer, ids=message_id)
             # Private chats and basic groups share one id sequence, so the id
             # alone may name a message of some other chat.
-            field = {"InputPeerChannel": "channel_id", "InputPeerChat": "chat_id"}
-            peer_id = getattr(msg, "peer_id", None)
-            if getattr(peer_id, field.get(type(peer).__name__, "user_id"), None) != chat_id:
+            field = {"InputPeerChannel": "channel_id", "InputPeerChat": "chat_id"}.get(
+                type(peer).__name__, "user_id"
+            )
+            if getattr(getattr(msg, "peer_id", None), field, None) != chat_id:
                 return None
             sender = msg.sender or await msg.get_sender()
             # An outgoing private message names no sender: it can only be us.
-            if sender is None and msg.out:
+            if sender is None and msg.out and field == "user_id":
                 sender = await self._client.get_me()
             text, rich, _ = await _message_text(self._client, peer, msg)
         except Exception as exc:
