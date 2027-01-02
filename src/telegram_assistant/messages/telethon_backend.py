@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from telegram_assistant.chats.telethon_backend import TelethonChatInspectBackend
 from telegram_assistant.messages import media_probe
 from telegram_assistant.messages.service import RecentMessage
 from telegram_assistant.observability.logging import get_logger
@@ -1982,7 +1983,12 @@ class TelethonForwardBackend:
         return _forwarded_message_ids(sent, message_ids)
 
 
+class TelethonLookupBackend(TelethonChatInspectBackend):
+    """``messages lookup``: ``inspect_chat`` plus what only an addressee needs."""
+
+
 __all__ = [
+    "TelethonLookupBackend",
     "TelethonMessageReadBackend",
     "TelethonMessageBackend",
     "TelethonDeleteBackend",
