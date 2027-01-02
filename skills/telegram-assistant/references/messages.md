@@ -62,13 +62,13 @@ apply to every command here.
 
 #### `messages` / `lookup`
 
-- Extract: 1–20 addressees, each a `@login`, a `t.me/login` link or a
+- Extract: 1–20 addressees, each an `@username`, a public profile link or a
   numeric id, with the id of the message to be replied to when there is
-  one. A person's name is not an address: ask for the login.
+  one. A person's name is not an address: ask for the username.
 - Input: JSON on stdin, no flags for the addressees:
 
   ```bash
-  echo '[{"entity": "@login", "message_id": 12345}]' | telegram-assistant messages lookup
+  echo '[{"entity": "@username", "message_id": 12345}]' | telegram-assistant messages lookup
   ```
 
 - Temp file: no.
