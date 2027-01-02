@@ -25,7 +25,7 @@ from telegram_assistant.chats.telethon_backend import (
     _usernames,
 )
 from telegram_assistant.messages import media_probe
-from telegram_assistant.messages.lookup import has_login
+from telegram_assistant.messages.lookup import LookedUpMessage, has_login
 from telegram_assistant.messages.service import RecentMessage
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.telegram_client.entities import (
@@ -1988,6 +1988,14 @@ class TelethonForwardBackend:
         return _forwarded_message_ids(sent, message_ids)
 
 
+def _forum_topic_id(msg: Any) -> int | None:
+    """The forum topic of a message; None outside a forum and in General."""
+    header = getattr(msg, "reply_to", None)
+    if not getattr(header, "forum_topic", False):
+        return None
+    return header.reply_to_top_id or header.reply_to_msg_id
+
+
 class TelethonLookupBackend(TelethonChatInspectBackend):
     """``messages lookup``: ``inspect_chat`` plus what only an addressee needs."""
 
@@ -2017,6 +2025,38 @@ class TelethonLookupBackend(TelethonChatInspectBackend):
             for peer in (PeerUser(chat_id), PeerChat(chat_id), PeerChannel(chat_id))
         ]
         return sum(row is not None for row in rows) > 1
+
+    async def get_message(
+        self, *, chat_id: int, message_id: int
+    ) -> LookedUpMessage | None:
+        """One message of this chat, or None: deleted, or it is another chat's."""
+        from telethon import utils
+
+        try:
+            peer = await resolve_chat_input_entity(self._client, chat_id)
+            msg = await self._client.get_messages(peer, ids=message_id)
+            # Private chats and basic groups share one id sequence, so the id
+            # alone may name a message of some other chat.
+            field = {"InputPeerChannel": "channel_id", "InputPeerChat": "chat_id"}
+            peer_id = getattr(msg, "peer_id", None)
+            if getattr(peer_id, field.get(type(peer).__name__, "user_id"), None) != chat_id:
+                return None
+            sender = msg.sender or await msg.get_sender()
+            # An outgoing private message names no sender: it can only be us.
+            if sender is None and msg.out:
+                sender = await self._client.get_me()
+            text, rich, _ = await _message_text(self._client, peer, msg)
+        except Exception as exc:
+            raise translate_rpc_error(exc) from exc
+        return LookedUpMessage(
+            id=int(msg.id),
+            date=msg.date.isoformat() if msg.date else None,
+            author=utils.get_display_name(sender) or None,
+            # Not the "[photo]" stand-in: the kind goes in ``media``.
+            text=text if rich or msg.message else "",
+            media=_media_summary(msg.media)[1:-1] or None,
+            topic_id=_forum_topic_id(msg),
+        )
 
 
 __all__ = [

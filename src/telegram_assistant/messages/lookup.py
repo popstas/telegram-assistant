@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from telegram_assistant.access import AccessDenied, AccessLevel, Authorizer
@@ -28,6 +28,18 @@ class LookupItem:
     chat_id: int | None = None
     login: str | None = None
     message_id: int | None = None
+
+
+@dataclass(frozen=True)
+class LookedUpMessage:
+    """The message a reply would quote."""
+
+    id: int
+    date: str | None
+    author: str | None
+    text: str
+    media: str | None
+    topic_id: int | None
 
 
 def parse_lookup_items(payload: Any) -> list[LookupItem]:
@@ -95,6 +107,13 @@ async def _lookup_one(
             or await backend.shares_id(chat_id)
         ):
             return _refusal("failed", "ambiguous id")
+        message = None
+        if item.message_id is not None:
+            found = await backend.get_message(chat_id=chat_id, message_id=item.message_id)
+            if found is None:
+                why = f"no message {item.message_id} in this chat"
+                return _refusal("message_not_found", why)
+            message = asdict(found)
         return {
             "ok": True,
             "chat": {
@@ -104,7 +123,7 @@ async def _lookup_one(
                 "username": info.username,
                 "participants_count": info.participants_count,
             },
-            "message": None,
+            "message": message,
         }
     except (FloodWaitError, AccountSafetyError):
         raise  # the session failed, not this item

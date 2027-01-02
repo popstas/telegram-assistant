@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import textwrap
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +22,7 @@ from telegram_assistant.chats import ChatInfo
 from telegram_assistant.cli import main as cli_main
 from telegram_assistant.config import load_config
 from telegram_assistant.entities import CachingEntityResolver, ResolvedEntity
+from telegram_assistant.messages.lookup import LookedUpMessage
 from telegram_assistant.messages.telethon_backend import TelethonLookupBackend
 from telegram_assistant.worker.queue import FloodWaitError
 
@@ -488,3 +491,171 @@ async def test_shares_id_asks_the_session_for_every_kind() -> None:
     )
     client.session.process_entities([_user(username="alice_login"), group])
     assert await TelethonLookupBackend(client).shares_id(555) is True
+
+
+# ---------------------------------------------------------------------------
+# The message replied to
+# ---------------------------------------------------------------------------
+
+
+def test_lookup_reports_the_message_and_refuses_a_missing_one(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    found = LookedUpMessage(
+        id=12,
+        date="2027-01-01T10:00:00+00:00",
+        author="Some Name",
+        text="can you do it?",
+        media=None,
+        topic_id=7,
+    )
+    backend = _Backend(_info(555), messages={(555, 12): found})
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(
+        cfg, [{"entity": "555", "message_id": 12}, {"entity": "555", "message_id": 13}]
+    )
+
+    first, second = json.loads(result.stdout)["items"]
+    assert first["message"] == {
+        "id": 12,
+        "date": "2027-01-01T10:00:00+00:00",
+        "author": "Some Name",
+        "text": "can you do it?",
+        "media": None,
+        "topic_id": 7,
+    }
+    assert (second["ok"], second["error"]) == (False, "message_not_found")
+    assert "chat" not in second
+
+
+DATE = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+
+
+def _message(**kwargs: Any) -> SimpleNamespace:
+    fields: dict[str, Any] = {
+        "id": 12,
+        "date": DATE,
+        "message": "can you do it?",
+        "media": None,
+        "reply_to": None,
+        "out": False,
+        "peer_id": types.PeerUser(555),
+        "sender": _user(first_name="Some", last_name="Name"),
+        **kwargs,
+    }
+    message = SimpleNamespace(**fields)
+
+    async def get_sender() -> Any:
+        return message.sender
+
+    message.get_sender = get_sender
+    return message
+
+
+class _MessageClient:
+    def __init__(self, message: Any, peer: Any = None) -> None:
+        self.message = message
+        self.peer = peer or types.InputPeerUser(555, 1)
+        self.asked: list[int] = []
+
+    async def get_input_entity(self, chat_id: int) -> Any:
+        return self.peer
+
+    async def get_messages(self, peer: Any, *, ids: int) -> Any:
+        assert peer is self.peer
+        self.asked.append(ids)
+        return self.message
+
+    async def get_me(self) -> types.User:
+        return _user(first_name="Me")
+
+
+async def _get(client: _MessageClient) -> LookedUpMessage | None:
+    return await TelethonLookupBackend(client).get_message(chat_id=555, message_id=12)
+
+
+async def test_get_message() -> None:
+    client = _MessageClient(_message())
+    assert await _get(client) == LookedUpMessage(
+        id=12,
+        date="2027-01-01T10:00:00+00:00",
+        author="Some Name",
+        text="can you do it?",
+        media=None,
+        topic_id=None,
+    )
+    assert client.asked == [12]
+
+
+async def test_a_deleted_message_is_not_found() -> None:
+    assert await _get(_MessageClient(None)) is None
+
+
+@pytest.mark.parametrize(
+    ("peer", "peer_id"),
+    [
+        (types.InputPeerUser(555, 1), types.PeerUser(777)),
+        (types.InputPeerUser(555, 1), types.PeerChat(555)),
+        (types.InputPeerChat(555), types.PeerUser(555)),
+        (types.InputPeerChannel(555, 2), types.PeerChannel(777)),
+    ],
+)
+async def test_a_message_of_another_chat_is_not_found(peer: Any, peer_id: Any) -> None:
+    assert await _get(_MessageClient(_message(peer_id=peer_id), peer)) is None
+
+
+@pytest.mark.parametrize(
+    ("peer", "peer_id"),
+    [
+        (types.InputPeerChat(555), types.PeerChat(555)),
+        (types.InputPeerChannel(555, 2), types.PeerChannel(555)),
+        (types.InputPeerSelf(), types.PeerUser(555)),
+    ],
+)
+async def test_a_message_of_this_chat_is_found(peer: Any, peer_id: Any) -> None:
+    assert await _get(_MessageClient(_message(peer_id=peer_id), peer)) is not None
+
+
+@pytest.mark.parametrize(
+    ("header", "topic_id"),
+    [
+        (types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=7), 7),
+        (
+            types.MessageReplyHeader(
+                forum_topic=True, reply_to_msg_id=9, reply_to_top_id=7
+            ),
+            7,
+        ),
+        # A reply thread outside a forum has a top id too, and no topic.
+        (types.MessageReplyHeader(reply_to_msg_id=9, reply_to_top_id=7), None),
+    ],
+)
+async def test_topic_id(header: Any, topic_id: int | None) -> None:
+    found = await _get(_MessageClient(_message(reply_to=header)))
+    assert found is not None
+    assert found.topic_id == topic_id
+
+
+async def test_an_attachment_without_text_is_named_by_its_kind() -> None:
+    found = await _get(
+        _MessageClient(_message(message="", media=types.MessageMediaPhoto()))
+    )
+    assert found is not None
+    assert (found.text, found.media) == ("", "photo")
+
+
+async def test_my_own_private_message_has_me_as_author() -> None:
+    found = await _get(_MessageClient(_message(sender=None, out=True)))
+    assert found is not None
+    assert found.author == "Me"
+
+
+async def test_a_flood_wait_reading_the_message_propagates() -> None:
+    class _Flooded(_MessageClient):
+        async def get_messages(self, peer: Any, *, ids: int) -> Any:
+            raise errors.FloodWaitError(request=None, capture=30)
+
+    with pytest.raises(FloodWaitError):
+        await _get(_Flooded(None))
