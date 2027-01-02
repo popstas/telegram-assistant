@@ -19,11 +19,14 @@ from telegram_assistant.worker.queue import FloodWaitError
 MAX_LOOKUP_ITEMS = 20
 
 _ID_RE = re.compile(r"-?[1-9][0-9]{0,18}")
+# Only a login: a title has namesakes, and an invite or message link names no person.
+_LOGIN_RE = re.compile(r"(?:@|(?:https://)?t\.me/)([A-Za-z][A-Za-z0-9_]{2,31})")
 
 
 @dataclass(frozen=True)
 class LookupItem:
     chat_id: int | None = None
+    login: str | None = None
     message_id: int | None = None
 
 
@@ -42,9 +45,15 @@ def _parse_item(raw: Any) -> LookupItem:
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
         raise ValueError(f"message_id must be a positive integer or null, got {message_id!r}")
     entity = str(raw.get("entity"))
-    if not _ID_RE.fullmatch(entity):
-        raise ValueError(f"entity must be @login, a t.me link or a numeric id, got {entity!r}")
-    return LookupItem(chat_id=int(entity), message_id=message_id)
+    if _ID_RE.fullmatch(entity):
+        return LookupItem(chat_id=int(entity), message_id=message_id)
+    if match := _LOGIN_RE.fullmatch(entity):
+        return LookupItem(login=match[1], message_id=message_id)
+    raise ValueError(f"entity must be @login, a t.me link or a numeric id, got {entity!r}")
+
+
+def has_login(login: str, usernames: Sequence[str | None]) -> bool:
+    return login.lower() in {name.lower() for name in usernames if name}
 
 
 async def lookup_messages(
@@ -69,10 +78,23 @@ async def _lookup_one(
     authorizer: Authorizer | None,
 ) -> dict[str, Any]:
     try:
-        chat_id = (await resolver.resolve(item.chat_id)).chat_id
+        ref = item.chat_id
+        if item.login is not None:
+            ref = await backend.resolve_login(item.login)
+            if ref is None:
+                return _refusal("not_found", f"nobody has the login @{item.login}")
+        # The number is resolved the way ``send --entity=<id>`` will resolve it.
+        chat_id = (await resolver.resolve(ref)).chat_id
         if authorizer is not None:
             await authorizer.require(chat_id, AccessLevel.READ)
         info = await backend.inspect_chat(chat_id=chat_id, raw=False)
+        # A user and a channel may hold one bare id, and then the number sends
+        # to whichever Telethon meets first, not to the login that was named.
+        if item.login is not None and (
+            not has_login(item.login, (info.username, *info.usernames))
+            or await backend.shares_id(chat_id)
+        ):
+            return _refusal("failed", "ambiguous id")
         return {
             "ok": True,
             "chat": {

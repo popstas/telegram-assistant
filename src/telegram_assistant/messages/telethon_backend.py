@@ -20,11 +20,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from telegram_assistant.chats.telethon_backend import TelethonChatInspectBackend
+from telegram_assistant.chats.telethon_backend import (
+    TelethonChatInspectBackend,
+    _usernames,
+)
 from telegram_assistant.messages import media_probe
+from telegram_assistant.messages.lookup import has_login
 from telegram_assistant.messages.service import RecentMessage
 from telegram_assistant.observability.logging import get_logger
 from telegram_assistant.telegram_client.entities import (
+    _is_entity_not_found_error,
     call_with_chat_peer_fallback,
     resolve_chat_input_entity,
 )
@@ -1985,6 +1990,33 @@ class TelethonForwardBackend:
 
 class TelethonLookupBackend(TelethonChatInspectBackend):
     """``messages lookup``: ``inspect_chat`` plus what only an addressee needs."""
+
+    async def resolve_login(self, login: str) -> int | None:
+        """The bare id of whoever holds ``@login``; never a namesake chat."""
+        try:
+            entity = await self._client.get_entity(f"@{login}")
+        except Exception as exc:
+            if _is_entity_not_found_error(exc):
+                return None
+            raise translate_rpc_error(exc) from exc
+        # When nobody holds the username Telethon falls back to a name match.
+        names = (
+            getattr(entity, "username", None),
+            *_usernames(getattr(entity, "usernames", None)),
+        )
+        return int(entity.id) if has_login(login, names) else None
+
+    async def shares_id(self, chat_id: int) -> bool:
+        """Whether the session knows two kinds of peer under this bare id."""
+        from telethon import utils
+        from telethon.tl.types import PeerChannel, PeerChat, PeerUser
+
+        # Stored rows by marked id: get_input_entity invents a basic group for any id.
+        rows = [
+            self._client.session.get_entity_rows_by_id(utils.get_peer_id(peer))
+            for peer in (PeerUser(chat_id), PeerChat(chat_id), PeerChannel(chat_id))
+        ]
+        return sum(row is not None for row in rows) > 1
 
 
 __all__ = [

@@ -12,12 +12,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from telethon import errors, types
+from telethon.sessions import MemorySession
 from typer.testing import CliRunner
 
 from telegram_assistant.chats import ChatInfo
 from telegram_assistant.cli import main as cli_main
 from telegram_assistant.config import load_config
 from telegram_assistant.entities import CachingEntityResolver, ResolvedEntity
+from telegram_assistant.messages.telethon_backend import TelethonLookupBackend
 from telegram_assistant.worker.queue import FloodWaitError
 
 
@@ -50,16 +53,21 @@ class _Backend:
         self,
         *chats: ChatInfo,
         logins: dict[str, int] | None = None,
+        shared_ids: tuple[int, ...] = (),
         messages: dict[tuple[int, int], Any] | None = None,
     ) -> None:
         self.chats = {c.chat_id: c for c in chats}
         self.logins = logins or {}
+        self.shared_ids = shared_ids
         self.messages = messages or {}
         self.inspected: list[int] = []
         self.read: list[tuple[int, int]] = []
 
     async def resolve_login(self, login: str) -> int | None:
         return self.logins.get(login.lower())
+
+    async def shares_id(self, chat_id: int) -> bool:
+        return chat_id in self.shared_ids
 
     async def inspect_chat(self, *, chat_id: int, raw: bool = False) -> ChatInfo:
         self.inspected.append(chat_id)
@@ -267,3 +275,216 @@ def test_twenty_items_are_accepted(
 
     assert result.exit_code == 0, result.output
     assert len(json.loads(result.stdout)["items"]) == 20
+
+
+# ---------------------------------------------------------------------------
+# The address
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "entity",
+    [
+        "@alice_login",
+        "@Alice_Login",
+        "https://t.me/alice_login",
+        "t.me/alice_login",
+        "555",
+        555,
+        "-100555",
+        -100555,
+        "-555",
+    ],
+)
+def test_accepted_addresses(
+    entity: Any, minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Backend(
+        _info(555, username="alice_login"), logins={"alice_login": 555}
+    )
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": entity}])
+
+    assert result.exit_code == 0, result.output
+    [item] = json.loads(result.stdout)["items"]
+    assert item["ok"] is True, item
+    assert item["chat"]["chat_id"] == 555
+
+
+@pytest.mark.parametrize(
+    "entity",
+    [
+        "Some Name",
+        "alice_login",
+        "+15550001122",
+        "t.me/+AbCdEf",
+        "https://t.me/+AbCdEf",
+        "t.me/c/123",
+        "t.me/c/123/4",
+        "t.me/alice_login/12",
+        "t.me/joinchat/AbCdEf",
+        "@alice_login ",
+        "@",
+        "me",
+        "0",
+        True,
+        None,
+        555.0,
+    ],
+)
+def test_rejected_addresses_exit_2(
+    entity: Any, minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    log = _patch_backends(monkeypatch, _Backend(), _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": entity}])
+
+    assert result.exit_code == 2, result.output
+    assert log == []
+
+
+def test_unknown_login_is_not_found_even_with_a_chat_of_that_title(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    resolver = _Resolver(999)
+    backend = _Backend(_info(999, title="alice_login"))
+    _patch_backends(monkeypatch, backend, resolver)
+
+    result = _lookup(cfg, [{"entity": "@alice_login"}])
+
+    [item] = json.loads(result.stdout)["items"]
+    assert (item["ok"], item["error"]) == (False, "not_found")
+    assert resolver.titles_scanned == []
+    assert backend.inspected == []
+
+
+def test_login_whose_number_reaches_another_chat_is_ambiguous(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The user's id is also a known channel's: sending by number reaches the channel.
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Backend(
+        _info(555, kind="channel", title="News", username="some_channel"),
+        logins={"alice_login": 555},
+    )
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": "@alice_login", "message_id": 5}])
+
+    assert json.loads(result.stdout)["items"] == [
+        {"ok": False, "error": "failed", "why": "ambiguous id"}
+    ]
+    assert backend.read == []
+
+
+def test_login_whose_id_two_kinds_of_peer_hold_is_ambiguous(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Backend(
+        _info(555, username="alice_login"),
+        logins={"alice_login": 555},
+        shared_ids=(555,),
+    )
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": "@alice_login"}])
+
+    assert json.loads(result.stdout)["items"] == [
+        {"ok": False, "error": "failed", "why": "ambiguous id"}
+    ]
+
+
+def test_a_collectible_username_counts(
+    minimal_config_yaml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_config(tmp_path, minimal_config_yaml)
+    backend = _Backend(
+        _info(555, usernames=("Alice_Login",)), logins={"alice_login": 555}
+    )
+    _patch_backends(monkeypatch, backend, _Resolver(555))
+
+    result = _lookup(cfg, [{"entity": "@alice_login"}])
+
+    [item] = json.loads(result.stdout)["items"]
+    assert item["ok"] is True, item
+
+
+# --- the Telethon adapter ---------------------------------------------------
+
+
+class _Client:
+    def __init__(self, entity: Any = None, error: Exception | None = None) -> None:
+        self.entity = entity
+        self.error = error
+        self.asked: list[Any] = []
+        self.session = MemorySession()
+
+    async def get_entity(self, ref: Any) -> Any:
+        self.asked.append(ref)
+        if self.error is not None:
+            raise self.error
+        return self.entity
+
+
+def _user(**kwargs: Any) -> types.User:
+    return types.User(id=555, access_hash=1, **kwargs)
+
+
+def _channel() -> types.Channel:
+    return types.Channel(
+        id=555, access_hash=2, title="News", photo=types.ChatPhotoEmpty(), date=None
+    )
+
+
+async def test_resolve_login_requires_the_login_on_the_answer() -> None:
+    client = _Client(_user(username="Alice_Login"))
+    assert await TelethonLookupBackend(client).resolve_login("alice_login") == 555
+    assert client.asked == ["@alice_login"]
+
+    collectible = types.Username(username="alice_login", active=True)
+    client = _Client(_user(usernames=[collectible]))
+    assert await TelethonLookupBackend(client).resolve_login("alice_login") == 555
+
+
+async def test_resolve_login_refuses_a_chat_telethon_matched_by_name() -> None:
+    # Telethon falls back to the session's names when nobody holds the username.
+    for entity in (_user(first_name="alice_login"), _user(username="other_login")):
+        backend = TelethonLookupBackend(_Client(entity))
+        assert await backend.resolve_login("alice_login") is None
+
+
+async def test_resolve_login_unknown_is_none_and_flood_propagates() -> None:
+    for error in (ValueError("no user"), errors.UsernameInvalidError(request=None)):
+        backend = TelethonLookupBackend(_Client(error=error))
+        assert await backend.resolve_login("alice_login") is None
+
+    flood = errors.FloodWaitError(request=None, capture=30)
+    with pytest.raises(FloodWaitError):
+        await TelethonLookupBackend(_Client(error=flood)).resolve_login("alice_login")
+
+
+async def test_shares_id_asks_the_session_for_every_kind() -> None:
+    client = _Client()
+    backend = TelethonLookupBackend(client)
+    client.session.process_entities([_user(username="alice_login")])
+    assert await backend.shares_id(555) is False
+
+    client.session.process_entities([_channel()])
+    assert await backend.shares_id(555) is True
+
+    client = _Client()
+    group = types.Chat(
+        id=555,
+        title="Team",
+        photo=types.ChatPhotoEmpty(),
+        participants_count=2,
+        date=None,
+        version=1,
+    )
+    client.session.process_entities([_user(username="alice_login"), group])
+    assert await TelethonLookupBackend(client).shares_id(555) is True
