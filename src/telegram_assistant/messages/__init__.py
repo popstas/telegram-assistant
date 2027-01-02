@@ -50,6 +50,11 @@ from telegram_assistant.messages.forwarding import (
     ForwardMessagesResult,
     forward_messages,
 )
+from telegram_assistant.messages.lookup import (
+    LookupItem,
+    lookup_messages,
+    parse_lookup_items,
+)
 from telegram_assistant.messages.media_download import (
     DownloadedMedia,
     MediaDownloadBackend,
@@ -283,6 +288,9 @@ __all__ = [
     "make_url_downloader",
     "get_recent_messages",
     "is_service_command",
+    "LookupItem",
+    "lookup_messages",
+    "parse_lookup_items",
     "mass_send_message",
     "parse_delay",
     "parse_schedule_at",

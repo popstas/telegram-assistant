@@ -6,6 +6,7 @@ import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2350,3 +2351,43 @@ async def test_approval_covers_only_the_text_a_human_saw(
             authorizer=_write_ask_authorizer(),
         )
     assert backend.calls == []
+
+
+@pytest.mark.parametrize("topic", [[], ["--topic-id", "7"]], ids=["chat", "topic"])
+def test_cli_approved_reply_reaches_telethon_literally(
+    topic: list[str],
+    minimal_config_yaml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from telegram_assistant.messages.telethon_backend import TelethonMessageBackend
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    class _Client:
+        async def get_input_entity(self, chat_id: int) -> Any:
+            return chat_id
+
+        async def send_message(self, entity: Any, text: str, **kwargs: Any) -> Any:
+            sent.append((text, kwargs))
+            return SimpleNamespace(id=42)
+
+    config_file = _write_config(tmp_path, minimal_config_yaml)
+    _patch_cli_message_backends(
+        monkeypatch,
+        TelethonMessageBackend(_Client()),
+        FakeFolderBackend([]),
+        OperationStore(tmp_path / "state.db"),
+    )
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        [
+            "messages", "send", "--chat-id", "555", *topic,
+            "--text", LITERAL_TEXT, "--reply-to", "12", "--approved",
+            "--config", str(config_file),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sent == [(LITERAL_TEXT, {"reply_to": 12, "parse_mode": None})]

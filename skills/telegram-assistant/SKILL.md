@@ -294,6 +294,7 @@ Translate requests into catalog entries below (`Safety`: `read` | `write` |
 | `chats` | `migrate-to-supergroup` | `destructive` | Irreversibly upgrade a legacy `basic_group` to a supergroup (`--force`, assigns new `-100<channel_id>`). | `telegram-assistant chats migrate-to-supergroup ...` |
 | `messages` | `send` | `write` / `destructive` (mass) | Send text (`--parse-mode`, `--silent`, `--no-link-preview`), attachments (`--voice`, `--video-note`, `--force-document`, `--spoiler`, `--invert-media`), scheduled, `--rich-markdown <file.md>` article, or `--mass` fan-out. | `telegram-assistant messages send ...` |
 | `messages` | `recent` | `read` | Return recent messages from a chat (default limit 5; renders rich articles back to markdown). | `telegram-assistant messages recent ...` |
+| `messages` | `lookup` | `read` | Who a message would reach and what it would reply to, for a JSON list of addressees on stdin. | `telegram-assistant messages lookup ...` |
 | `messages` | `react` | `write` | Set (`--emoji`) or clear (`--clear`) an emoji reaction (`--message-id`). | `telegram-assistant messages react ...` |
 | `messages` | `forward` | `write` | Forward messages (`--message-id`, repeatable) from source (READ) to target (WRITE). | `telegram-assistant messages forward ...` |
 | `messages` | `delete` | `destructive` | Delete messages (`--message-id`, DELETE-gated; honors `delete_only_session_messages`). | `telegram-assistant messages delete ...` |

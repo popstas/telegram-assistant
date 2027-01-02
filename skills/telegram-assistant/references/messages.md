@@ -1,4 +1,4 @@
-# `messages` (recent, react, forward, delete, edit, pin, unpin, download, search) — extraction rules and scenarios
+# `messages` (recent, lookup, react, forward, delete, edit, pin, unpin, download, search) — extraction rules and scenarios
 
 Part of the telegram-assistant skill: the confirmation policy, 11-step
 algorithm, protected accounts, `/tmp` rules, exit codes, and shared
@@ -9,6 +9,7 @@ apply to every command here.
 
 - [Extraction and flag rules](#extraction-and-flag-rules)
   - [`messages` / `recent`](#messages--recent)
+  - [`messages` / `lookup`](#messages--lookup)
   - [`messages` / `react`](#messages--react)
   - [`messages` / `forward`](#messages--forward)
   - [`messages` / `delete`](#messages--delete)
@@ -58,6 +59,28 @@ apply to every command here.
   must be supplied`, `--minutes must be a positive integer`,
   `access denied ...` (exit code 3), entity
   not-found / ambiguous (exit code 2).
+
+#### `messages` / `lookup`
+
+- Extract: 1–20 addressees, each an `@username`, a public profile link or a
+  numeric id, with the id of the message to be replied to when there is
+  one. A person's name is not an address: ask for the username.
+- Input: JSON on stdin, no flags for the addressees:
+
+  ```bash
+  echo '[{"entity": "@username", "message_id": 12345}]' | telegram-assistant messages lookup
+  ```
+
+- Temp file: no.
+- Automation: read-only — run immediately, no `--dry-run`. One call for the
+  whole list; never run calls in parallel (`session locked`).
+- Read the answer per item: `ok: false` with `not_found`,
+  `message_not_found`, `denied` or `failed` refuses only that item. Do not
+  send to an item that was refused, and do not swap in a chat found by its
+  title. `failed` / `ambiguous id` means the number would reach another
+  chat than the login.
+- Typical errors: `invalid lookup input: ...` (exit code 2), a flood wait
+  or `session locked` (exit code 1, the whole list).
 
 #### `messages` / `react`
 

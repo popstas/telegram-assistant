@@ -654,6 +654,7 @@ def test_all_mutating_cli_commands_and_no_readonly_commands_call_quarantine_guar
         ("invites_app", "requests"),
         ("members_app", "list"),
         ("messages_app", "download"),
+        ("messages_app", "lookup"),
         ("messages_app", "recent"),
         ("messages_app", "scheduled-list"),
         ("messages_app", "search"),

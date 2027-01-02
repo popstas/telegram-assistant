@@ -7634,6 +7634,84 @@ def messages_recent(
     typer.echo(json.dumps(payload, sort_keys=True, default=str))
 
 
+def _build_lookup_backends(config_path: Path | None):
+    """Open the lookup backend + folder backend + resolver over one client.
+
+    Tests monkeypatch this to inject fakes.
+    """
+    config = _load_config_or_exit(config_path)
+    manager = _build_session_manager(config_path, config=config)
+
+    async def _open():
+        from telegram_assistant.entities import TelethonEntityResolver
+        from telegram_assistant.folders import TelethonFolderBackend
+        from telegram_assistant.messages.telethon_backend import TelethonLookupBackend
+
+        client = await manager.get_client()
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "Telethon session is not authorized; run "
+                "`telegram-assistant auth` first."
+            )
+        return (
+            TelethonLookupBackend(client),
+            TelethonFolderBackend(client),
+            TelethonEntityResolver(client),
+        )
+
+    return config, manager, _open
+
+
+@messages_app.command("lookup")
+def messages_lookup(
+    config_path: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--config",
+        "-c",
+        help="Path to config.yml (defaults to data/config.yml).",
+    ),
+) -> None:
+    """Show who a message would reach and what it would reply to.
+
+    Reads from stdin a JSON list of 1-20 ``{"entity", "message_id"}`` items,
+    where entity is ``@login``, a ``t.me/login`` link or a numeric id and
+    message_id is optional. Answers ``{"items": [...]}`` in the same order.
+    """
+    from telegram_assistant.messages import lookup_messages, parse_lookup_items
+
+    try:
+        items = parse_lookup_items(json.loads(typer.get_binary_stream("stdin").read()))
+    except ValueError as exc:
+        typer.echo(f"invalid lookup input: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    config, manager, open_backends = _build_lookup_backends(config_path)
+
+    async def _run() -> list[dict[str, object]]:
+        try:
+            backend, folder_backend, resolver = await open_backends()
+            authorizer = _cli_authorizer(
+                config, resolver=resolver, folder_backend=folder_backend
+            )
+            return await lookup_messages(
+                backend=backend, resolver=resolver, items=items, authorizer=authorizer
+            )
+        finally:
+            try:
+                await manager.disconnect()
+            except Exception:
+                pass
+
+    try:
+        results = _run_cli_async(_run())
+    except Exception as exc:
+        _raise_for_access_or_entity_error(exc)
+        typer.echo(f"messages lookup failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps({"items": results}, sort_keys=True, default=str))
+
+
 def _build_search_backends(config_path: Path | None):
     """Open the Telethon-backed search + folder backends + resolver for searches.
 
